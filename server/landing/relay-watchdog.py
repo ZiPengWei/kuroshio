@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Kuroshio Tiered Relay Pool Watchdog & China 3-ISP Return RTT Probe.
+
+Reads /etc/kuroshio/cluster-runtime.json (0..N relays).
+- Probes each relay's TCP/TLS/QUIC reachability, loopback /__kuroshio_netstat NIC counters,
+  and 4x384KB steady-state tail bandwidth with warm hysteresis (confirm_enter / confirm_exit).
+- Probes configured China 3-ISP return targets (CT / CU / CM) via ICMP ping.
+- Updates /run/kuroshio-probe/* sentinel files + nftables throttled_relay_udp sets.
+- Synchronizes Cloudflare floating DNS A/AAAA records (Bearer Token or Global Key).
+- Atomically writes /var/lib/kuroshio/relay-state.json & appends structured line to /var/log/relay-watchdog.log.
+"""
+
+import fcntl
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RUNTIME_CFG_PATH = Path(os.environ.get("KUROSHIO_RUNTIME_CONFIG", "/etc/kuroshio/cluster-runtime.json"))
+LOCK_PATH = Path("/run/lock/kuroshio-relay-watchdog.lock")
+PROBE_FLAG_DIR = Path("/run/kuroshio-probe")
+LOG_PATH = Path("/var/log/relay-watchdog.log")
+
+CONFIRM_ENTER = 2
+CONFIRM_EXIT = 2
+HEALTHY_BW_INTERVAL_SEC = 600
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_env(path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def notify(rt: Dict[str, Any], title: str, body: str, level: str = "warn") -> None:
+    script = rt.get("paths", {}).get("notify_script", "/usr/local/bin/kuroshio-notify.py")
+    if os.path.isfile(script):
+        try:
+            subprocess.run([sys.executable, script, "--level", level, title, body], timeout=20, check=False)
+        except Exception:
+            pass
+
+
+def tcp_rtt_ms(host: str, port: int, timeout: float = 3.0) -> Tuple[bool, float]:
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, round((time.monotonic() - t0) * 1000.0, 2)
+    except Exception:
+        return False, -1.0
+
+
+def https_get_relay(
+    relay_ip: str,
+    sni_host: str,
+    port: int,
+    path: str,
+    token: str,
+    timeout: float = 5.0,
+) -> Tuple[int, bytes, float]:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    t0 = time.monotonic()
+    raw_sock = socket.create_connection((relay_ip, port), timeout=timeout)
+    try:
+        with ctx.wrap_socket(raw_sock, server_hostname=sni_host) as ssock:
+            ssock.settimeout(timeout)
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {sni_host}\r\n"
+                f"X-Kuroshio-Probe-Token: {token}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            ssock.sendall(req)
+            chunks: List[bytes] = []
+            while True:
+                buf = ssock.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            elapsed = max(0.001, time.monotonic() - t0)
+            raw = b"".join(chunks)
+            head, _, body = raw.partition(b"\r\n\r\n")
+            first_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+            parts = first_line.split()
+            status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            return status, body, elapsed
+    finally:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+
+
+def probe_steady_bandwidth_mbps(relay_ip: str, sni_host: str, port: int, token: str) -> Optional[float]:
+    """4x384KB sequential probe; discards first warm-up sample and averages steady tail."""
+    samples: List[float] = []
+    for _ in range(4):
+        try:
+            code, body, elapsed = https_get_relay(relay_ip, sni_host, port, "/bw-probe.bin", token, timeout=8.0)
+            if code == 200 and len(body) >= 65536:
+                mbps = (len(body) * 8.0) / (elapsed * 1_000_000.0)
+                samples.append(mbps)
+        except Exception:
+            continue
+    if not samples:
+        return None
+    tail = samples[1:] if len(samples) >= 2 else samples
+    return round(sum(tail) / len(tail), 2)
+
+
+def probe_cn_isp_targets(targets: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, info in targets.items():
+        if isinstance(info, dict):
+            host = str(info.get("host", "")).strip()
+            label = str(info.get("label", key.upper()))
+        else:
+            host = str(info).strip()
+            label = key.upper()
+        if not host:
+            continue
+        rtt_ms = -1.0
+        loss_pct = 100.0
+        ok = False
+        try:
+            res = subprocess.run(
+                ["ping", "-n", "-c", "3", "-i", "0.25", "-W", "1", host],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            txt = res.stdout + "\n" + res.stderr
+            m_loss = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", txt)
+            if m_loss:
+                loss_pct = float(m_loss.group(1))
+            m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/[\d.]+", txt)
+            if m_rtt:
+                rtt_ms = round(float(m_rtt.group(1)), 1)
+                ok = loss_pct < 100.0
+        except Exception:
+            pass
+        out[key] = {"label": label, "host": host, "rtt_ms": rtt_ms, "loss_pct": loss_pct, "ok": ok}
+    return out
+
+
+def sync_nft_throttled_sets(relays: List[Dict[str, Any]], states: Dict[str, Dict[str, Any]]) -> None:
+    if subprocess.run(["which", "nft"], capture_output=True).returncode != 0:
+        return
+    for r in relays:
+        rid = r["id"]
+        st = states[rid]
+        blocked = (not st["ok"]) or st["throttled"]
+        for family, set_name, ip_val in [
+            ("v4", "throttled_relay_udp_v4", r.get("ipv4", "")),
+            ("v6", "throttled_relay_udp_v6", r.get("ipv6", "")),
+        ]:
+            if not ip_val:
+                continue
+            action = "add" if blocked else "delete"
+            subprocess.run(
+                ["nft", action, "element", "inet", "filter", set_name, "{", ip_val, "}"],
+                capture_output=True,
+            )
+
+
+def update_probe_sentinels(relays: List[Dict[str, Any]], states: Dict[str, Dict[str, Any]]) -> None:
+    PROBE_FLAG_DIR.mkdir(parents=True, exist_ok=True)
+    for r in relays:
+        rid = r["id"]
+        st = states[rid]
+        for kind in ("relay", "ai", "hedge"):
+            fpath = PROBE_FLAG_DIR / f"block-{kind}-{rid}"
+            should_block = (not st["ok"]) or (kind in ("relay", "ai") and st["throttled"])
+            if should_block:
+                fpath.write_text(f"{int(time.time())}\n", encoding="utf-8")
+            elif fpath.exists():
+                fpath.unlink()
+
+
+def sync_floating_dns(rt: Dict[str, Any], active_relay: Dict[str, Any]) -> str:
+    env_path = Path(rt.get("paths", {}).get("cf_env", "/var/lib/kuroshio/cf-dns.env"))
+    env = load_env(env_path)
+    auth_mode = env.get("CF_AUTH_MODE", rt.get("cloudflare", {}).get("auth_mode", "token")).lower()
+    zone_id = env.get("CF_ZONE_ID", "").strip()
+    token = env.get("CF_API_TOKEN", "").strip()
+    email = env.get("CF_EMAIL", "").strip()
+    gkey = env.get("CF_API_KEY", "").strip()
+
+    if not zone_id or (auth_mode == "token" and not token) or (auth_mode == "global_key" and (not email or not gkey)):
+        return "skipped(no-cf-env)"
+
+    headers = {"Content-Type": "application/json", "User-Agent": "Kuroshio-Watchdog/1.0"}
+    if auth_mode == "global_key":
+        headers["X-Auth-Email"] = email
+        headers["X-Auth-Key"] = gkey
+    else:
+        headers["Authorization"] = f"Bearer {token}"
+
+    def cf_req(method: str, path: str, body: Optional[dict] = None) -> dict:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(f"https://api.cloudflare.com/client/v4{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    dom = rt["domains"]
+    updates = [("A", dom["relay_floating_fqdn"], active_relay.get("ipv4", ""))]
+    if active_relay.get("ipv6") and dom.get("relay_floating_v6_fqdn"):
+        updates.append(("AAAA", dom["relay_floating_v6_fqdn"], active_relay["ipv6"]))
+
+    changed = False
+    try:
+        for rtype, rname, content in updates:
+            if not rname or not content:
+                continue
+            existing = cf_req("GET", f"/zones/{zone_id}/dns_records?type={rtype}&name={rname}").get("result") or []
+            if existing and existing[0].get("content") == content:
+                continue
+            payload = {"type": rtype, "name": rname, "content": content, "ttl": 60, "proxied": False}
+            if existing:
+                cf_req("PUT", f"/zones/{zone_id}/dns_records/{existing[0]['id']}", payload)
+            else:
+                cf_req("POST", f"/zones/{zone_id}/dns_records", payload)
+            changed = True
+        return f"synced->{active_relay['id']}" if changed else f"unchanged({active_relay['id']})"
+    except Exception as exc:
+        return f"error({str(exc)[:60]})"
+
+
+def main() -> int:
+    rt = load_json(RUNTIME_CFG_PATH, {})
+    relays: List[Dict[str, Any]] = sorted(rt.get("relays") or [], key=lambda r: int(r.get("priority", 10)))
+    if not relays:
+        return 0
+
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+
+    state_dir = Path(rt.get("paths", {}).get("state_dir", "/var/lib/kuroshio"))
+    state_path = state_dir / "relay-state.json"
+    prev_state = load_json(state_path, {})
+    prev_relays = prev_state.get("relays") or {}
+    token_path = Path(rt.get("paths", {}).get("probe_token", "/var/lib/kuroshio/probe-token"))
+    probe_token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else ""
+
+    now = int(time.time())
+    new_relays: Dict[str, Dict[str, Any]] = {}
+
+    for r in relays:
+        rid = r["id"]
+        ip4 = r.get("ipv4") or r["host"]
+        sni = r["host"]
+        dport = int(r.get("direct_exit_port", 10443))
+        prev_r = prev_relays.get(rid) or {}
+
+        tcp443_ok, rtt_443 = tcp_rtt_ms(ip4, 443)
+        tcp_dir_ok, rtt_dir = tcp_rtt_ms(ip4, dport)
+        rtt_ms = rtt_443 if tcp443_ok else rtt_dir
+
+        quic_ok = False
+        netstat: Dict[str, Any] = {}
+        if tcp_dir_ok and probe_token:
+            try:
+                code, body, _ = https_get_relay(ip4, sni, dport, "/__kuroshio_quic_probe", probe_token, timeout=5.0)
+                quic_ok = code == 200
+            except Exception:
+                quic_ok = False
+            try:
+                code, body, _ = https_get_relay(ip4, sni, dport, "/__kuroshio_netstat", probe_token, timeout=5.0)
+                if code == 200:
+                    netstat = json.loads(body.decode("utf-8", errors="ignore"))
+            except Exception:
+                netstat = {}
+
+        ok = tcp443_ok and tcp_dir_ok
+
+        # Bandwidth hysteresis & interval gating
+        prev_thr = bool(prev_r.get("throttled", False))
+        last_bw_ts = int(prev_r.get("last_bw_ts", 0))
+        bw_mbps = prev_r.get("bw_mbps")
+        bw_interval = int(r.get("throttled_bw_sec", 300)) if prev_thr else HEALTHY_BW_INTERVAL_SEC
+        enter_hits = int(prev_r.get("throttle_enter_hits", 0))
+        exit_hits = int(prev_r.get("throttle_exit_hits", 0))
+        throttled = prev_thr
+
+        if ok and (now - last_bw_ts >= bw_interval or bw_mbps is None):
+            measured = probe_steady_bandwidth_mbps(ip4, sni, dport, probe_token)
+            if measured is not None:
+                bw_mbps = measured
+                last_bw_ts = now
+                t_enter = float(r.get("throttle_enter_mbps", 2.0))
+                t_exit = float(r.get("throttle_exit_mbps", 6.0))
+                if not throttled:
+                    if measured < t_enter:
+                        enter_hits += 1
+                        if enter_hits >= CONFIRM_ENTER:
+                            throttled = True
+                            enter_hits = 0
+                    else:
+                        enter_hits = 0
+                else:
+                    if measured >= t_exit:
+                        exit_hits += 1
+                        if exit_hits >= CONFIRM_EXIT:
+                            throttled = False
+                            exit_hits = 0
+                    else:
+                        exit_hits = 0
+
+        new_relays[rid] = {
+            "id": rid,
+            "label": r.get("label", rid.upper()),
+            "flag_emoji": r.get("flag_emoji", "🇭🇰"),
+            "host": sni,
+            "ipv4": r.get("ipv4", ""),
+            "ipv6": r.get("ipv6", ""),
+            "priority": int(r.get("priority", 10)),
+            "network_mode": r.get("network_mode", "dual_stack_dnat"),
+            "quota_cycle": r.get("quota_cycle", "monthly"),
+            "quota_gb": float(r.get("quota_gb", 0)),
+            "ok": ok,
+            "quic_ok": quic_ok,
+            "throttled": throttled,
+            "bw_mbps": bw_mbps if bw_mbps is not None else 0.0,
+            "rtt_ms": rtt_ms,
+            "last_bw_ts": last_bw_ts,
+            "throttle_enter_hits": enter_hits,
+            "throttle_exit_hits": exit_hits,
+            "iface": str(netstat.get("iface", prev_r.get("iface", ""))),
+            "rx_bytes": int(netstat.get("rx_bytes", prev_r.get("rx_bytes", 0))),
+            "tx_bytes": int(netstat.get("tx_bytes", prev_r.get("tx_bytes", 0))),
+            "netstat_ts": int(netstat.get("ts", prev_r.get("netstat_ts", 0))),
+        }
+
+    # Pick highest-priority healthy & unthrottled relay
+    healthy_fast = [r for r in relays if new_relays[r["id"]]["ok"] and not new_relays[r["id"]]["throttled"]]
+    healthy_any = [r for r in relays if new_relays[r["id"]]["ok"]]
+    chosen = (healthy_fast or healthy_any or relays)[0]
+    active_id = chosen["id"]
+
+    update_probe_sentinels(relays, new_relays)
+    sync_nft_throttled_sets(relays, new_relays)
+    dns_status = sync_floating_dns(rt, chosen)
+
+    cn_targets = (rt.get("telemetry") or {}).get("cn_isp_targets") or {}
+    cn_isp_rtt = probe_cn_isp_targets(cn_targets)
+
+    prev_active = prev_state.get("active_relay")
+    if prev_active and prev_active != active_id:
+        notify(
+            rt,
+            f"中转主备切换: {prev_active} -> {active_id}",
+            f"当前主力中转已切换至 **{chosen.get('label', active_id)}** (`{chosen['host']}`)\nDNS 同步状态: `{dns_status}`",
+            level="warn",
+        )
+
+    state_doc = {
+        "ts": now,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "active_relay": active_id,
+        "active_host": chosen["host"],
+        "floating_fqdn": rt["domains"]["relay_floating_fqdn"],
+        "dns_sync": dns_status,
+        "relays": new_relays,
+        "relay_order": [r["id"] for r in relays],
+        "cn_isp_rtt": cn_isp_rtt,
+    }
+    atomic_write_json(state_path, state_doc)
+
+    # Structured single-line log (also parsed by Rust telemetry_history.rs for 7d backfill)
+    relay_tokens = []
+    for r in relays:
+        st = new_relays[r["id"]]
+        relay_tokens.append(
+            f"{r['id']}(ok={int(st['ok'])} bw={float(st['bw_mbps']):.2f} rtt={float(st['rtt_ms']):.1f} "
+            f"quic={int(st['quic_ok'])} thr={int(st['throttled'])})"
+        )
+    isp_tokens = [f"{k}={v['rtt_ms']:.1f}" for k, v in cn_isp_rtt.items() if v.get("ok")]
+    log_line = (
+        f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))} "
+        f"active={active_id} dns={dns_status} "
+        + " ".join(relay_tokens)
+        + (" cn_isp(" + " ".join(isp_tokens) + ")" if isp_tokens else "")
+    )
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as lf:
+            lf.write(log_line + "\n")
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

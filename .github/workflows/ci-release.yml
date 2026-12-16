@@ -1,0 +1,80 @@
+name: CI & Musl Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Secret hygiene scan
+        run: python3 scripts/check_secrets.py
+
+      - name: Python syntax & unit tests
+        run: |
+          python3 -m py_compile deploy.py kuroshio_lib/*.py server/landing/*.py server/relay/*.py client/*.py scripts/*.py tests/*.py
+          python3 -m unittest discover -s tests -v
+
+      - name: Validate & render example topologies
+        run: |
+          ./deploy.py validate -c examples/single-node.toml
+          ./deploy.py validate -c examples/multi-relay-pool.toml
+          ./deploy.py render -c examples/single-node.toml -o /tmp/render-solo
+          ./deploy.py render -c examples/multi-relay-pool.toml -o /tmp/render-multi
+
+      - name: Check Console inline JS syntax
+        run: |
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("console-rs/index.html", "utf8");
+            const m = html.match(/<script>([\s\S]*?)<\/script>/);
+            if (!m) process.exit(1);
+            new Function(m[1]);
+            console.log("index.html JS syntax OK");
+          '
+
+      - name: Rust unit tests (kuroshio-console)
+        working-directory: console-rs
+        run: cargo test --verbose
+
+  release-musl:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build static musl binary
+        run: |
+          chmod +x scripts/build_musl.sh
+          ./scripts/build_musl.sh ${{ matrix.target }}
+          cp console-rs/target/${{ matrix.target }}/release/kuroshio-console kuroshio-console-linux-${{ matrix.arch }}
+          sha256sum kuroshio-console-linux-${{ matrix.arch }} > kuroshio-console-linux-${{ matrix.arch }}.sha256
+
+      - name: Upload Release artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            kuroshio-console-linux-${{ matrix.arch }}
+            kuroshio-console-linux-${{ matrix.arch }}.sha256

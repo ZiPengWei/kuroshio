@@ -1,0 +1,104 @@
+# Kuroshio 示例 2：1 落地 + 3 阶梯中转池（月包主力 -> 每日刷新次主力 -> 纯 IPv4 NAT 不限流量保底）
+[project]
+brand_name = "Kuroshio"
+brand_emblem = "KS"
+sub_profile_name = "Kuroshio-TriRelay"
+region_badge = "TOKYO / NRT"
+
+[domains]
+base_domain = "example.com"
+landing_sub = "jp"
+edge_sub = "edge"
+ipv6_sub = "v6"
+relay_floating_sub = "hk"
+
+[cloudflare]
+auth_mode = "token"
+api_token = ""
+target_colo = "NRT"
+
+[secrets]
+vless_uuid = "00000000-0000-4000-8000-000000000001"
+warp_uuid = "00000000-0000-4000-8000-000000000002"
+hy2_password = "TRI_EXAMPLE_PASSWORD_REPLACE"
+sub_token = "0123456789abcdef0123456789abcdef"
+ws_path = "/ws-0123456789abcdef"
+landing_reality_private_key = "TRI_EXAMPLE_PRIV_REPLACE"
+landing_reality_public_key = "TRI_EXAMPLE_PUB_REPLACE"
+landing_reality_short_id = "0123456789abcdef"
+relay_reality_private_key = "TRI_EXAMPLE_RPRIV_REPLACE"
+relay_reality_public_key = "TRI_EXAMPLE_RPUB_REPLACE"
+relay_reality_short_id = "fedcba9876543210"
+probe_token = "0123456789abcdef0123456789abcdef0123456789abcdef"
+ai_learner_token = "fedcba9876543210fedcba9876543210fedcba9876543210"
+console_admin_user = "admin"
+console_initial_password = "TRI_EXAMPLE_ADMIN_PASS"
+
+[landing]
+id = "landing"
+label = "东京原生主力"
+flag_emoji = "🇯🇵"
+region_code = "JP"
+ssh_host = "198.51.100.10"
+public_ipv4 = "198.51.100.10"
+public_ipv6 = "2001:db8::10"
+quota_mode = "monthly"
+quota_gb = 2000.0
+
+[notify]
+provider = "wecom"
+webhook_url = ""
+
+[[relays]]
+id = "hk1"
+label = "HK1主力节点(1G·月流量包)"
+flag_emoji = "🇭🇰"
+subdomain = "hk1"
+priority = 1
+ssh_host = "203.0.113.11"
+public_ipv4 = "203.0.113.11"
+public_ipv6 = "2001:db8:1::11"
+network_mode = "dual_stack_dnat"
+quota_mode = "monthly"
+quota_gb = 500.0
+hy2_up_mbps = 50
+hy2_down_mbps = 300
+throttle_enter_mbps = 8.0
+throttle_exit_mbps = 15.0
+throttled_probe_interval_sec = 3600
+
+[[relays]]
+id = "hk2"
+label = "HK2次主力节点(200M·每日刷新)"
+flag_emoji = "🇭🇰"
+subdomain = "hk2"
+priority = 2
+ssh_host = "203.0.113.12"
+public_ipv4 = "203.0.113.12"
+public_ipv6 = "2001:db8:2::12"
+network_mode = "dual_stack_dnat"
+quota_mode = "daily"
+quota_gb = 20.0
+hy2_up_mbps = 45
+hy2_down_mbps = 200
+throttle_enter_mbps = 8.0
+throttle_exit_mbps = 15.0
+throttled_probe_interval_sec = 600
+
+[[relays]]
+id = "hk3"
+label = "HK3保底节点(30M·不限流量)"
+flag_emoji = "🇭🇰"
+subdomain = "hk3"
+priority = 3
+ssh_host = "203.0.113.13"
+public_ipv4 = "203.0.113.13"
+public_ipv6 = ""
+network_mode = "ipv4_nat_bridge"
+quota_mode = "unlimited"
+quota_gb = 0.0
+hy2_up_mbps = 30
+hy2_down_mbps = 45
+throttle_enter_mbps = 3.0
+throttle_exit_mbps = 6.0
+throttled_probe_interval_sec = 600

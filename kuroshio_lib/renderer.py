@@ -1,0 +1,1407 @@
+"""Declarative artifact renderer for Kuroshio (Landing + 0..N Relays + Console + Client)."""
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+
+def _write_text(path: Path, content: str, executable: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    if executable:
+        path.chmod(0o755)
+
+
+def _write_json(path: Path, data: Any) -> None:
+    _write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Runtime contract read by all Python landing daemons (/etc/kuroshio/cluster-runtime.json)."""
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    land = cfg["landing"]
+    cf = cfg["cloudflare"]
+    anti = cfg["anti_cn"]
+    tele = cfg["telemetry"]
+    con = cfg["console"]
+    proj = cfg["project"]
+
+    sub_dir = f"/var/www/kuroshio-site/sub/{sec['sub_token']}"
+    relays_rt = []
+    for idx, r in enumerate(cfg["relays"]):
+        relays_rt.append({
+            "id": r["id"],
+            "label": r["label"],
+            "flag_emoji": r["flag_emoji"],
+            "host": r["fqdn"],
+            "ipv4": r["public_ipv4"],
+            "ipv6": r["public_ipv6"],
+            "priority": r["priority"],
+            "network_mode": r["network_mode"],
+            "direct_exit_port": r["direct_exit_port"],
+            "backup_v4_port": r["backup_v4_port"],
+            "hy2_up_mbps": r["hy2_up_mbps"],
+            "hy2_down_mbps": r["hy2_down_mbps"],
+            "quota_cycle": r["quota_mode"],
+            "quota_gb": r["quota_gb"],
+            "quota_accounting": r["quota_accounting"],
+            "reset_day": r["reset_day"],
+            "reset_hour": r["reset_hour"],
+            "throttle_enter_mbps": r["throttle_enter_mbps"],
+            "throttle_exit_mbps": r["throttle_exit_mbps"],
+            "throttled_bw_sec": r["throttled_probe_interval_sec"],
+            "quic_http_fallback": r["network_mode"] == "ipv4_nat_bridge",
+            "probe_port": 9450 + idx,
+        })
+
+    return {
+        "brand_name": proj["brand_name"],
+        "sub_profile_name": proj["sub_profile_name"],
+        "utc_offset_hours": proj["utc_offset_hours"],
+        "domains": {
+            "base_domain": dom["base_domain"],
+            "landing_fqdn": dom["landing_fqdn"],
+            "edge_fqdn": dom["edge_fqdn"],
+            "ipv6_fqdn": dom["ipv6_fqdn"],
+            "relay_floating_fqdn": dom["relay_floating_fqdn"],
+            "relay_floating_v6_fqdn": dom["relay_floating_v6_fqdn"],
+        },
+        "landing": {
+            "id": land["id"],
+            "label": land["label"],
+            "flag_emoji": land["flag_emoji"],
+            "region_code": land["region_code"],
+            "ipv4": land["public_ipv4"],
+            "ipv6": land["public_ipv6"],
+            "hy2_port_hop_range": land["hy2_port_hop_range"],
+            "hy2_hop_interval_sec": land["hy2_hop_interval_sec"],
+            "hy2_up_mbps": land["hy2_up_mbps"],
+            "hy2_down_mbps": land["hy2_down_mbps"],
+            "enable_unbound_dot": land["enable_unbound_dot"],
+        },
+        "secrets": {
+            "vless_uuid": sec["vless_uuid"],
+            "warp_uuid": sec["warp_uuid"],
+            "hy2_password": sec["hy2_password"],
+            "sub_token": sec["sub_token"],
+            "ws_path": sec["ws_path"],
+            "landing_reality_public_key": sec["landing_reality_public_key"],
+            "landing_reality_short_id": sec["landing_reality_short_id"],
+            "relay_reality_public_key": sec["relay_reality_public_key"],
+            "relay_reality_short_id": sec["relay_reality_short_id"],
+        },
+        "cloudflare": {
+            "auth_mode": cf["auth_mode"],
+            "target_colo": cf["target_colo"],
+            "preferred_seeds_ct": cf["preferred_seeds_ct"],
+            "preferred_seeds_cmcc": cf["preferred_seeds_cmcc"],
+            "preferred_seeds_cu": cf["preferred_seeds_cu"],
+        },
+        "anti_cn": {
+            "enabled": anti["enabled"],
+            "bad_regions": anti["bad_regions"],
+            "enable_warp_outbound": anti["enable_warp_outbound"],
+            "enable_google_gfe_sticky": anti["enable_google_gfe_sticky"],
+        },
+        "telemetry": {
+            "cn_isp_targets": tele["cn_isp_targets"],
+        },
+        "paths": {
+            "state_dir": "/var/lib/kuroshio",
+            "sub_dir": sub_dir,
+            "clash_template": "/etc/sing-box/clash-template.yaml",
+            "singbox_config": "/etc/sing-box/config.json",
+            "probe_token": "/var/lib/kuroshio/probe-token",
+            "cf_env": "/var/lib/kuroshio/cf-dns.env",
+            "notify_script": "/usr/local/bin/kuroshio-notify.py",
+            "update_sub_script": "/usr/local/bin/update-cf-sub.py",
+            "console_loopback_port": con["loopback_port"],
+        },
+        "relays": relays_rt,
+    }
+
+
+def render_console_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Runtime config read by pure-Rust kuroshio-console (/etc/kuroshio/console-config.json)."""
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    land = cfg["landing"]
+    proj = cfg["project"]
+    con = cfg["console"]
+
+    services = ["sing-box", "nginx"]
+    if land["enable_unbound_dot"]:
+        services.append("unbound")
+    services.extend(["nftables", "systemd-timesyncd", "kuroshio-console", "fail2ban"])
+
+    ledger_nodes = [{
+        "id": land["id"],
+        "label": land["label"],
+        "mode": land["quota_mode"],
+        "quota_gb": land["quota_gb"],
+        "accounting": land["quota_accounting"],
+        "reset_day": land["reset_day"],
+        "reset_hour_cst": land["reset_hour"],
+    }]
+    for r in cfg["relays"]:
+        ledger_nodes.append({
+            "id": r["id"],
+            "label": r["label"],
+            "mode": r["quota_mode"],
+            "quota_gb": r["quota_gb"],
+            "accounting": r["quota_accounting"],
+            "reset_day": r["reset_day"],
+            "reset_hour_cst": r["reset_hour"],
+        })
+
+    return {
+        "brand_name": proj["brand_name"],
+        "brand_emblem": proj["brand_emblem"],
+        "sub_profile_name": proj["sub_profile_name"],
+        "region_badge": proj["region_badge"],
+        "listen_addr": f"127.0.0.1:{con['loopback_port']}",
+        "static_index": "/usr/local/share/kuroshio-console/index.html",
+        "base_domain": dom["base_domain"],
+        "landing_host": dom["landing_fqdn"],
+        "edge_host": dom["edge_fqdn"],
+        "ipv6_host": dom["ipv6_fqdn"],
+        "relay_floating_host": dom["relay_floating_fqdn"],
+        "allowed_hosts": [dom["edge_fqdn"], dom["landing_fqdn"], dom["ipv6_fqdn"]],
+        "sub_token": sec["sub_token"],
+        "sub_dir": f"/var/www/kuroshio-site/sub/{sec['sub_token']}",
+        "cert_path": "/etc/sing-box/cert/fullchain.pem",
+        "state_dir": "/var/lib/kuroshio",
+        "notify_script": "/usr/local/bin/kuroshio-notify.py",
+        "notify_env_path": "/var/lib/kuroshio/notify.env",
+        "watchdog_log_path": "/var/log/relay-watchdog.log",
+        "relays_configured": len(cfg["relays"]),
+        "monitored_services": services,
+        "ledger_nodes": ledger_nodes,
+    }
+
+
+def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    land = cfg["landing"]
+    anti = cfg["anti_cn"]
+    routing = cfg["routing"]
+
+    dns_servers: List[Dict[str, Any]] = []
+    if anti["enable_google_gfe_sticky"]:
+        dns_servers.append({
+            "tag": "sticky-hosts",
+            "type": "hosts",
+            "predefined": {},
+        })
+    if land["enable_unbound_dot"]:
+        dns_servers.append({
+            "tag": "local-unbound",
+            "type": "udp",
+            "server": "127.0.0.1",
+            "server_port": 5353,
+        })
+    dns_servers.extend([
+        {"tag": "cf-doh", "type": "https", "server": "1.1.1.1"},
+        {"tag": "google-doh", "type": "https", "server": "8.8.8.8"},
+    ])
+    final_dns = "local-unbound" if land["enable_unbound_dot"] else "cf-doh"
+
+    endpoints: List[Dict[str, Any]] = []
+    if anti["enable_warp_outbound"] and anti.get("warp_private_key"):
+        addr = [anti.get("warp_v4") or "172.16.0.2/32"]
+        if anti.get("warp_v6"):
+            addr.append(anti["warp_v6"])
+        endpoints.append({
+            "type": "wireguard",
+            "tag": "warp-egress",
+            "address": addr,
+            "private_key": anti["warp_private_key"],
+            "peers": [{
+                "address": "162.159.192.1",
+                "port": 2408,
+                "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                "allowed_ips": ["0.0.0.0/0", "::/0"],
+                "reserved": anti.get("warp_reserved") or [0, 0, 0],
+            }],
+            "mtu": 1280,
+        })
+
+    route_rules: List[Dict[str, Any]] = [
+        {"action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"port": [25, 143, 585], "action": "reject"},
+        {"domain_suffix": routing.get("extra_lan_suffixes") or [".local", ".lan", ".internal"], "action": "reject"},
+    ]
+    if endpoints:
+        route_rules.append({
+            "auth_user": ["kuroshio-warp"],
+            "outbound": "warp-egress",
+        })
+
+    sb: Dict[str, Any] = {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {
+            "servers": dns_servers,
+            "final": final_dns,
+            "strategy": "prefer_ipv4",
+            "cache_capacity": 8192,
+        },
+        "inbounds": [
+            {
+                "type": "vless",
+                "tag": "vless-reality-in",
+                "listen": "::",
+                "listen_port": 443,
+                "tcp_fast_open": True,
+                "tcp_keep_alive": "15s",
+                "tcp_keep_alive_interval": "10s",
+                "users": [
+                    {"name": "kuroshio", "uuid": sec["vless_uuid"], "flow": "xtls-rprx-vision"},
+                    {"name": "kuroshio-warp", "uuid": sec["warp_uuid"], "flow": "xtls-rprx-vision"},
+                ],
+                "tls": {
+                    "enabled": True,
+                    "server_name": dom["landing_fqdn"],
+                    "reality": {
+                        "enabled": True,
+                        "handshake": {"server": "127.0.0.1", "server_port": cfg["console"]["https_port"]},
+                        "private_key": sec["landing_reality_private_key"],
+                        "short_id": [sec["landing_reality_short_id"]],
+                        "max_time_difference": "3m",
+                    },
+                },
+            },
+            {
+                "type": "hysteria2",
+                "tag": "hy2-in",
+                "listen": "::",
+                "listen_port": 443,
+                "users": [{"name": "kuroshio", "password": sec["hy2_password"]}],
+                "tls": {
+                    "enabled": True,
+                    "server_name": dom["landing_fqdn"],
+                    "alpn": ["h3"],
+                    "certificate_path": "/etc/sing-box/cert/fullchain.pem",
+                    "key_path": "/etc/sing-box/cert/privkey.pem",
+                },
+                "masquerade": "http://127.0.0.1:9080",
+            },
+            {
+                "type": "vless",
+                "tag": "vless-ws-in",
+                "listen": "127.0.0.1",
+                "listen_port": 10086,
+                "tcp_keep_alive": "15s",
+                "tcp_keep_alive_interval": "10s",
+                "users": [
+                    {"name": "kuroshio", "uuid": sec["vless_uuid"]},
+                    {"name": "kuroshio-warp", "uuid": sec["warp_uuid"]},
+                ],
+                "transport": {"type": "ws", "path": sec["ws_path"]},
+            },
+        ],
+        "outbounds": [
+            {
+                "type": "direct",
+                "tag": "direct",
+                "tcp_keep_alive": "15s",
+                "tcp_keep_alive_interval": "10s",
+                "tcp_fast_open": True,
+            }
+        ],
+        "route": {
+            "default_domain_resolver": {"server": final_dns, "strategy": "prefer_ipv4"},
+            "rules": route_rules,
+            "final": "direct",
+        },
+    }
+    if endpoints:
+        sb["endpoints"] = endpoints
+    return sb
+
+
+def render_landing_nginx_conf(cfg: Dict[str, Any]) -> str:
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    con = cfg["console"]
+    cf = cfg["cloudflare"]
+    brand = cfg["project"]["sub_profile_name"]
+    sub_tok = sec["sub_token"]
+    ws_path = sec["ws_path"]
+
+    mtls_block = ""
+    if cf["enable_authenticated_origin_pulls"]:
+        mtls_block = """    ssl_client_certificate /etc/nginx/cloudflare-origin-pull-ca.pem;
+    ssl_verify_client optional;
+"""
+
+    probe_servers = []
+    for idx, r in enumerate(cfg["relays"]):
+        pport = 9450 + idx
+        rid = r["id"]
+        probe_servers.append(f"""server {{
+    listen 127.0.0.1:{pport};
+    server_name _;
+    access_log off;
+    location = /probe/relay {{
+        if (-f /run/kuroshio-probe/block-relay-{rid}) {{ return 444; }}
+        return 204;
+    }}
+    location = /probe/ai {{
+        if (-f /run/kuroshio-probe/block-ai-{rid}) {{ return 444; }}
+        return 204;
+    }}
+    location = /probe/hedge {{
+        if (-f /run/kuroshio-probe/block-hedge-{rid}) {{ return 444; }}
+        return 204;
+    }}
+}}""")
+
+    return f"""include /etc/nginx/snippets/china-isp-geo.conf;
+
+ssl_session_cache shared:SSL:30m;
+ssl_session_timeout 15m;
+ssl_session_tickets off;
+
+upstream singbox_ws {{
+    server 127.0.0.1:10086;
+}}
+
+upstream kuroshio_console {{
+    server 127.0.0.1:{con['loopback_port']};
+}}
+
+server {{
+    listen 127.0.0.1:9080 default_server;
+    server_name _;
+    access_log off;
+    return 444;
+}}
+
+server {{
+    listen 127.0.0.1:9080;
+    server_name {dom['landing_fqdn']} {dom['ipv6_fqdn']} {dom['edge_fqdn']};
+    server_tokens off;
+    access_log off;
+    root /var/www/kuroshio-site;
+    index index.html;
+
+    location = / {{ try_files /index.html =404; }}
+    location = /robots.txt {{ try_files /robots.txt =404; }}
+}}
+
+server {{
+    listen 127.0.0.1:{con['https_port']} ssl http2 default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}}
+
+server {{
+    listen 127.0.0.1:{con['https_port']} ssl http2;
+    server_name {dom['landing_fqdn']} {dom['ipv6_fqdn']} {dom['edge_fqdn']};
+    server_tokens off;
+    access_log off;
+
+    ssl_certificate /etc/sing-box/cert/fullchain.pem;
+    ssl_certificate_key /etc/sing-box/cert/privkey.pem;
+    ssl_protocols TLSv1.3;
+{mtls_block}
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    root /var/www/kuroshio-site;
+    index index.html;
+
+    location = {ws_path} {{
+        if ($http_x_kuroshio_probe = "1") {{
+            add_header Cache-Control "no-store" always;
+            return 204;
+        }}
+        proxy_pass http://singbox_ws;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }}
+
+    location = /sub/{sub_tok}/clash.yaml {{
+        default_type text/yaml;
+        charset utf-8;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        add_header Content-Disposition "attachment; filename={brand}.yaml" always;
+        add_header X-Kuroshio-ISP $resolved_isp always;
+        try_files /sub/{sub_tok}/clash-$resolved_isp.yaml /sub/{sub_tok}/clash.yaml =404;
+    }}
+
+    location = /sub/{sub_tok}/nodes.txt {{
+        default_type text/plain;
+        charset utf-8;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        add_header X-Kuroshio-ISP $resolved_isp always;
+        try_files /sub/{sub_tok}/nodes-$resolved_isp.txt /sub/{sub_tok}/nodes.txt =404;
+    }}
+
+    location ^~ {con['base_path']} {{
+        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Trusted-Client-IP $trusted_sub_client_ip;
+        proxy_set_header X-Kuroshio-ISP $resolved_isp;
+        proxy_read_timeout 60s;
+    }}
+
+    location / {{ try_files $uri $uri/ /index.html; }}
+}}
+
+{chr(10).join(probe_servers)}
+"""
+
+
+def render_landing_nftables(cfg: Dict[str, Any]) -> str:
+    land = cfg["landing"]
+    ssh_port = int(land["hardened_ssh_port"])
+    hop_start, hop_end = str(land["hy2_port_hop_range"]).split("-")
+
+    counters = []
+    counter_rules = []
+    for r in cfg["relays"]:
+        rid = r["id"]
+        counters.append(f"    counter {rid}_rx {{}}")
+        if r.get("public_ipv4"):
+            counter_rules.append(f"        ip saddr {r['public_ipv4']} counter name {rid}_rx")
+        if r.get("public_ipv6"):
+            counter_rules.append(f"        ip6 saddr {r['public_ipv6']} counter name {rid}_rx")
+
+    counters_block = "\n".join(counters)
+    counter_rules_block = "\n".join(counter_rules)
+
+    return f"""#!/usr/sbin/nft -f
+flush ruleset
+
+table inet filter {{
+    set throttled_relay_udp_v4 {{
+        type ipv4_addr
+    }}
+    set throttled_relay_udp_v6 {{
+        type ipv6_addr
+    }}
+{counters_block}
+
+    chain input {{
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        ip protocol icmp accept
+        ip6 nexthdr ipv6-icmp accept
+        ip saddr @throttled_relay_udp_v4 udp dport 443 drop
+        ip6 saddr @throttled_relay_udp_v6 udp dport 443 drop
+{counter_rules_block}
+        tcp dport {ssh_port} accept
+        tcp dport 443 accept
+        udp dport 443 accept
+        udp dport {hop_start}-{hop_end} accept
+    }}
+
+    chain forward {{
+        type filter hook forward priority 0; policy drop;
+    }}
+
+    chain output {{
+        type filter hook output priority 0; policy accept;
+    }}
+
+    chain mss_clamp {{
+        type filter hook postrouting priority mangle; policy accept;
+        oifname != "lo" tcp flags syn / syn,rst ip protocol tcp tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size set rt mtu
+        oifname != "lo" tcp flags syn / syn,rst ip protocol tcp tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size > 1360 tcp option maxseg size set 1360
+        oifname != "lo" tcp flags syn / syn,rst ip6 nexthdr tcp tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size > 1340 tcp option maxseg size set 1340
+    }}
+}}
+
+table inet nat {{
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport {hop_start}-{hop_end} redirect to :443
+    }}
+}}
+"""
+
+
+def render_clash_template(cfg: Dict[str, Any]) -> str:
+    """Render an adaptive Clash / Mihomo YAML template supporting both 0 relays and N relays."""
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    land = cfg["landing"]
+    cf = cfg["cloudflare"]
+    routing = cfg["routing"]
+    con = cfg["console"]
+    has_relays = len(cfg["relays"]) > 0
+
+    flag_l = land["flag_emoji"]
+    r_flag = cfg["relays"][0]["flag_emoji"] if has_relays else flag_l
+    r_up = cfg["relays"][0]["hy2_up_mbps"] if has_relays else land["hy2_up_mbps"]
+    r_down = cfg["relays"][0]["hy2_down_mbps"] if has_relays else land["hy2_down_mbps"]
+    r_direct_port = cfg["relays"][0]["direct_exit_port"] if has_relays else 10443
+    r_backup_port = cfg["relays"][0]["backup_v4_port"] if has_relays else 11443
+    seeds = (cf["preferred_seeds_ct"] + ["172.64.229.50", "172.64.229.88", "172.64.229.156", "104.18.42.150"])[:4]
+
+    proxies_lines: List[str] = ["proxies:"]
+    if has_relays:
+        proxies_lines.extend([
+            f'  - name: "{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
+            "    type: vless",
+            f"    server: {dom['relay_floating_fqdn']}",
+            "    port: 443",
+            f"    uuid: {sec['vless_uuid']}",
+            "    network: tcp",
+            "    tls: true",
+            "    udp: true",
+            "    packet-encoding: xudp",
+            "    flow: xtls-rprx-vision",
+            f"    servername: {dom['landing_fqdn']}",
+            "    reality-opts:",
+            f"      public-key: {sec['landing_reality_public_key']}",
+            f"      short-id: {sec['landing_reality_short_id']}",
+            "    client-fingerprint: safari",
+            f'  - name: "{flag_l} 落地原生 · 中转GIA备线 (TCP:{r_backup_port})"',
+            "    type: vless",
+            f"    server: {dom['relay_floating_fqdn']}",
+            f"    port: {r_backup_port}",
+            f"    uuid: {sec['vless_uuid']}",
+            "    network: tcp",
+            "    tls: true",
+            "    udp: true",
+            "    packet-encoding: xudp",
+            "    flow: xtls-rprx-vision",
+            f"    servername: {dom['landing_fqdn']}",
+            "    reality-opts:",
+            f"      public-key: {sec['landing_reality_public_key']}",
+            f"      short-id: {sec['landing_reality_short_id']}",
+            "    client-fingerprint: safari",
+            f'  - name: "🚅 落地原生 · 中转GIA高速 (Hysteria2)"',
+            "    type: hysteria2",
+            f"    server: {dom['relay_floating_fqdn']}",
+            "    port: 443",
+            f'    password: "{sec["hy2_password"]}"',
+            f'    auth: "{sec["hy2_password"]}"',
+            f'    up: "{r_up} Mbps"',
+            f'    down: "{r_down} Mbps"',
+            f"    sni: {dom['landing_fqdn']}",
+            "    alpn: [h3]",
+            "    skip-cert-verify: false",
+            f'  - name: "{r_flag} 中转精品 · Hysteria2 极速直出"',
+            "    type: hysteria2",
+            f"    server: {dom['relay_floating_fqdn']}",
+            f"    port: {r_direct_port}",
+            f'    password: "{sec["hy2_password"]}"',
+            f'    auth: "{sec["hy2_password"]}"',
+            f'    up: "{r_up} Mbps"',
+            f'    down: "{r_down} Mbps"',
+            f"    sni: {dom['relay_floating_fqdn']}",
+            "    alpn: [h3]",
+            "    skip-cert-verify: false",
+            f'  - name: "{r_flag} 中转精品 · Reality 极稳直出"',
+            "    type: vless",
+            f"    server: {dom['relay_floating_fqdn']}",
+            f"    port: {r_direct_port}",
+            f"    uuid: {sec['vless_uuid']}",
+            "    network: tcp",
+            "    tls: true",
+            "    udp: true",
+            "    packet-encoding: xudp",
+            "    flow: xtls-rprx-vision",
+            f"    servername: {dom['relay_floating_fqdn']}",
+            "    reality-opts:",
+            f"      public-key: {sec['relay_reality_public_key']}",
+            f"      short-id: {sec['relay_reality_short_id']}",
+            "    client-fingerprint: safari",
+        ])
+
+    for i, sip in enumerate(seeds, 1):
+        tag = "自动更新·WS" if i <= 2 else "极速保底·WS"
+        proxies_lines.extend([
+            f'  - name: "{flag_l} 落地原生 · CF优选{i} ({tag})"',
+            "    type: vless",
+            f"    server: {sip}",
+            "    port: 443",
+            f"    uuid: {sec['vless_uuid']}",
+            "    network: ws",
+            "    tls: true",
+            "    udp: true",
+            f"    servername: {dom['edge_fqdn']}",
+            "    client-fingerprint: safari",
+            "    ws-opts:",
+            f"      path: {sec['ws_path']}",
+            "      headers:",
+            f"        Host: {dom['edge_fqdn']}",
+        ])
+
+    proxies_lines.extend([
+        f'  - name: "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+        "    type: vless",
+        f"    server: {dom['landing_fqdn']}",
+        "    port: 443",
+        f"    uuid: {sec['vless_uuid']}",
+        "    network: tcp",
+        "    tls: true",
+        "    udp: true",
+        "    packet-encoding: xudp",
+        "    flow: xtls-rprx-vision",
+        f"    servername: {dom['landing_fqdn']}",
+        "    reality-opts:",
+        f"      public-key: {sec['landing_reality_public_key']}",
+        f"      short-id: {sec['landing_reality_short_id']}",
+        "    client-fingerprint: safari",
+        f'  - name: "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
+        "    type: hysteria2",
+        f"    server: {dom['landing_fqdn']}",
+        "    port: 443",
+        f'    ports: "{land["hy2_port_hop_range"]}"',
+        f"    hop-interval: {land['hy2_hop_interval_sec']}",
+        f'    password: "{sec["hy2_password"]}"',
+        f'    auth: "{sec["hy2_password"]}"',
+        f'    up: "{land["hy2_up_mbps"]} Mbps"',
+        f'    down: "{land["hy2_down_mbps"]} Mbps"',
+        f"    sni: {dom['landing_fqdn']}",
+        "    alpn: [h3]",
+        "    skip-cert-verify: false",
+    ])
+    if land.get("public_ipv6"):
+        proxies_lines.extend([
+            f'  - name: "{flag_l} 落地原生 · IPv6原生直连"',
+            "    type: vless",
+            f'    server: "{land["public_ipv6"]}"',
+            "    port: 443",
+            f"    uuid: {sec['vless_uuid']}",
+            "    network: tcp",
+            "    tls: true",
+            "    udp: true",
+            "    packet-encoding: xudp",
+            "    flow: xtls-rprx-vision",
+            f"    servername: {dom['landing_fqdn']}",
+            "    reality-opts:",
+            f"      public-key: {sec['landing_reality_public_key']}",
+            f"      short-id: {sec['landing_reality_short_id']}",
+            "    client-fingerprint: safari",
+        ])
+
+    cf_names = [
+        f'"{flag_l} 落地原生 · CF优选1 (自动更新·WS)"',
+        f'"{flag_l} 落地原生 · CF优选2 (自动更新·WS)"',
+        f'"{flag_l} 落地原生 · CF优选3 (极速保底·WS)"',
+        f'"{flag_l} 落地原生 · CF优选4 (极速保底·WS)"',
+    ]
+    landing_tcp_names = cf_names + [f'"{flag_l} 落地原生 · Reality 极稳 (TCP直连)"']
+    relay_tcp_names = (
+        [
+            f'"{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
+            f'"{flag_l} 落地原生 · 中转GIA备线 (TCP:{r_backup_port})"',
+        ]
+        if has_relays
+        else []
+    )
+    ai_pool = relay_tcp_names + landing_tcp_names
+    hedge_pool = [f'"{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"'] + cf_names[:2] + [f'"{flag_l} 落地原生 · Reality 极稳 (TCP直连)"']
+
+    groups_lines = [
+        "proxy-groups:",
+        '  - name: "🚀 节点选择"',
+        "    type: select",
+        "    proxies:",
+        '      - "⚡ 自动最优"',
+        '      - "⚡ CF优选自动选最快"',
+        '      - "🛡️ AI 零丢包自动容灾"',
+    ]
+    if has_relays:
+        groups_lines.extend([
+            f'      - "🚅 落地原生 · 中转GIA高速 (Hysteria2)"',
+            f'      - "{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
+        ])
+    groups_lines.extend([
+        f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+        f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
+        '  - name: "🤖 AI 服务"',
+        "    type: select",
+        "    proxies:",
+        '      - "🛡️ AI 零丢包自动容灾"',
+        '      - "⚡ CF优选自动选最快"',
+        f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+        '  - name: "📺 视频与大流量分流"',
+        "    type: select",
+        "    proxies:",
+        '      - "📺 视频大流量自动选快"',
+        '      - "🧭 落地直连极速容灾"',
+        '      - "⚡ CF优选自动选最快"',
+        f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+        f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
+    ])
+    if has_relays:
+        groups_lines.extend([
+            f'  - name: "{r_flag} 中转直出专线"',
+            "    type: select",
+            "    proxies:",
+            f'      - "{r_flag} 中转精品 · Reality 极稳直出"',
+            f'      - "{r_flag} 中转精品 · Hysteria2 极速直出"',
+            '  - name: "🛡️ AI 中转直出容灾"',
+            "    type: fallback",
+            "    hidden: true",
+            "    url: https://www.gstatic.com/generate_204",
+            "    interval: 45",
+            "    timeout: 2200",
+            "    max-failed-times: 2",
+            "    proxies:",
+            f'      - "{r_flag} 中转精品 · Reality 极稳直出"',
+            f'      - {cf_names[0]}',
+            f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+        ])
+
+    groups_lines.extend([
+        '  - name: "⚡ 自动最优"',
+        "    type: url-test",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 45",
+        "    timeout: 1600",
+        "    tolerance: 35",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in ai_pool] + [
+        '  - name: "🛡️ AI 零丢包自动容灾"',
+        "    type: url-test",
+        "    hidden: true",
+        "    lazy: false",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 45",
+        "    timeout: 1500",
+        "    tolerance: 45",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in ai_pool] + [
+        '  - name: "🛡️ AI 异构逃生专组"',
+        "    type: fallback",
+        "    hidden: true",
+        "    lazy: false",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 45",
+        "    timeout: 1800",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in hedge_pool] + [
+        '  - name: "⚡ CF优选自动选最快"',
+        "    type: url-test",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 90",
+        "    timeout: 1800",
+        "    tolerance: 25",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in cf_names] + [
+        '  - name: "📺 视频大流量自动选快"',
+        "    type: url-test",
+        "    hidden: true",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 90",
+        "    timeout: 1800",
+        "    tolerance: 25",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in cf_names] + [
+        '  - name: "🧭 落地直连极速容灾"',
+        "    type: fallback",
+        "    hidden: true",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 45",
+        "    timeout: 2000",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in landing_tcp_names] + [
+        f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
+    ])
+
+    rule_providers_base = f"https://{dom['edge_fqdn']}{con['base_path']}/rules/{sec['sub_token']}"
+    rules_lines = [
+        "rule-providers:",
+        "  learned-ai-jp:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        f"    url: {rule_providers_base}/jp_gia",
+        "    path: ./ruleset/kuroshio-ai-jp.yaml",
+        "    interval: 300",
+        "  learned-ai-hk:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        f"    url: {rule_providers_base}/hk_gia",
+        "    path: ./ruleset/kuroshio-ai-hk.yaml",
+        "    interval: 300",
+        "  learned-ai-cf:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        f"    url: {rule_providers_base}/cf_opt",
+        "    path: ./ruleset/kuroshio-ai-cf.yaml",
+        "    interval: 300",
+        "  learned-ai-direct:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        f"    url: {rule_providers_base}/direct",
+        "    path: ./ruleset/kuroshio-ai-direct.yaml",
+        "    interval: 300",
+        "  telegramcidr:",
+        "    type: http",
+        "    behavior: ipcidr",
+        "    format: yaml",
+        "    url: https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt",
+        "    path: ./ruleset/telegramcidr.yaml",
+        "    interval: 86400",
+        "  direct:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        "    url: https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+        "    path: ./ruleset/direct.yaml",
+        "    interval: 86400",
+        "  proxy:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        "    url: https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt",
+        "    path: ./ruleset/proxy.yaml",
+        "    interval: 86400",
+        "  cncidr:",
+        "    type: http",
+        "    behavior: ipcidr",
+        "    format: yaml",
+        "    url: https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt",
+        "    path: ./ruleset/cncidr.yaml",
+        "    interval: 86400",
+        "",
+        "rules:",
+        f"  - DOMAIN-SUFFIX,{dom['base_domain']},DIRECT",
+    ]
+    for d in routing.get("direct_bypass_domains") or []:
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},DIRECT")
+    rules_lines.extend([
+        "  - RULE-SET,learned-ai-direct,DIRECT",
+        "  - RULE-SET,learned-ai-jp,🤖 AI 服务",
+        f"  - RULE-SET,learned-ai-hk,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
+        "  - RULE-SET,learned-ai-cf,⚡ CF优选自动选最快",
+        "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT",
+    ])
+    for d in routing.get("landing_locked_domains") or []:
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🤖 AI 服务")
+    if has_relays:
+        for d in routing.get("relay_locked_domains") or []:
+            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+            rules_lines.append(f"  - DOMAIN-SUFFIX,{d},{r_flag} 中转直出专线")
+    rules_lines.extend([
+        "  - DOMAIN,youtubei.googleapis.com,📺 视频与大流量分流",
+        "  - DOMAIN,youtube.googleapis.com,📺 视频与大流量分流",
+        "  - DOMAIN-SUFFIX,openai.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,anthropic.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,claude.ai,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,claude.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,gemini.google.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,githubcopilot.com,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,openrouter.ai,🤖 AI 服务",
+    ])
+    if routing.get("media_apps_via_landing", True):
+        rules_lines.extend([
+            "  - RULE-SET,telegramcidr,📺 视频与大流量分流,no-resolve",
+            "  - DOMAIN-SUFFIX,t.me,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,telegram.org,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,discord.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,discordapp.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,youtube.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,googlevideo.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,x.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,twitter.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,twimg.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,instagram.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,tiktok.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,reddit.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,netflix.com,📺 视频与大流量分流",
+        ])
+    rules_lines.extend([
+        "  - RULE-SET,direct,DIRECT",
+        "  - RULE-SET,cncidr,DIRECT,no-resolve",
+        "  - GEOIP,CN,DIRECT",
+        "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+        "  - MATCH,🚀 节点选择",
+    ])
+
+    header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
+# Mode: {'Multi-Relay Pool (' + str(len(cfg['relays'])) + ' relays)' if has_relays else 'Single Landing Node'}
+mixed-port: 7897
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: true
+unified-delay: true
+tcp-concurrent: true
+keep-alive-idle: 12
+keep-alive-interval: 10
+geodata-loader: memconservative
+quic-go-disable-ecn: true
+quic-go-disable-gso: true
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  cache-algorithm: arc
+  respect-rules: true
+  follow-rule: true
+  direct-nameserver-follow-policy: true
+  direct-nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+  fake-ip-filter:
+    - "+.lan"
+    - "+.local"
+    - "time.*.com"
+    - "ntp.*.com"
+"""
+    return header + "\n" + "\n".join(proxies_lines) + "\n\n" + "\n".join(groups_lines) + "\n\n" + "\n".join(rules_lines) + "\n"
+
+
+def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: Path) -> None:
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    land = cfg["landing"]
+    rid = relay["id"]
+    is_nat_bridge = relay["network_mode"] == "ipv4_nat_bridge"
+    land_v6 = land.get("public_ipv6")
+    primary_remote = f"[{land_v6}]:443" if (land_v6 and not is_nat_bridge and relay.get("public_ipv6")) else f"{land['public_ipv4']}:443"
+
+    # 1. realm config (pure TCP zero-copy relay)
+    realm_cfg = {
+        "log": {"level": "warn", "output": "stderr"},
+        "network": {
+            "no_tcp": False,
+            "use_udp": False,
+            "zero_copy": True,
+            "tcp_timeout": 3,
+            "tcp_keepalive": 15,
+        },
+        "endpoints": [
+            {"listen": "0.0.0.0:443", "remote": primary_remote},
+            {"listen": f"0.0.0.0:{relay['backup_v4_port']}", "remote": f"{land['public_ipv4']}:443"},
+        ],
+    }
+    _write_json(out_dir / "etc/kuroshio-relay/realm.json", realm_cfg)
+
+    # 2. relay sing-box config (:10443 direct exit + optional :443/udp hy2->landing bridge for IPv4 NAT relays)
+    inbounds: List[Dict[str, Any]] = [
+        {
+            "type": "vless",
+            "tag": "relay-reality-in",
+            "listen": "::",
+            "listen_port": relay["direct_exit_port"],
+            "tcp_fast_open": True,
+            "users": [{"name": "kuroshio", "uuid": sec["vless_uuid"], "flow": "xtls-rprx-vision"}],
+            "tls": {
+                "enabled": True,
+                "server_name": dom["relay_floating_fqdn"],
+                "reality": {
+                    "enabled": True,
+                    "handshake": {"server": "127.0.0.1", "server_port": 9443},
+                    "private_key": sec["relay_reality_private_key"],
+                    "short_id": [sec["relay_reality_short_id"]],
+                    "max_time_difference": "3m",
+                },
+            },
+        },
+        {
+            "type": "hysteria2",
+            "tag": "relay-hy2-in",
+            "listen": "::",
+            "listen_port": relay["direct_exit_port"],
+            "users": [{"name": "kuroshio", "password": sec["hy2_password"]}],
+            "tls": {
+                "enabled": True,
+                "server_name": dom["relay_floating_fqdn"],
+                "alpn": ["h3"],
+                "certificate_path": "/etc/sing-box/cert/fullchain.pem",
+                "key_path": "/etc/sing-box/cert/privkey.pem",
+            },
+        },
+    ]
+    outbounds: List[Dict[str, Any]] = [{"type": "direct", "tag": "direct", "tcp_fast_open": True}]
+    rules: List[Dict[str, Any]] = [{"port": [25, 143, 585], "action": "reject"}]
+
+    if is_nat_bridge:
+        inbounds.append({
+            "type": "hysteria2",
+            "tag": "relay-hy2-bridge-in",
+            "listen": "0.0.0.0",
+            "listen_port": 443,
+            "users": [{"name": "kuroshio", "password": sec["hy2_password"]}],
+            "tls": {
+                "enabled": True,
+                "server_name": dom["landing_fqdn"],
+                "alpn": ["h3"],
+                "certificate_path": "/etc/sing-box/cert/landing-fullchain.pem",
+                "key_path": "/etc/sing-box/cert/landing-privkey.pem",
+            },
+        })
+        outbounds.append({
+            "type": "vless",
+            "tag": "landing-reality-out",
+            "server": land["public_ipv4"],
+            "server_port": 443,
+            "uuid": sec["vless_uuid"],
+            "flow": "xtls-rprx-vision",
+            "tls": {
+                "enabled": True,
+                "server_name": dom["landing_fqdn"],
+                "utls": {"enabled": True, "fingerprint": "safari"},
+                "reality": {
+                    "enabled": True,
+                    "public_key": sec["landing_reality_public_key"],
+                    "short_id": sec["landing_reality_short_id"],
+                },
+            },
+        })
+        rules.insert(0, {"inbound": ["relay-hy2-bridge-in"], "outbound": "landing-reality-out"})
+
+    _write_json(out_dir / "etc/sing-box/config.json", {
+        "log": {"level": "warn", "timestamp": True},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"rules": rules, "final": "direct"},
+    })
+
+    # 3. loopback nginx (9443) for REALITY self-steal + /bw-probe.bin + /__kuroshio_netstat
+    _write_text(out_dir / "etc/nginx/conf.d/relay-local.conf", f"""server {{
+    listen 127.0.0.1:9443 ssl http2 default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}}
+
+server {{
+    listen 127.0.0.1:9443 ssl http2;
+    server_name {dom['relay_floating_fqdn']} {relay['fqdn']} {dom['relay_floating_v6_fqdn']};
+    ssl_certificate /etc/sing-box/cert/fullchain.pem;
+    ssl_certificate_key /etc/sing-box/cert/privkey.pem;
+    ssl_protocols TLSv1.3;
+    access_log off;
+
+    root /var/www/kuroshio-relay;
+    index index.html;
+
+    location = /bw-probe.bin {{
+        gzip off;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        try_files /bw-probe.bin =404;
+    }}
+
+    location = /__kuroshio_quic_probe {{
+        proxy_pass http://127.0.0.1:9449;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_read_timeout 5s;
+    }}
+
+    location = /__kuroshio_netstat {{
+        proxy_pass http://127.0.0.1:9449;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_read_timeout 5s;
+    }}
+
+    location / {{ try_files $uri $uri/ /index.html; }}
+}}
+""")
+
+    # 4. relay nftables (UDP 443 DNAT to landing for dual-stack relays, pure accept for NAT bridge)
+    nat_block = ""
+    if not is_nat_bridge:
+        dnat_rules = [f"        ip daddr != 127.0.0.0/8 udp dport 443 dnat ip to {land['public_ipv4']}:443"]
+        if land_v6 and relay.get("public_ipv6"):
+            dnat_rules.append(f"        ip6 daddr != ::1 udp dport 443 dnat ip6 to [{land_v6}]:443")
+        nat_block = f"""
+table inet nat {{
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+{chr(10).join(dnat_rules)}
+    }}
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        udp dport 443 masquerade
+    }}
+}}
+"""
+    _write_text(out_dir / "etc/nftables.conf", f"""#!/usr/sbin/nft -f
+# Relay node: {rid} (mode={relay['network_mode']})
+flush ruleset
+
+table inet filter {{
+    chain input {{
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        ip protocol icmp accept
+        ip6 nexthdr ipv6-icmp accept
+        tcp dport {int(relay['hardened_ssh_port'])} accept
+        tcp dport {{ 443, {int(relay['direct_exit_port'])}, {int(relay['backup_v4_port'])} }} accept
+        udp dport {{ 443, {int(relay['direct_exit_port'])} }} accept
+    }}
+    chain forward {{
+        type filter hook forward priority 0; policy {'drop' if is_nat_bridge else 'accept'};
+    }}
+    chain output {{
+        type filter hook output priority 0; policy accept;
+    }}
+}}
+{nat_block}""")
+
+
+    # 5. systemd unit for loopback relay probe & NIC counter agent
+    _write_text(out_dir / "etc/systemd/system/kuroshio-relay-probe.service", """[Unit]
+Description=Kuroshio Relay Loopback Probe & NIC Counter Agent
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/kuroshio-relay-probe.py
+LoadCredential=probe_token:/etc/kuroshio/probe-token
+Restart=always
+RestartSec=2s
+OOMScoreAdjust=-100
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
+""")
+
+
+def render_client_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    cli = cfg["client"]
+    con = cfg["console"]
+    return {
+        "brand_name": cfg["project"]["brand_name"],
+        "base_domain": dom["base_domain"],
+        "edge_host": dom["edge_fqdn"],
+        "landing_host": dom["landing_fqdn"],
+        "console_base_url": f"https://{dom['edge_fqdn']}{con['base_path']}",
+        "sub_url_cf": f"https://{dom['edge_fqdn']}/sub/{sec['sub_token']}/clash.yaml",
+        "sub_url_direct": f"https://{dom['landing_fqdn']}/sub/{sec['sub_token']}/clash.yaml",
+        "api_bearer_token": sec["ai_learner_token"],
+        "smart_proxy_port": cli["smart_proxy_port"],
+        "hedged_escape_port": cli["hedged_escape_port"],
+        "hedge_delay_sec": cli["hedge_delay_sec"],
+        "upstream_ports": cli["upstream_ports"],
+        "extra_no_proxy": cli["extra_no_proxy"],
+        "cf_probe_seeds": list(dict.fromkeys(
+            cfg["cloudflare"]["preferred_seeds_ct"]
+            + cfg["cloudflare"]["preferred_seeds_cmcc"]
+            + cfg["cloudflare"]["preferred_seeds_cu"]
+        )),
+    }
+
+
+def render_all(cfg: Dict[str, Any], out_root: Path) -> Dict[str, Any]:
+    """Render complete Landing, 0..N Relays, Console, and Client config trees."""
+    landing_dir = out_root / "landing"
+    runtime_cfg = render_cluster_runtime_json(cfg)
+    console_cfg = render_console_config_json(cfg)
+
+    _write_json(landing_dir / "etc/kuroshio/cluster-runtime.json", runtime_cfg)
+    _write_json(landing_dir / "etc/kuroshio/console-config.json", console_cfg)
+    _write_json(landing_dir / "etc/sing-box/config.json", render_landing_singbox_config(cfg))
+    _write_text(landing_dir / "etc/sing-box/clash-template.yaml", render_clash_template(cfg))
+    _write_text(landing_dir / "etc/nginx/conf.d/kuroshio-landing.conf", render_landing_nginx_conf(cfg))
+    _write_text(landing_dir / "etc/nftables.conf", render_landing_nftables(cfg))
+
+    # Sysctl turbo & hardening
+    _write_text(landing_dir / "etc/sysctl.d/99-kuroshio-turbo.conf", """net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 262144 16777216
+net.ipv4.tcp_wmem = 4096 131072 16777216
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_thin_linear_timeouts = 1
+net.ipv4.tcp_ecn = 2
+net.ipv4.tcp_reordering = 20
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_keepalive_time = 20
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 3
+net.netfilter.nf_conntrack_max = 131072
+net.netfilter.nf_conntrack_udp_timeout = 60
+net.netfilter.nf_conntrack_udp_timeout_stream = 180
+""")
+    _write_text(landing_dir / "etc/sysctl.d/99-kuroshio-hardening.conf", """net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.tcp_rfc1337 = 1
+kernel.kptr_restrict = 1
+kernel.yama.ptrace_scope = 1
+net.core.bpf_jit_harden = 2
+""")
+
+    if cfg["landing"]["enable_unbound_dot"]:
+        _write_text(landing_dir / "etc/unbound/unbound.conf.d/99-kuroshio.conf", """server:
+    interface: 127.0.0.1
+    port: 5353
+    do-ip4: yes
+    do-ip6: yes
+    do-udp: yes
+    do-tcp: yes
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 86400
+    serve-expired-reply-ttl: 30
+    serve-expired-client-timeout: 0
+    minimal-responses: yes
+    msg-cache-size: 32m
+    rrset-cache-size: 64m
+    tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt
+
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 1.1.1.1@853#cloudflare-dns.com
+    forward-addr: 8.8.8.8@853#dns.google
+    forward-addr: 1.0.0.1@853#cloudflare-dns.com
+    forward-addr: 8.8.4.4@853#dns.google
+    forward-addr: 9.9.9.9@853#dns.quad9.net
+""")
+
+    # Console systemd unit
+    _write_text(landing_dir / "etc/systemd/system/kuroshio-console.service", f"""[Unit]
+Description={cfg['project']['brand_name']} Ops Console (Pure-Rust Static Loopback Backend)
+After=network.target
+
+[Service]
+Type=simple
+Environment=KUROSHIO_CONSOLE_CONFIG=/etc/kuroshio/console-config.json
+ExecStart=/usr/local/bin/kuroshio-console
+Restart=always
+RestartSec=2s
+OOMScoreAdjust=-200
+MemoryHigh=32M
+MemoryMax=64M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kuroshio /root/.acme.sh /run /run/lock /var/log
+
+[Install]
+WantedBy=multi-user.target
+""")
+
+    # Timers & services for landing agents
+    if cfg["relays"]:
+        _write_text(landing_dir / "etc/systemd/system/relay-watchdog.service", """[Unit]
+Description=Kuroshio Tiered Relay Pool Watchdog & 3-ISP Return RTT Probe
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/relay-watchdog.py
+TimeoutStartSec=180s
+OOMScoreAdjust=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kuroshio /var/log /run/lock /run/kuroshio-probe /var/www/kuroshio-site
+""")
+        _write_text(landing_dir / "etc/systemd/system/relay-watchdog.timer", """[Unit]
+Description=Run Kuroshio Relay Watchdog every 2 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=2min
+RandomizedDelaySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""")
+
+    cf_hours = max(1, int(cfg["cloudflare"]["preferred_update_interval_hours"]))
+    _write_text(landing_dir / "etc/systemd/system/update-cf-sub.service", """[Unit]
+Description=Kuroshio 3-ISP Cloudflare Preferred IP & Subscription Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/update-cf-sub.py
+TimeoutStartSec=240s
+""")
+    _write_text(landing_dir / "etc/systemd/system/update-cf-sub.timer", f"""[Unit]
+Description=Run Kuroshio CF Preferred Updater every {cf_hours}h
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec={cf_hours}h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""")
+
+    if cfg["anti_cn"]["enabled"]:
+        ac_h = max(1, int(cfg["anti_cn"]["check_interval_hours"]))
+        _write_text(landing_dir / "etc/systemd/system/anti-cn-guard.service", """[Unit]
+Description=Kuroshio Anti-CN Geo-Poisoning Guard
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/anti-cn-guard.py
+TimeoutStartSec=120s
+""")
+        _write_text(landing_dir / "etc/systemd/system/anti-cn-guard.timer", f"""[Unit]
+Description=Run Kuroshio Anti-CN Guard every {ac_h}h
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={ac_h}h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""")
+
+    for relay in cfg["relays"]:
+        render_relay_artifacts(cfg, relay, out_root / "relays" / relay["id"])
+
+    _write_json(out_root / "client/client-config.json", render_client_config_json(cfg))
+
+    return {
+        "out_root": str(out_root),
+        "mode": "multi-relay" if cfg["relays"] else "single-node",
+        "relay_ids": [r["id"] for r in cfg["relays"]],
+    }

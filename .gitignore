@@ -1,0 +1,25 @@
+# User private deployment configs & secrets
+cluster.toml
+cluster.json
+*.local.toml
+secrets/
+backups/
+dist/
+*.enc
+*.key
+*.pem
+*.pub
+id_ed25519*
+clash-*.yaml
+nodes*.txt
+
+# Build & runtime artifacts
+console-rs/target/
+kuroshio-console-linux-*
+**/__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+.venv/
+venv/
+.pytest_cache/

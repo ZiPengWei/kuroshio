@@ -1,0 +1,1106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kuroshio · Ops Console</title>
+<style>
+:root {
+  --bg: #f6f5f1;
+  --surface: #ffffff;
+  --surface-2: #f1efe9;
+  --border: #e3dfd5;
+  --text: #1c1b18;
+  --muted: #6b685f;
+  --accent: #2f5597;
+  --accent-soft: #eaf0fa;
+  --ok: #15803d;
+  --ok-soft: #e7f6ec;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --err: #b91c1c;
+  --err-soft: #fee2e2;
+  --radius: 14px;
+  --shadow: 0 1px 2px rgba(24,24,27,.04), 0 4px 16px rgba(24,24,27,.03);
+}
+[data-theme="dark"] {
+  --bg: #111215;
+  --surface: #181a1f;
+  --surface-2: #20232a;
+  --border: #2c303a;
+  --text: #eceae4;
+  --muted: #989b9e;
+  --accent: #6ea1ff;
+  --accent-soft: rgba(110,161,255,.14);
+  --ok: #4ade80;
+  --ok-soft: rgba(74,222,128,.12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251,191,36,.14);
+  --err: #f87171;
+  --err-soft: rgba(248,113,113,.14);
+  --shadow: 0 2px 12px rgba(0,0,0,.28);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.shell { max-width: 1260px; margin: 0 auto; padding: 20px 18px 48px; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; margin-bottom: 18px;
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.emblem {
+  width: 38px; height: 38px; border-radius: 10px;
+  background: var(--text); color: var(--bg);
+  display: grid; place-items: center; font-weight: 700; font-size: 18px;
+}
+.brand-title { font-weight: 700; font-size: 17px; letter-spacing: -.01em; }
+.brand-sub { font-size: 12px; color: var(--muted); }
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.nav-tabs { display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
+.tab-btn, .btn {
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  padding: 7px 13px; border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 500;
+  transition: background .15s, border-color .15s;
+}
+.tab-btn:hover, .btn:hover { background: var(--surface-2); }
+.tab-btn.active { background: var(--text); color: var(--bg); border-color: var(--text); }
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.primary:hover { opacity: .92; }
+.btn.sm { padding: 4px 10px; font-size: 12px; }
+.btn.danger { color: var(--err); border-color: var(--err-soft); }
+
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px;
+}
+.overview-pair-top {
+  display: grid; grid-template-columns: 1.12fr 1fr; gap: 14px; align-items: stretch; margin-bottom: 14px;
+}
+.overview-pair-mid {
+  display: grid; grid-template-columns: 1.22fr 1fr; gap: 14px; align-items: stretch; margin-bottom: 14px;
+}
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column;
+}
+.card-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px;
+}
+.eyebrow { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.card-title { font-size: 15px; font-weight: 650; margin-top: 2px; }
+.kpi-val { font-size: 22px; font-weight: 700; margin: 6px 0 2px; }
+.kpi-sub { font-size: 12px; color: var(--muted); }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; background: var(--surface-2); color: var(--muted);
+}
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.err { background: var(--err-soft); color: var(--err); }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--muted); }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+
+.relay-list { display: flex; flex-direction: column; gap: 9px; }
+.relay-item {
+  border: 1px solid var(--border); background: var(--surface-2); border-radius: 10px;
+  padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+}
+.relay-item.active-relay { border-color: var(--accent); background: var(--accent-soft); }
+.relay-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.isp-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.isp-chip {
+  border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; background: var(--surface-2);
+}
+
+.port-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.port-grid > .port-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.port-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface-2);
+}
+.port-top { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 13px; }
+.port-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+
+.cf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.cf-slot {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface-2);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.cf-badge {
+  font-size: 11px; font-weight: 700; padding: 3px 7px; border-radius: 6px;
+  background: var(--surface); border: 1px solid var(--border);
+}
+
+.svc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.svc-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface-2);
+}
+.svc-card.full { grid-column: 1 / -1; }
+.svc-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; }
+.svc-meta { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+.ban-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.ban-ip { font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--err-soft); color: var(--err); font-family: ui-monospace, monospace; }
+
+.ledger-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+.ledger-item {
+  border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; background: var(--surface-2);
+}
+.bar-track { height: 7px; border-radius: 99px; background: var(--border); overflow: hidden; margin: 8px 0 6px; }
+.bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width .3s; }
+.bar-fill.warn { background: var(--warn); }
+.bar-fill.err { background: var(--err); }
+
+.hist-chart-wrap { display: flex; flex-direction: column; width: 100%; }
+.hist-svg { flex: 1; width: 100%; min-height: 220px; display: block; }
+.legend-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-swatch { width: 10px; height: 10px; border-radius: 3px; }
+
+.field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+.field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.field input, .field select {
+  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text); font-size: 13px;
+}
+.sub-box {
+  display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-radius: 9px;
+  background: var(--surface-2); border: 1px solid var(--border); margin-bottom: 8px;
+}
+.sub-box code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.log-box {
+  background: #121418; color: #dbe2ea; border-radius: 10px; padding: 12px 14px;
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-height: 480px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+}
+.auth-wrap { max-width: 400px; margin: 90px auto; }
+.hidden { display: none !important; }
+.toast {
+  position: fixed; right: 20px; bottom: 20px; background: var(--text); color: var(--bg);
+  padding: 10px 16px; border-radius: 10px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.22);
+  z-index: 999;
+}
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; z-index: 900;
+}
+.modal-card { width: min(440px, 92vw); }
+@media (max-width: 960px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-pair-top, .overview-pair-mid, .field-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .kpi-grid, .cf-grid, .port-grid, .svc-grid, .isp-row { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Auth View -->
+  <div id="authView" class="auth-wrap hidden">
+    <div class="card">
+      <div class="brand" style="margin-bottom:14px">
+        <div class="emblem" id="authEmblem">黒</div>
+        <div>
+          <div class="brand-title" id="authTitle">Kuroshio Console</div>
+          <div class="brand-sub" id="authSub">请输入管制台密码</div>
+        </div>
+      </div>
+      <form id="authForm">
+        <div class="field">
+          <label id="authLabel" for="authPass">管理员密码</label>
+          <input id="authPass" type="password" autocomplete="current-password" minlength="8" required placeholder="至少 8 位密码">
+        </div>
+        <button class="btn primary" style="width:100%" type="submit" id="authBtn">登录</button>
+      </form>
+      <div id="authErr" style="color:var(--err);font-size:12px;margin-top:10px"></div>
+    </div>
+  </div>
+
+  <!-- Main App View -->
+  <div id="appView" class="hidden">
+    <div class="topbar">
+      <div class="brand">
+        <div class="emblem" id="brandEmblem">黒</div>
+        <div>
+          <div class="brand-title" id="brandName">Kuroshio</div>
+          <div class="brand-sub" id="regionBadge">Ops Console</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="pill" id="serverTimePill">-</span>
+        <button class="btn sm" id="refreshBtn">刷新</button>
+        <button class="btn sm" id="themeBtn">浅/深主题</button>
+        <button class="btn sm" id="logoutBtn">退出</button>
+      </div>
+    </div>
+
+    <div class="nav-tabs">
+      <button class="tab-btn active" data-tab="overview">集群总览</button>
+      <button class="tab-btn" data-tab="subs">订阅与 AI 路由</button>
+      <button class="tab-btn" data-tab="logs">日志审计</button>
+      <button class="tab-btn" data-tab="settings">告警与设置</button>
+    </div>
+
+    <!-- TAB: Overview -->
+    <section id="tab-overview">
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="eyebrow">LANDING HOST</div>
+          <div class="kpi-val" id="kpiLoad">-</div>
+          <div class="kpi-sub" id="kpiMem">-</div>
+        </div>
+        <div class="card">
+          <div class="eyebrow">REALTIME THROUGHPUT</div>
+          <div class="kpi-val" id="kpiRate">-</div>
+          <div class="kpi-sub" id="kpiUptime">-</div>
+        </div>
+        <div class="card">
+          <div class="eyebrow">TOPOLOGY &amp; ACTIVE EXIT</div>
+          <div class="kpi-val" id="kpiRelay">-</div>
+          <div class="kpi-sub" id="kpiRelaySub">-</div>
+        </div>
+        <div class="card">
+          <div class="eyebrow">TLS CERT &amp; ANTI-CN</div>
+          <div class="kpi-val" id="kpiCert">-</div>
+          <div class="kpi-sub" id="kpiAntiCn">-</div>
+        </div>
+      </div>
+
+      <div class="overview-pair-top">
+        <div class="card" id="relayCard">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow" id="relayEyebrow">RELAY POOL &amp; RETURN RTT</div>
+              <div class="card-title" id="relayCardTitle">阶梯中转池与三网回程</div>
+            </div>
+            <button class="btn sm" id="btnRunWatchdog">立即巡检</button>
+          </div>
+          <div id="relayBody"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">ENDPOINT PROBES</div>
+              <div class="card-title">关键入口端口探测</div>
+            </div>
+            <span class="pill" id="portSummary">-</span>
+          </div>
+          <div class="port-grid" id="portGrid"></div>
+        </div>
+      </div>
+
+      <div class="overview-pair-mid">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">CLOUDFLARE PREFERRED EDGE</div>
+              <div class="card-title">四槽优选出口与跨网段灾备</div>
+            </div>
+            <button class="btn sm" id="btnUpdateCf">立即优选</button>
+          </div>
+          <div class="kpi-sub" id="cfUpdated" style="margin-bottom:10px">-</div>
+          <div class="cf-grid" id="cfGrid"></div>
+          <div style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div class="kpi-sub" id="antiCnRow">Anti-CN 生态探针: -</div>
+            <button class="btn sm" id="btnRunAntiCn">检测送中</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">SYSTEMD DAEMONS &amp; FAIL2BAN</div>
+              <div class="card-title">核心守护进程与入侵拦截</div>
+            </div>
+            <span class="pill ok" id="svcSummary">-</span>
+          </div>
+          <div class="svc-grid" id="svcGrid"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow">TRAFFIC LEDGER (1+N NODES)</div>
+            <div class="card-title">全节点流量配额与账期账本</div>
+          </div>
+          <span class="kpi-sub">支持按月 / 每日刷新 / 不限流量及手动校准</span>
+        </div>
+        <div class="ledger-grid" id="ledgerGrid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow">TIERED TELEMETRY HISTORY</div>
+            <div class="card-title">时序趋势图（24h 原始 / 7d P95 聚合）</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn sm hist-metric active" data-metric="bw">中转带宽</button>
+            <button class="btn sm hist-metric" data-metric="isp">三网回程 RTT</button>
+            <button class="btn sm hist-metric" data-metric="landing">落地实时吞吐</button>
+            <button class="btn sm hist-range active" data-range="24h">24h</button>
+            <button class="btn sm hist-range" data-range="7d">7d (P95)</button>
+          </div>
+        </div>
+        <div class="hist-chart-wrap">
+          <svg id="histSvg" class="hist-svg" viewBox="0 0 920 220" preserveAspectRatio="none"></svg>
+          <div class="legend-row" id="histLegend"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: Subscriptions & AI Routes -->
+    <section id="tab-subs" class="hidden">
+      <div class="overview-pair-top">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">SUBSCRIPTION ENDPOINTS</div>
+              <div class="card-title">Clash / Base64 订阅地址</div>
+            </div>
+          </div>
+          <div id="subLinks"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">QR CODE</div>
+              <div class="card-title">移动端扫码导入</div>
+            </div>
+            <select id="qrSelect" style="padding:5px 8px;border-radius:7px;border:1px solid var(--border);background:var(--surface-2);color:var(--text)">
+              <option value="cf">Clash (CF 优选)</option>
+              <option value="direct">Clash (落地直连)</option>
+              <option value="nodes_cf">Base64 (CF 优选)</option>
+              <option value="nodes_direct">Base64 (落地直连)</option>
+            </select>
+          </div>
+          <div id="qrBox" style="display:grid;place-items:center;padding:12px"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow">LEARNED AI ENDPOINTS</div>
+            <div class="card-title">客户端自动学习 AI API 路由表</div>
+          </div>
+        </div>
+        <div id="aiRoutesBody"></div>
+      </div>
+    </section>
+
+    <!-- TAB: Logs -->
+    <section id="tab-logs" class="hidden">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow">REDACTED LOG TAIL</div>
+            <div class="card-title">脱敏运维日志查看器</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="logSource" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text)">
+              <option value="watchdog">relay-watchdog</option>
+              <option value="notify">kuroshio-notify</option>
+              <option value="sing-box">sing-box</option>
+              <option value="nginx">nginx</option>
+              <option value="unbound">unbound</option>
+              <option value="fail2ban">fail2ban</option>
+              <option value="kuroshio-console">kuroshio-console</option>
+            </select>
+            <button class="btn sm" id="btnReloadLogs">刷新日志</button>
+          </div>
+        </div>
+        <pre class="log-box" id="logOutput">正在加载...</pre>
+      </div>
+    </section>
+
+    <!-- TAB: Settings & Multi-Channel Notify -->
+    <section id="tab-settings" class="hidden">
+      <div class="overview-pair-top">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">MULTI-CHANNEL NOTIFICATIONS</div>
+              <div class="card-title">多渠道告警推送配置</div>
+            </div>
+            <span class="pill" id="notifyStatusPill">-</span>
+          </div>
+          <form id="notifyForm">
+            <div class="field">
+              <label for="nProvider">推送渠道</label>
+              <select id="nProvider">
+                <option value="none">关闭通知 (none)</option>
+                <option value="wecom">企业微信机器人 (WeCom)</option>
+                <option value="telegram">Telegram Bot</option>
+                <option value="bark">Bark (iOS)</option>
+                <option value="dingtalk">钉钉机器人 (DingTalk)</option>
+                <option value="feishu">飞书 / Lark 机器人</option>
+                <option value="webhook">自定义 HTTPS Webhook</option>
+              </select>
+            </div>
+            <div id="notifyFields"></div>
+            <div style="display:flex;gap:8px;margin-top:8px">
+              <button type="submit" class="btn primary">保存通知配置</button>
+              <button type="button" class="btn" id="btnTestNotify">发送测试推送</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">SECURITY</div>
+              <div class="card-title">修改管理员密码</div>
+            </div>
+          </div>
+          <form id="pwdForm">
+            <div class="field">
+              <label for="curPwd">当前密码</label>
+              <input id="curPwd" type="password" required>
+            </div>
+            <div class="field">
+              <label for="newPwd">新密码（至少 8 位）</label>
+              <input id="newPwd" type="password" minlength="8" required>
+            </div>
+            <button type="submit" class="btn primary">更新密码</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Traffic Ledger Calibration Modal -->
+<div id="ledgerModal" class="modal-backdrop hidden">
+  <div class="card modal-card">
+    <div class="card-head">
+      <div>
+        <div class="eyebrow">TRAFFIC CALIBRATION</div>
+        <div class="card-title" id="modalNodeTitle">校准节点配额</div>
+      </div>
+      <button class="btn sm" id="closeModalBtn">关闭</button>
+    </div>
+    <form id="ledgerForm">
+      <input type="hidden" id="mNodeId">
+      <div class="field-grid">
+        <div class="field">
+          <label for="mMode">配额周期</label>
+          <select id="mMode">
+            <option value="monthly">按月 (monthly)</option>
+            <option value="daily">每日刷新 (daily)</option>
+            <option value="unlimited">不限流量 (unlimited)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="mQuota">配额上限 (GB)</label>
+          <input id="mQuota" type="number" step="0.1" min="0">
+        </div>
+        <div class="field">
+          <label for="mAcc">计量方向</label>
+          <select id="mAcc">
+            <option value="both">双向计费 (both)</option>
+            <option value="tx_only">仅出站 (tx_only)</option>
+            <option value="rx_only">仅入站 (rx_only)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="mUsed">手动校准已用 (GB，留空不变)</label>
+          <input id="mUsed" type="number" step="0.01" min="0" placeholder="可选">
+        </div>
+        <div class="field">
+          <label for="mResetDay">月重置日 (1-28)</label>
+          <input id="mResetDay" type="number" min="1" max="28">
+        </div>
+        <div class="field">
+          <label for="mResetHour">日重置小时 (0-23 CST)</label>
+          <input id="mResetHour" type="number" min="0" max="23">
+        </div>
+      </div>
+      <button type="submit" class="btn primary" style="width:100%">保存校准</button>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(function() {
+  "use strict";
+  const state = {
+    initialized: true,
+    csrf: "",
+    overview: null,
+    historyRange: "24h",
+    historyMetric: "bw",
+    historyPoints: [],
+    notifyView: null
+  };
+
+  const PALETTE = ["#2f5597", "#15803d", "#d97706", "#9333ea", "#dc2626", "#0891b2"];
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  async function api(path, opts) {
+    const o = Object.assign({ credentials: "same-origin", headers: {} }, opts || {});
+    if (o.body && typeof o.body === "object") {
+      o.headers["Content-Type"] = "application/json";
+      o.body = JSON.stringify(o.body);
+    }
+    if (o.method && o.method !== "GET" && state.csrf) {
+      o.headers["X-CSRF-Token"] = state.csrf;
+    }
+    const resp = await fetch("/console" + path, o);
+    const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.error || ("请求失败 (" + resp.status + ")"));
+    }
+    return data;
+  }
+
+  function applyBrand(meta) {
+    if (!meta) return;
+    document.title = (meta.brand_name || "Kuroshio") + " · Ops Console";
+    $("brandName").textContent = meta.brand_name || "Kuroshio";
+    $("brandEmblem").textContent = meta.brand_emblem || "黒";
+    $("regionBadge").textContent = meta.region_badge || "";
+    $("authTitle").textContent = (meta.brand_name || "Kuroshio") + " Console";
+    $("authEmblem").textContent = meta.brand_emblem || "黒";
+  }
+
+  async function boot() {
+    const savedTheme = localStorage.getItem("kuroshio_theme");
+    if (savedTheme === "dark") document.documentElement.setAttribute("data-theme", "dark");
+    try {
+      const st = await api("/api/auth/status");
+      applyBrand(st.meta);
+      state.initialized = !!st.initialized;
+      if (!st.authenticated) {
+        $("authView").classList.remove("hidden");
+        $("appView").classList.add("hidden");
+        if (!state.initialized) {
+          $("authSub").textContent = "首次访问 · 请初始化管理员密码";
+          $("authBtn").textContent = "初始化并进入管制台";
+        } else {
+          $("authSub").textContent = "请输入管制台管理员密码";
+          $("authBtn").textContent = "登录";
+        }
+        return;
+      }
+      state.csrf = st.csrf_token || "";
+      $("authView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+      await refreshAll();
+    } catch (e) {
+      showToast("初始化失败: " + e.message);
+    }
+  }
+
+  async function refreshAll() {
+    const res = await api("/api/overview");
+    state.overview = res.data;
+    applyBrand(res.data.meta);
+    renderOverview(res.data);
+    renderSubs(res.data);
+    renderNotifyForm(res.data.notify);
+    await loadHistory();
+  }
+
+  function fmtUptime(sec) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    return "运行 " + d + " 天 " + h + " 小时";
+  }
+
+  function renderOverview(d) {
+    const h = d.host || {};
+    const m = d.meta || {};
+    $("serverTimePill").textContent = h.server_time_cst || "-";
+    $("kpiLoad").textContent = (h.load_1m || 0).toFixed(2) + " / " + (h.load_5m || 0).toFixed(2);
+    $("kpiMem").textContent = "内存 " + (h.mem_used_mb || 0) + " / " + (h.mem_total_mb || 0) + " MB · " + (h.kernel || "-");
+    $("kpiRate").textContent = "↓" + (h.landing_rx_mbps || 0).toFixed(1) + " / ↑" + (h.landing_tx_mbps || 0).toFixed(1) + " Mbps";
+    $("kpiUptime").textContent = (h.hostname || "-") + " · " + fmtUptime(h.uptime_sec || 0);
+
+    // Topology KPI & Relay Card
+    const hasRelays = (m.relays_configured || 0) > 0;
+    const rs = d.relay_state;
+    if (hasRelays && rs) {
+      $("kpiRelay").textContent = (rs.active_relay || "-").toUpperCase();
+      $("kpiRelaySub").textContent = "浮动域名 " + (rs.floating_fqdn || "-") + " · " + (rs.dns_sync || "-");
+      $("relayEyebrow").textContent = "RELAY POOL & 3-ISP RETURN RTT";
+      $("relayCardTitle").textContent = "阶梯中转池与三网回程";
+      $("btnRunWatchdog").classList.remove("hidden");
+      const order = rs.relay_order || Object.keys(rs.relays || {});
+      let html = '<div class="relay-list">';
+      order.forEach((rid) => {
+        const r = (rs.relays || {})[rid];
+        if (!r) return;
+        const isActive = rs.active_relay === rid;
+        const dotCls = !r.ok ? "err" : (r.throttled ? "warn" : "ok");
+        const statusTxt = !r.ok ? "离线" : (r.throttled ? "已限速切备" : (isActive ? "主力承载" : "热备待命"));
+        html += '<div class="relay-item' + (isActive ? ' active-relay' : '') + '">'
+          + '<div><div><span class="dot ' + dotCls + '"></span> <strong>' + esc(r.label || rid) + '</strong></div>'
+          + '<div class="relay-meta">' + esc(r.host) + ' · 带宽 ' + Number(r.bw_mbps || 0).toFixed(2) + ' Mbps · RTT ' + Number(r.rtt_ms || 0).toFixed(1) + ' ms</div></div>'
+          + '<span class="pill ' + dotCls + '">' + esc(statusTxt) + '</span></div>';
+      });
+      html += '</div>';
+      const isps = rs.cn_isp_rtt || {};
+      const ispKeys = Object.keys(isps);
+      if (ispKeys.length) {
+        html += '<div class="isp-row">';
+        ispKeys.forEach((k) => {
+          const v = isps[k];
+          html += '<div class="isp-chip"><div class="eyebrow">' + esc(v.label || k.toUpperCase()) + '</div>'
+            + '<div style="font-weight:700;margin-top:2px">' + (v.ok ? (Number(v.rtt_ms).toFixed(1) + ' ms') : '不可达') + '</div>'
+            + '<div class="kpi-sub">丢包 ' + Number(v.loss_pct || 0).toFixed(0) + '%</div></div>';
+        });
+        html += '</div>';
+      }
+      $("relayBody").innerHTML = html;
+    } else {
+      $("kpiRelay").textContent = "纯单机落地";
+      $("kpiRelaySub").textContent = "0 中转 · 直连 + CF 优选边缘";
+      $("relayEyebrow").textContent = "SINGLE-NODE LANDING MODE";
+      $("relayCardTitle").textContent = "单机直连 + Cloudflare 优选模式";
+      $("btnRunWatchdog").classList.add("hidden");
+      $("relayBody").innerHTML = '<div class="relay-item active-relay"><div><strong>' + esc(m.landing_host || "-")
+        + '</strong><div class="relay-meta">当前为 0 中转极简部署模式，所有流量经 Reality / Hysteria2 直连或 CF 优选边缘出口。随时可在 cluster.toml 添加 [[relays]] 扩容为阶梯中转池。</div></div><span class="pill ok">SOLO</span></div>';
+    }
+
+    // Cert & Anti-CN KPI
+    const cert = d.cert || {};
+    $("kpiCert").textContent = cert.ok ? (cert.healthy_30d ? "TLS 正常" : "即将到期") : "证书未检测";
+    const ac = d.anti_cn;
+    if (ac) {
+      $("kpiAntiCn").textContent = ac.poisoned ? ("⚠️ 疑似送中: " + (ac.poisoned_sources || []).join(",")) : ("原生地区正常 (" + (ac.expected_region || "-") + ")");
+      const checks = ac.checks || {};
+      const summary = Object.keys(checks).map((k) => k + ":" + (checks[k].loc || "?")).join(" · ");
+      $("antiCnRow").textContent = "Anti-CN 生态探针: " + (summary || "-");
+    } else {
+      $("kpiAntiCn").textContent = "未启用或尚未巡检";
+      $("antiCnRow").textContent = "Anti-CN 生态探针: 等待首次执行";
+    }
+
+    // Ports
+    const ports = d.ports || [];
+    const okPorts = ports.filter((p) => p.ok).length;
+    $("portSummary").textContent = okPorts + "/" + ports.length + " 正常";
+    $("portSummary").className = "pill " + (okPorts === ports.length ? "ok" : "warn");
+    $("portGrid").innerHTML = ports.map((p) => {
+      const cls = p.ok ? "ok" : "err";
+      return '<div class="port-card"><div class="port-top"><span><span class="dot ' + cls + '"></span> '
+        + esc(p.proto) + ' :' + esc(p.port) + '</span><span class="pill ' + cls + '">'
+        + (p.ok ? (Number(p.rtt_ms).toFixed(1) + ' ms') : '离线') + '</span></div>'
+        + '<div class="port-sub">' + esc(p.label) + '</div></div>';
+    }).join("");
+
+    // CF Preferred
+    const cf = d.cf_state || {};
+    $("cfUpdated").textContent = "最近优选 " + (cf.updated_at || "尚未运行") + " · 目标机房 " + (cf.target_colo || "-");
+    const slots = cf.slots || [];
+    $("cfGrid").innerHTML = slots.length ? slots.map((s) =>
+      '<div class="cf-slot"><div style="display:flex;align-items:center;gap:8px"><span class="cf-badge">' + esc(s.slot)
+      + '</span><div><div style="font-weight:650">' + esc(s.ip) + '</div><div class="kpi-sub">' + esc(s.label || "")
+      + '</div></div></div><button class="btn sm copy-btn" data-copy="' + esc(s.ip) + '">复制</button></div>'
+    ).join("") : '<div class="kpi-sub">点击「立即优选」生成 4 槽优选 IP</div>';
+
+    // Services (pin fail2ban full-width at bottom)
+    const svcs = (d.services || []).slice();
+    svcs.sort((a, b) => (a.name === "fail2ban" ? 1 : 0) - (b.name === "fail2ban" ? 1 : 0));
+    const activeSvcs = svcs.filter((s) => s.active).length;
+    $("svcSummary").textContent = activeSvcs + "/" + svcs.length + " 运行中";
+    $("svcSummary").className = "pill " + (activeSvcs === svcs.length ? "ok" : "warn");
+    $("svcGrid").innerHTML = svcs.map((s) => {
+      const cls = s.active ? "ok" : "err";
+      const full = s.name === "fail2ban" ? " full" : "";
+      const bans = (s.banned_ips || []).length
+        ? '<div class="ban-list">' + s.banned_ips.map((ip) => '<span class="ban-ip">' + esc(ip) + '</span>').join("") + '</div>'
+        : "";
+      return '<div class="svc-card' + full + '"><div class="svc-top"><span><span class="dot ' + cls + '"></span> '
+        + esc(s.name) + '</span><span class="pill ' + cls + '">' + esc((s.state || "").toUpperCase()) + '</span></div>'
+        + '<div class="svc-meta">PID ' + (s.pid || "-") + ' · RSS ' + Number(s.rss_mb || 0).toFixed(1) + ' MB · OOM ' + (s.oom_score || 0)
+        + (s.name === "fail2ban" ? (' · 封禁 ' + (s.banned_ips || []).length + ' IP') : '') + '</div>' + bans + '</div>';
+    }).join("");
+
+    // Traffic Ledger (Dynamic 1+N)
+    const nodes = d.traffic_ledger || [];
+    $("ledgerGrid").innerHTML = nodes.map((n) => {
+      const isUnlim = n.mode === "unlimited" || n.quota_gb <= 0;
+      const pct = isUnlim ? 0 : Math.min(100, n.pct || 0);
+      const fillCls = pct >= 90 ? "err" : (pct >= 75 ? "warn" : "");
+      const modeTag = n.mode === "daily" ? "每日刷新" : (isUnlim ? "不限流量" : "按月配额");
+      return '<div class="ledger-item"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px">'
+        + '<strong>' + esc(n.label) + '</strong><span class="pill">' + modeTag + '</span></div>'
+        + '<div style="font-size:18px;font-weight:700;margin-top:6px">' + Number(n.used_gb || 0).toFixed(2) + ' GB'
+        + (isUnlim ? '' : (' <span style="font-size:12px;color:var(--muted);font-weight:400">/ ' + Number(n.quota_gb).toFixed(0) + ' GB (' + Number(n.pct || 0).toFixed(1) + '%)</span>'))
+        + '</div>'
+        + '<div class="bar-track"><div class="bar-fill ' + fillCls + '" style="width:' + (isUnlim ? 100 : pct) + '%"></div></div>'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">'
+        + '<span>本月累计 ' + Number(n.month_used_gb || 0).toFixed(2) + ' GB · 账期 ' + esc(n.period_key) + '</span>'
+        + '<button class="btn sm cal-btn" data-node="' + esc(n.id) + '">校准</button></div></div>';
+    }).join("");
+  }
+
+  function renderSubs(d) {
+    const m = d.meta || {};
+    const rows = [
+      ["Clash 订阅 (CF 加速 · 推荐)", m.sub_url_cf],
+      ["Clash 订阅 (落地直连 · 备选)", m.sub_url_direct],
+      ["Base64 通用节点 (CF 加速)", m.nodes_url_cf],
+      ["Base64 通用节点 (落地直连)", m.nodes_url_direct]
+    ];
+    $("subLinks").innerHTML = rows.map((r) =>
+      '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">' + esc(r[0]) + '</div>'
+      + '<div class="sub-box"><code>' + esc(r[1] || "-") + '</code><button class="btn sm copy-btn" data-copy="' + esc(r[1] || "") + '">复制</button></div>'
+    ).join("");
+    loadQr();
+
+    const domains = (d.ai_routes && d.ai_routes.domains) || {};
+    const keys = Object.keys(domains);
+    if (!keys.length) {
+      $("aiRoutesBody").innerHTML = '<div class="kpi-sub">暂无客户端上报的自定义 AI API 域名。</div>';
+    } else {
+      $("aiRoutesBody").innerHTML = keys.map((dom) => {
+        const info = domains[dom];
+        return '<div class="sub-box"><code>' + esc(dom) + '</code><span class="pill ok">' + esc(info.route)
+          + '</span><span class="kpi-sub">' + Number(info.rtt_ms || 0).toFixed(0) + ' ms</span>'
+          + '<button class="btn sm danger del-ai-btn" data-dom="' + esc(dom) + '">删除</button></div>';
+      }).join("");
+    }
+  }
+
+  async function loadQr() {
+    const target = $("qrSelect").value || "cf";
+    try {
+      const r = await fetch("/console/api/qr?target=" + encodeURIComponent(target), { credentials: "same-origin" });
+      if (r.ok) $("qrBox").innerHTML = await r.text();
+    } catch (_) {}
+  }
+
+  async function loadHistory() {
+    try {
+      const res = await api("/api/telemetry/history?range=" + state.historyRange);
+      state.historyPoints = res.points || [];
+      drawHistoryChart();
+    } catch (_) {}
+  }
+
+  function drawHistoryChart() {
+    const svg = $("histSvg");
+    const legend = $("histLegend");
+    const pts = state.historyPoints;
+    if (!pts.length) {
+      svg.innerHTML = '<text x="460" y="110" text-anchor="middle" fill="var(--muted)" font-size="13">暂无历史采样点（系统每 2 分钟自动记录）</text>';
+      legend.innerHTML = "";
+      return;
+    }
+
+    const seriesMap = {};
+    if (state.historyMetric === "bw") {
+      pts.forEach((p) => Object.keys(p.relays_bw || {}).forEach((k) => { seriesMap[k] = seriesMap[k] || []; }));
+      Object.keys(seriesMap).forEach((k) => {
+        seriesMap[k] = pts.map((p) => ({ ts: p.ts, v: Number((p.relays_bw || {})[k] || 0) }));
+      });
+    } else if (state.historyMetric === "isp") {
+      pts.forEach((p) => Object.keys(p.isp_rtt || {}).forEach((k) => { seriesMap[k.toUpperCase()] = seriesMap[k.toUpperCase()] || []; }));
+      Object.keys(seriesMap).forEach((k) => {
+        const lk = k.toLowerCase();
+        seriesMap[k] = pts.map((p) => ({ ts: p.ts, v: Number((p.isp_rtt || {})[lk] || 0) }));
+      });
+    } else {
+      seriesMap["Landing RX (Mbps)"] = pts.map((p) => ({ ts: p.ts, v: Number(p.landing_rx_mbps || 0) }));
+      seriesMap["Landing TX (Mbps)"] = pts.map((p) => ({ ts: p.ts, v: Number(p.landing_tx_mbps || 0) }));
+    }
+
+    const names = Object.keys(seriesMap);
+    if (!names.length) {
+      svg.innerHTML = '<text x="460" y="110" text-anchor="middle" fill="var(--muted)" font-size="13">当前维度暂无数据，可切换「落地实时吞吐」查看</text>';
+      legend.innerHTML = "";
+      return;
+    }
+
+    let maxV = 1;
+    names.forEach((n) => seriesMap[n].forEach((d) => { if (d.v > maxV) maxV = d.v; }));
+    maxV = maxV * 1.15;
+
+    const W = 920, H = 220, padL = 44, padR = 16, padT = 14, padB = 26;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    let out = "";
+    for (let g = 0; g <= 4; g++) {
+      const y = padT + (plotH * g) / 4;
+      const val = (maxV * (4 - g) / 4).toFixed(0);
+      out += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="var(--border)" stroke-dasharray="3 3"/>';
+      out += '<text x="' + (padL - 6) + '" y="' + (y + 4) + '" text-anchor="end" fill="var(--muted)" font-size="10">' + val + '</text>';
+    }
+
+    let legHtml = "";
+    names.forEach((name, idx) => {
+      const col = PALETTE[idx % PALETTE.length];
+      const arr = seriesMap[name];
+      const coords = arr.map((pt, i) => {
+        const x = padL + (arr.length <= 1 ? plotW / 2 : (plotW * i) / (arr.length - 1));
+        const y = padT + plotH - (pt.v / maxV) * plotH;
+        return x.toFixed(1) + "," + y.toFixed(1);
+      }).join(" ");
+      out += '<polyline fill="none" stroke="' + col + '" stroke-width="2" points="' + coords + '"/>';
+      const lastV = arr.length ? arr[arr.length - 1].v.toFixed(1) : "-";
+      legHtml += '<span class="legend-item"><span class="legend-swatch" style="background:' + col + '"></span>' + esc(name) + ': ' + lastV + '</span>';
+    });
+    svg.innerHTML = out;
+    legend.innerHTML = legHtml;
+  }
+
+  function renderNotifyForm(nv) {
+    state.notifyView = nv || { provider: "none", configured: false };
+    $("nProvider").value = state.notifyView.provider || "none";
+    $("notifyStatusPill").textContent = state.notifyView.configured ? ("已启用 · " + state.notifyView.provider) : "未配置";
+    $("notifyStatusPill").className = "pill " + (state.notifyView.configured ? "ok" : "");
+    renderProviderFields();
+  }
+
+  function renderProviderFields() {
+    const p = $("nProvider").value;
+    const nv = state.notifyView || {};
+    const ph = nv.masked_target ? ("已保存: " + nv.masked_target + "（留空保持不变）") : "请输入配置";
+    let html = "";
+    if (p === "wecom") {
+      html = '<div class="field"><label>企业微信 Webhook URL</label><input id="nf_wecom" placeholder="' + esc(ph) + '"></div>';
+    } else if (p === "telegram") {
+      html = '<div class="field"><label>Telegram Bot Token</label><input id="nf_tg_tok" placeholder="' + esc(ph) + '"></div>'
+        + '<div class="field"><label>Telegram Chat ID</label><input id="nf_tg_cid" value="' + esc(nv.telegram_chat_id || "") + '" placeholder="例如 -1001234567890"></div>';
+    } else if (p === "bark") {
+      html = '<div class="field"><label>Bark Push URL</label><input id="nf_bark" placeholder="' + esc(ph) + '"></div>';
+    } else if (p === "dingtalk") {
+      html = '<div class="field"><label>钉钉 Webhook URL</label><input id="nf_dt_url" placeholder="' + esc(ph) + '"></div>'
+        + '<div class="field"><label>钉钉加签密钥 (可选)</label><input id="nf_dt_sec" placeholder="SEC...（留空保持不变）"></div>';
+    } else if (p === "feishu") {
+      html = '<div class="field"><label>飞书 / Lark Webhook URL</label><input id="nf_fs_url" placeholder="' + esc(ph) + '"></div>'
+        + '<div class="field"><label>飞书签名密钥 (可选)</label><input id="nf_fs_sec" placeholder="留空保持不变"></div>';
+    } else if (p === "webhook") {
+      html = '<div class="field"><label>自定义公网 HTTPS Webhook URL</label><input id="nf_wh_url" placeholder="' + esc(ph) + '"></div>';
+    } else {
+      html = '<div class="kpi-sub">告警通知当前已关闭，选择上方任一渠道即可启用。</div>';
+    }
+    $("notifyFields").innerHTML = html;
+  }
+
+  async function loadLogs() {
+    const src = $("logSource").value;
+    $("logOutput").textContent = "加载中...";
+    try {
+      const r = await api("/api/logs?source=" + encodeURIComponent(src) + "&lines=100");
+      $("logOutput").textContent = (r.lines || []).join("\n") || "(无日志记录)";
+    } catch (e) {
+      $("logOutput").textContent = "读取失败: " + e.message;
+    }
+  }
+
+  // Event bindings
+  $("authForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("authErr").textContent = "";
+    try {
+      const ep = state.initialized ? "/api/login" : "/api/setup";
+      await api(ep, { method: "POST", body: { password: $("authPass").value } });
+      $("authPass").value = "";
+      await boot();
+    } catch (err) {
+      $("authErr").textContent = err.message;
+    }
+  });
+
+  $("logoutBtn").addEventListener("click", async () => {
+    await api("/api/logout", { method: "POST" }).catch(() => {});
+    location.reload();
+  });
+
+  $("themeBtn").addEventListener("click", () => {
+    const dark = document.documentElement.getAttribute("data-theme") === "dark";
+    document.documentElement.setAttribute("data-theme", dark ? "light" : "dark");
+    localStorage.setItem("kuroshio_theme", dark ? "light" : "dark");
+  });
+
+  $("refreshBtn").addEventListener("click", () => refreshAll().then(() => showToast("已刷新")));
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["overview", "subs", "logs", "settings"].forEach((t) => {
+        $("tab-" + t).classList.toggle("hidden", btn.dataset.tab !== t);
+      });
+      if (btn.dataset.tab === "logs") loadLogs();
+    });
+  });
+
+  document.querySelectorAll(".hist-metric").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll(".hist-metric").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.historyMetric = b.dataset.metric;
+      drawHistoryChart();
+    });
+  });
+
+  document.querySelectorAll(".hist-range").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll(".hist-range").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.historyRange = b.dataset.range;
+      loadHistory();
+    });
+  });
+
+  $("nProvider").addEventListener("change", renderProviderFields);
+  $("qrSelect").addEventListener("change", loadQr);
+  $("logSource").addEventListener("change", loadLogs);
+  $("btnReloadLogs").addEventListener("click", loadLogs);
+
+  $("notifyForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = (id) => ($(id) ? $(id).value.trim() : "");
+    try {
+      const r = await api("/api/notify", {
+        method: "POST",
+        body: {
+          provider: $("nProvider").value,
+          wecom_webhook: val("nf_wecom"),
+          telegram_bot_token: val("nf_tg_tok"),
+          telegram_chat_id: val("nf_tg_cid"),
+          bark_url: val("nf_bark"),
+          dingtalk_webhook: val("nf_dt_url"),
+          dingtalk_secret: val("nf_dt_sec"),
+          feishu_webhook: val("nf_fs_url"),
+          feishu_secret: val("nf_fs_sec"),
+          webhook_url: val("nf_wh_url")
+        }
+      });
+      renderNotifyForm(r.notify);
+      showToast("通知配置已保存");
+    } catch (err) {
+      showToast("保存失败: " + err.message);
+    }
+  });
+
+  $("btnTestNotify").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/notify/test", { method: "POST" });
+      showToast(r.message || "测试推送成功");
+    } catch (err) {
+      showToast("测试失败: " + err.message);
+    }
+  });
+
+  $("pwdForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("/api/change-password", {
+        method: "POST",
+        body: { current_password: $("curPwd").value, new_password: $("newPwd").value }
+      });
+      state.csrf = r.csrf_token || state.csrf;
+      $("curPwd").value = "";
+      $("newPwd").value = "";
+      showToast("管理员密码已更新");
+    } catch (err) {
+      showToast("更新失败: " + err.message);
+    }
+  });
+
+  $("btnUpdateCf").addEventListener("click", async () => {
+    showToast("正在运行 CF 优选...");
+    try { await api("/api/actions/update-cf", { method: "POST" }); await refreshAll(); showToast("CF 优选完成"); }
+    catch (e) { showToast(e.message); }
+  });
+  $("btnRunWatchdog").addEventListener("click", async () => {
+    showToast("正在运行中转池巡检...");
+    try { await api("/api/actions/run-watchdog", { method: "POST" }); await refreshAll(); showToast("巡检完成"); }
+    catch (e) { showToast(e.message); }
+  });
+  $("btnRunAntiCn").addEventListener("click", async () => {
+    showToast("正在检测落地生态原生性...");
+    try { await api("/api/actions/run-anticn", { method: "POST" }); await refreshAll(); showToast("检测完成"); }
+    catch (e) { showToast(e.message); }
+  });
+
+  document.addEventListener("click", async (e) => {
+    const cp = e.target.closest(".copy-btn");
+    if (cp) {
+      navigator.clipboard.writeText(cp.dataset.copy || "").then(() => showToast("已复制到剪贴板"));
+      return;
+    }
+    const cal = e.target.closest(".cal-btn");
+    if (cal && state.overview) {
+      const node = (state.overview.traffic_ledger || []).find((x) => x.id === cal.dataset.node);
+      if (!node) return;
+      $("mNodeId").value = node.id;
+      $("modalNodeTitle").textContent = "校准配额 · " + node.label;
+      $("mMode").value = node.mode;
+      $("mQuota").value = node.quota_gb;
+      $("mAcc").value = node.accounting;
+      $("mResetDay").value = node.reset_day;
+      $("mResetHour").value = node.reset_hour_cst;
+      $("mUsed").value = "";
+      $("ledgerModal").classList.remove("hidden");
+      return;
+    }
+    const delAi = e.target.closest(".del-ai-btn");
+    if (delAi) {
+      try {
+        await api("/api/ai-routes/" + encodeURIComponent(delAi.dataset.dom), { method: "DELETE" });
+        await refreshAll();
+        showToast("已删除规则");
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  });
+
+  $("closeModalBtn").addEventListener("click", () => $("ledgerModal").classList.add("hidden"));
+  $("ledgerForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      node_id: $("mNodeId").value,
+      mode: $("mMode").value,
+      quota_gb: Number($("mQuota").value || 0),
+      accounting: $("mAcc").value,
+      reset_day: Number($("mResetDay").value || 1),
+      reset_hour_cst: Number($("mResetHour").value || 0)
+    };
+    if ($("mUsed").value.trim() !== "") payload.calibrate_used_gb = Number($("mUsed").value);
+    try {
+      await api("/api/traffic-ledger/config", { method: "POST", body: payload });
+      $("ledgerModal").classList.add("hidden");
+      await refreshAll();
+      showToast("账本配置已保存");
+    } catch (err) {
+      showToast("保存失败: " + err.message);
+    }
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>

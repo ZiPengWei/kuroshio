@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Kuroshio 3-ISP Cloudflare Preferred IP Selector & Atomic Subscription Publisher.
+
+Reads /etc/kuroshio/cluster-runtime.json and /etc/sing-box/clash-template.yaml.
+Works cleanly in BOTH 0-relay (Single Landing) and 1..N-relay (Multi-Relay Pool) modes.
+Publishes 8 atomic files under paths.sub_dir:
+  clash.yaml, clash-ct.yaml, clash-cmcc.yaml, clash-cu.yaml
+  nodes.txt,  nodes-ct.txt,  nodes-cmcc.txt,  nodes-cu.txt
+"""
+
+import base64
+import fcntl
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RUNTIME_CFG_PATH = Path(os.environ.get("KUROSHIO_RUNTIME_CONFIG", "/etc/kuroshio/cluster-runtime.json"))
+LOCK_PATH = Path("/run/lock/kuroshio-update-cf-sub.lock")
+TELEMETRY_TTL_SEC = 86400
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def atomic_write_text(path: Path, content: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def probe_cf_edge_ip(ip: str, edge_fqdn: str, ws_path: str, timeout: float = 3.0) -> Tuple[bool, float]:
+    """Verify IP serves our edge origin via X-Kuroshio-Probe: 1 -> 204."""
+    ctx = ssl.create_default_context()
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((ip, 443), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=edge_fqdn) as ssock:
+                ssock.settimeout(timeout)
+                req = (
+                    f"GET {ws_path} HTTP/1.1\r\n"
+                    f"Host: {edge_fqdn}\r\n"
+                    f"X-Kuroshio-Probe: 1\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                ssock.sendall(req)
+                first = ssock.recv(256).decode("ascii", errors="ignore").splitlines()
+                rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                if first and (" 204 " in first[0] or " 200 " in first[0]):
+                    return True, rtt
+                return False, rtt
+    except Exception:
+        return False, 9999.0
+
+
+def prefix_16(ip: str) -> str:
+    parts = ip.split(".")
+    return ".".join(parts[:2]) if len(parts) == 4 else ip
+
+
+def pick_4_diverse_slots(scored: List[Tuple[str, float]], fallback_seeds: List[str]) -> List[Dict[str, Any]]:
+    """Select S1-S3 fastest + S4 cross-/16 backup slot."""
+    ordered = [ip for ip, _ in sorted(scored, key=lambda x: x[1])]
+    rtt_map = {ip: rtt for ip, rtt in scored}
+    pool = list(dict.fromkeys(ordered + fallback_seeds))
+    while len(pool) < 4:
+        pool.append(fallback_seeds[0] if fallback_seeds else "172.64.229.50")
+
+    slots: List[str] = pool[:3]
+    used_p16 = {prefix_16(ip) for ip in slots}
+    s4 = next((ip for ip in pool[3:] if prefix_16(ip) not in used_p16), pool[3])
+    slots.append(s4)
+
+    labels = ["优选主力 1", "优选主力 2", "优选保底 3", "跨 /16 BGP 灾备 4"]
+    return [
+        {"slot": f"S{i+1}", "ip": ip, "rtt_ms": rtt_map.get(ip, -1.0), "label": labels[i]}
+        for i, ip in enumerate(slots)
+    ]
+
+
+def substitute_cf_slots_in_yaml(template_yaml: str, ips: List[str]) -> str:
+    """Replace the 4 CF preferred WS proxy server IPs sequentially in template YAML."""
+    out_lines: List[str] = []
+    cf_idx = 0
+    expect_server = False
+    for line in template_yaml.splitlines():
+        if "CF优选" in line and "name:" in line:
+            expect_server = True
+            out_lines.append(line)
+            continue
+        if expect_server and re.match(r"^\s+server:\s+", line) and cf_idx < len(ips):
+            indent = line[: len(line) - len(line.lstrip())]
+            out_lines.append(f"{indent}server: {ips[cf_idx]}")
+            cf_idx += 1
+            expect_server = False
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
+
+
+def build_base64_nodes(rt: Dict[str, Any], cf_ips: List[str]) -> str:
+    dom = rt["domains"]
+    sec = rt["secrets"]
+    land = rt["landing"]
+    relays = rt.get("relays") or []
+    flag_l = land.get("flag_emoji", "🇯🇵")
+    ws_q = urllib.parse.quote(sec["ws_path"], safe="")
+    links: List[str] = []
+
+    if relays:
+        r0 = relays[0]
+        r_flag = r0.get("flag_emoji", "🇭🇰")
+        links.append(
+            f"vless://{sec['vless_uuid']}@{dom['relay_floating_fqdn']}:443?encryption=none&flow=xtls-rprx-vision"
+            f"&security=reality&sni={dom['landing_fqdn']}&fp=safari&pbk={sec['landing_reality_public_key']}"
+            f"&sid={sec['landing_reality_short_id']}&type=tcp#{urllib.parse.quote(f'{flag_l} 落地·中转GIA主力')}"
+        )
+        links.append(
+            f"hysteria2://{urllib.parse.quote(sec['hy2_password'])}@{dom['relay_floating_fqdn']}:443"
+            f"?sni={dom['landing_fqdn']}&alpn=h3#{urllib.parse.quote('🚅 落地·中转GIA高速Hy2')}"
+        )
+        links.append(
+            f"vless://{sec['vless_uuid']}@{dom['relay_floating_fqdn']}:{r0['direct_exit_port']}?encryption=none&flow=xtls-rprx-vision"
+            f"&security=reality&sni={dom['relay_floating_fqdn']}&fp=safari&pbk={sec['relay_reality_public_key']}"
+            f"&sid={sec['relay_reality_short_id']}&type=tcp#{urllib.parse.quote(f'{r_flag} 中转精品直出')}"
+        )
+
+    for idx, ip in enumerate(cf_ips, 1):
+        links.append(
+            f"vless://{sec['vless_uuid']}@{ip}:443?encryption=none&security=tls&sni={dom['edge_fqdn']}"
+            f"&fp=safari&type=ws&host={dom['edge_fqdn']}&path={ws_q}#{urllib.parse.quote(f'{flag_l} 落地·CF优选{idx}')}"
+        )
+
+    links.append(
+        f"vless://{sec['vless_uuid']}@{dom['landing_fqdn']}:443?encryption=none&flow=xtls-rprx-vision"
+        f"&security=reality&sni={dom['landing_fqdn']}&fp=safari&pbk={sec['landing_reality_public_key']}"
+        f"&sid={sec['landing_reality_short_id']}&type=tcp#{urllib.parse.quote(f'{flag_l} 落地·Reality直连')}"
+    )
+    links.append(
+        f"hysteria2://{urllib.parse.quote(sec['hy2_password'])}@{dom['landing_fqdn']}:443"
+        f"?mport={land['hy2_port_hop_range']}&sni={dom['landing_fqdn']}&alpn=h3#{urllib.parse.quote(f'{flag_l} 落地·Hy2直连')}"
+    )
+    return base64.b64encode(("\n".join(links) + "\n").encode("utf-8")).decode("ascii") + "\n"
+
+
+def main() -> int:
+    rt = load_json(RUNTIME_CFG_PATH, {})
+    if not rt:
+        print(f"ERROR: missing {RUNTIME_CFG_PATH}", file=sys.stderr)
+        return 1
+
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+
+    paths = rt["paths"]
+    state_dir = Path(paths["state_dir"])
+    sub_dir = Path(paths["sub_dir"])
+    tmpl_path = Path(paths["clash_template"])
+    if not tmpl_path.is_file():
+        print(f"ERROR: missing clash template {tmpl_path}", file=sys.stderr)
+        return 1
+    template_yaml = tmpl_path.read_text(encoding="utf-8")
+
+    cf = rt["cloudflare"]
+    dom = rt["domains"]
+    sec = rt["secrets"]
+    telemetry = load_json(state_dir / "cf-client-telemetry.json", {})
+    now = int(time.time())
+
+    isp_seeds = {
+        "ct": list(cf.get("preferred_seeds_ct") or []),
+        "cmcc": list(cf.get("preferred_seeds_cmcc") or []),
+        "cu": list(cf.get("preferred_seeds_cu") or []),
+    }
+    isp_seeds["default"] = list(dict.fromkeys(isp_seeds["ct"] + isp_seeds["cu"] + isp_seeds["cmcc"]))
+
+    # Probe union of candidate IPs once
+    all_candidates = set(isp_seeds["default"])
+    for isp_key, bucket in (telemetry.get("by_isp") or {}).items():
+        if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
+            for rec in bucket.get("samples") or []:
+                if isinstance(rec, dict) and rec.get("ip"):
+                    all_candidates.add(str(rec["ip"]))
+
+    probe_cache: Dict[str, Tuple[bool, float]] = {}
+    for ip in sorted(all_candidates):
+        probe_cache[ip] = probe_cf_edge_ip(ip, dom["edge_fqdn"], sec["ws_path"])
+
+    by_isp_slots: Dict[str, List[Dict[str, Any]]] = {}
+    for isp in ("default", "ct", "cmcc", "cu"):
+        scored: List[Tuple[str, float]] = []
+        # Blend client-reported latency if fresh
+        bucket = (telemetry.get("by_isp") or {}).get(isp) or {}
+        client_rtt: Dict[str, float] = {}
+        if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
+            for rec in bucket.get("samples") or []:
+                if isinstance(rec, dict) and rec.get("ip") and float(rec.get("rtt_ms", 0)) > 0:
+                    client_rtt[str(rec["ip"])] = float(rec["rtt_ms"])
+
+        for ip in list(dict.fromkeys(list(client_rtt.keys()) + isp_seeds[isp])):
+            ok, origin_rtt = probe_cache.get(ip, (False, 9999.0))
+            if ok:
+                score = client_rtt[ip] if ip in client_rtt else origin_rtt
+                scored.append((ip, score))
+
+        slots = pick_4_diverse_slots(scored, isp_seeds[isp] or isp_seeds["default"])
+        by_isp_slots[isp] = slots
+        ips = [s["ip"] for s in slots]
+
+        yaml_body = substitute_cf_slots_in_yaml(template_yaml, ips)
+        b64_body = build_base64_nodes(rt, ips)
+        if isp == "default":
+            atomic_write_text(sub_dir / "clash.yaml", yaml_body)
+            atomic_write_text(sub_dir / "nodes.txt", b64_body)
+        else:
+            atomic_write_text(sub_dir / f"clash-{isp}.yaml", yaml_body)
+            atomic_write_text(sub_dir / f"nodes-{isp}.txt", b64_body)
+
+    state_out = {
+        "ts": now,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "target_colo": cf.get("target_colo", "NRT"),
+        "slots": by_isp_slots["default"],
+        "by_isp": by_isp_slots,
+    }
+    atomic_write_json(state_dir / "cf-preferred-state.json", state_out)
+    return 0
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=0o644)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

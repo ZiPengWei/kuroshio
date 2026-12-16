@@ -1,0 +1,184 @@
+# =============================================================================
+# Kuroshio (黑潮) 完整配置模板（请运行 ./deploy.py init 生成专属密钥版 cluster.toml）
+# 安全提醒：切勿将填入真实密钥的 cluster.toml 提交至任何 Git 仓库
+# =============================================================================
+
+[project]
+brand_name = "Kuroshio"
+brand_emblem = "KS"
+sub_profile_name = "Kuroshio-Edge"
+region_badge = "TOKYO / NRT"
+timezone = "Asia/Shanghai"
+utc_offset_hours = 8
+
+[domains]
+base_domain = "example.com"
+landing_sub = "jp"
+edge_sub = "edge"
+ipv6_sub = "v6"
+relay_floating_sub = "relay"
+
+[cloudflare]
+# 推荐最小权限 API Token (Zone:DNS:Edit + Zone:Settings:Edit)
+auth_mode = "token"
+api_token = ""
+email = ""
+api_key = ""
+zone_id = ""
+enable_authenticated_origin_pulls = true
+preferred_update_interval_hours = 4
+target_colo = "NRT"
+preferred_seeds_ct = ["172.64.229.50", "172.64.229.88", "172.64.229.156", "104.18.42.150"]
+preferred_seeds_cmcc = ["104.17.213.216", "172.64.144.141", "104.18.38.98", "162.159.153.4"]
+preferred_seeds_cu = ["172.64.229.97", "104.17.24.10", "172.66.44.10", "198.41.200.53"]
+
+[secrets]
+# 以下全部凭据均可通过 `./deploy.py init` 离线自动生成，无需手填
+vless_uuid = "00000000-0000-4000-8000-000000000001"
+warp_uuid = "00000000-0000-4000-8000-000000000002"
+hy2_password = "CHANGE_ME_VIA_DEPLOY_INIT"
+sub_token = "0123456789abcdef0123456789abcdef"
+ws_path = "/ws-0123456789abcdef"
+landing_reality_private_key = "CHANGE_ME_VIA_DEPLOY_INIT"
+landing_reality_public_key = "CHANGE_ME_VIA_DEPLOY_INIT"
+landing_reality_short_id = "0123456789abcdef"
+relay_reality_private_key = "CHANGE_ME_VIA_DEPLOY_INIT"
+relay_reality_public_key = "CHANGE_ME_VIA_DEPLOY_INIT"
+relay_reality_short_id = "fedcba9876543210"
+probe_token = "0123456789abcdef0123456789abcdef0123456789abcdef"
+ai_learner_token = "fedcba9876543210fedcba9876543210fedcba9876543210"
+console_admin_user = "admin"
+console_initial_password = "CHANGE_ME_VIA_DEPLOY_INIT"
+
+[landing]
+id = "landing"
+label = "东京原生主力"
+flag_emoji = "🇯🇵"
+region_code = "JP"
+ssh_host = "198.51.100.10"
+ssh_port = 22
+ssh_user = "root"
+ssh_key = "~/.ssh/id_ed25519"
+hardened_ssh_port = 45483
+public_ipv4 = "198.51.100.10"
+public_ipv6 = "2001:db8::10"
+hy2_port_hop_range = "20000-50000"
+hy2_hop_interval_sec = 60
+hy2_up_mbps = 40
+hy2_down_mbps = 110
+quota_mode = "monthly"
+quota_gb = 2000.0
+quota_accounting = "both"
+reset_day = 1
+reset_hour = 0
+enable_kernel_tuning = true
+enable_unbound_dot = true
+enable_ai_egress_warmer = true
+
+[anti_cn]
+enabled = true
+check_interval_hours = 4
+bad_regions = ["CN", "HK", "MO"]
+enable_warp_outbound = true
+warp_private_key = ""
+warp_v4 = "172.16.0.2/32"
+warp_v6 = ""
+warp_reserved = [0, 0, 0]
+enable_google_gfe_sticky = true
+
+[telemetry]
+cn_isp_targets = [
+  { id = "ct", label = "广东电信", ip = "202.96.134.133" },
+  { id = "cu", label = "华东联通", ip = "221.12.1.227" },
+  { id = "cm", label = "广东移动", ip = "211.136.192.6" }
+]
+
+[routing]
+media_apps_via_landing = true
+quant_high_freq_via_landing = true
+relay_locked_domains = [
+  "polymarket.com",
+  "poly.market",
+  "polymarket.io",
+  "sunbreak.com",
+  "fun.xyz",
+  "magic.link",
+  "magiclabs.com"
+]
+direct_bypass_domains = []
+landing_locked_domains = []
+extra_lan_suffixes = [".local", ".lan", ".internal", ".home.arpa", ".corp", ".intranet"]
+
+[console]
+https_port = 9443
+loopback_port = 10090
+base_path = "/console"
+
+[notify]
+# 支持: none / wecom / telegram / bark / dingtalk / feishu / webhook
+provider = "none"
+webhook_url = ""
+telegram_bot_token = ""
+telegram_chat_id = ""
+
+[client]
+smart_proxy_port = 7898
+hedged_escape_port = 7895
+hedge_delay_sec = 1.35
+upstream_ports = [7897, 7890]
+extra_no_proxy = []
+
+# 阶梯中转专线池（0..N 台；设为 relays = [] 即为纯单机落地模式）
+[[relays]]
+id = "hk1"
+label = "HK1主力节点(1G·月流量包)"
+flag_emoji = "🇭🇰"
+subdomain = "hk1"
+priority = 1
+ssh_host = "203.0.113.11"
+ssh_port = 22
+ssh_user = "root"
+ssh_key = "~/.ssh/id_ed25519"
+hardened_ssh_port = 45483
+public_ipv4 = "203.0.113.11"
+public_ipv6 = "2001:db8:1::11"
+network_mode = "dual_stack_dnat"
+direct_exit_port = 10443
+backup_v4_port = 11443
+hy2_up_mbps = 50
+hy2_down_mbps = 300
+quota_mode = "monthly"
+quota_gb = 500.0
+quota_accounting = "both"
+reset_day = 1
+reset_hour = 0
+throttle_enter_mbps = 8.0
+throttle_exit_mbps = 15.0
+throttled_probe_interval_sec = 3600
+
+[[relays]]
+id = "hk2"
+label = "HK2次主力节点(200M·每日刷新)"
+flag_emoji = "🇭🇰"
+subdomain = "hk2"
+priority = 2
+ssh_host = "203.0.113.12"
+ssh_port = 22
+ssh_user = "root"
+ssh_key = "~/.ssh/id_ed25519"
+hardened_ssh_port = 45483
+public_ipv4 = "203.0.113.12"
+public_ipv6 = "2001:db8:2::12"
+network_mode = "dual_stack_dnat"
+direct_exit_port = 10443
+backup_v4_port = 11443
+hy2_up_mbps = 45
+hy2_down_mbps = 200
+quota_mode = "daily"
+quota_gb = 20.0
+quota_accounting = "both"
+reset_day = 1
+reset_hour = 0
+throttle_enter_mbps = 8.0
+throttle_exit_mbps = 15.0
+throttled_probe_interval_sec = 600

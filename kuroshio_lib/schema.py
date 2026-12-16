@@ -1,0 +1,405 @@
+"""Cluster configuration defaults, normalization, and strict validation for Kuroshio."""
+
+import copy
+import ipaddress
+import re
+from typing import Any, Dict, List
+
+from .crypto import (
+    gen_alnum_secret,
+    gen_hex,
+    gen_uuid4,
+    generate_reality_keypair,
+)
+
+DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+SUBLABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+DEFAULT_SEEDS_CT = [
+    "172.64.229.50",
+    "172.64.229.88",
+    "172.64.229.156",
+    "104.18.42.150",
+]
+DEFAULT_SEEDS_CMCC = [
+    "104.17.213.216",
+    "172.64.144.141",
+    "104.18.38.98",
+    "162.159.153.4",
+]
+DEFAULT_SEEDS_CU = [
+    "172.64.229.97",
+    "104.17.24.10",
+    "172.66.44.10",
+    "198.41.200.53",
+]
+
+DEFAULT_CN_ISP_TARGETS = [
+    {"id": "ct", "label": "广东电信", "ip": "202.96.134.133"},
+    {"id": "cu", "label": "华东联通", "ip": "221.12.1.227"},
+    {"id": "cm", "label": "广东移动", "ip": "211.136.192.6"},
+]
+
+
+def make_default_config(
+    domain: str = "example.com",
+    relays_count: int = 0,
+    brand_name: str = "Kuroshio",
+    generate_secrets: bool = True,
+) -> Dict[str, Any]:
+    """Create a complete cluster config dictionary with optional freshly generated secrets."""
+    if generate_secrets:
+        l_priv, l_pub = generate_reality_keypair()
+        r_priv, r_pub = generate_reality_keypair()
+        secrets_block = {
+            "vless_uuid": gen_uuid4(),
+            "warp_uuid": gen_uuid4(),
+            "hy2_password": gen_alnum_secret(24),
+            "sub_token": gen_hex(16),
+            "ws_path": "/ws-" + gen_hex(8),
+            "landing_reality_private_key": l_priv,
+            "landing_reality_public_key": l_pub,
+            "landing_reality_short_id": gen_hex(8),
+            "relay_reality_private_key": r_priv,
+            "relay_reality_public_key": r_pub,
+            "relay_reality_short_id": gen_hex(8),
+            "probe_token": gen_hex(24),
+            "ai_learner_token": gen_hex(24),
+            "console_admin_user": "admin",
+            "console_initial_password": gen_alnum_secret(16),
+        }
+    else:
+        secrets_block = {
+            "vless_uuid": "00000000-0000-4000-8000-000000000001",
+            "warp_uuid": "00000000-0000-4000-8000-000000000002",
+            "hy2_password": "REPLACE_WITH_DEPLOY_INIT_PASSWORD",
+            "sub_token": "0123456789abcdef0123456789abcdef",
+            "ws_path": "/ws-0123456789abcdef",
+            "landing_reality_private_key": "REPLACE_BY_DEPLOY_INIT",
+            "landing_reality_public_key": "REPLACE_BY_DEPLOY_INIT",
+            "landing_reality_short_id": "0123456789abcdef",
+            "relay_reality_private_key": "REPLACE_BY_DEPLOY_INIT",
+            "relay_reality_public_key": "REPLACE_BY_DEPLOY_INIT",
+            "relay_reality_short_id": "fedcba9876543210",
+            "probe_token": "0123456789abcdef0123456789abcdef0123456789abcdef",
+            "ai_learner_token": "fedcba9876543210fedcba9876543210fedcba9876543210",
+            "console_admin_user": "admin",
+            "console_initial_password": "REPLACE_BY_DEPLOY_INIT",
+        }
+
+    emblem = "".join(ch for ch in brand_name.upper() if ch.isalnum())[:2] or "KS"
+    relays: List[Dict[str, Any]] = []
+    presets = [
+        ("hk1", "HK1主力节点(1G·月流量包)", "hk1", "203.0.113.11", "2001:db8:1::11", "dual_stack_dnat", "monthly", 500.0, 50, 300, 8.0, 15.0, 3600),
+        ("hk2", "HK2次主力节点(200M·每日刷新)", "hk2", "203.0.113.12", "2001:db8:2::12", "dual_stack_dnat", "daily", 20.0, 45, 200, 8.0, 15.0, 600),
+        ("hk3", "HK3保底节点(30M·不限流量)", "hk3", "203.0.113.13", "", "ipv4_nat_bridge", "unlimited", 0.0, 30, 45, 3.0, 6.0, 600),
+    ]
+    for i in range(max(0, relays_count)):
+        if i < len(presets):
+            rid, label, sub, ip4, ip6, nmode, qmode, qgb, upm, dnm, ent, ext, tsec = presets[i]
+        else:
+            idx = i + 1
+            rid = f"relay{idx}"
+            label = f"Relay{idx}专线节点"
+            sub = rid
+            ip4 = f"203.0.113.{10 + idx}"
+            ip6 = ""
+            nmode = "auto"
+            qmode = "monthly"
+            qgb = 500.0
+            upm, dnm = 40, 150
+            ent, ext, tsec = 8.0, 15.0, 1800
+        relays.append({
+            "id": rid,
+            "label": label,
+            "flag_emoji": "🇭🇰",
+            "subdomain": sub,
+            "priority": i + 1,
+            "ssh_host": ip4,
+            "ssh_port": 22,
+            "ssh_user": "root",
+            "ssh_key": "~/.ssh/id_ed25519",
+            "hardened_ssh_port": 45483,
+            "public_ipv4": ip4,
+            "public_ipv6": ip6,
+            "network_mode": nmode,
+            "direct_exit_port": 10443,
+            "backup_v4_port": 11443,
+            "hy2_up_mbps": upm,
+            "hy2_down_mbps": dnm,
+            "quota_mode": qmode,
+            "quota_gb": qgb,
+            "quota_accounting": "both",
+            "reset_day": 1,
+            "reset_hour": 0,
+            "throttle_enter_mbps": ent,
+            "throttle_exit_mbps": ext,
+            "throttled_probe_interval_sec": tsec,
+        })
+
+    return {
+        "project": {
+            "brand_name": brand_name,
+            "brand_emblem": emblem,
+            "sub_profile_name": f"{brand_name}-Edge",
+            "region_badge": "TOKYO / NRT",
+            "timezone": "Asia/Shanghai",
+            "utc_offset_hours": 8,
+        },
+        "domains": {
+            "base_domain": domain,
+            "landing_sub": "jp",
+            "edge_sub": "edge",
+            "ipv6_sub": "v6",
+            "relay_floating_sub": "relay",
+        },
+        "cloudflare": {
+            "auth_mode": "token",
+            "api_token": "",
+            "email": "",
+            "api_key": "",
+            "zone_id": "",
+            "enable_authenticated_origin_pulls": True,
+            "preferred_update_interval_hours": 4,
+            "target_colo": "NRT",
+            "preferred_seeds_ct": list(DEFAULT_SEEDS_CT),
+            "preferred_seeds_cmcc": list(DEFAULT_SEEDS_CMCC),
+            "preferred_seeds_cu": list(DEFAULT_SEEDS_CU),
+        },
+        "secrets": secrets_block,
+        "landing": {
+            "id": "landing",
+            "label": "东京原生主力",
+            "flag_emoji": "🇯🇵",
+            "region_code": "JP",
+            "ssh_host": "198.51.100.10",
+            "ssh_port": 22,
+            "ssh_user": "root",
+            "ssh_key": "~/.ssh/id_ed25519",
+            "hardened_ssh_port": 45483,
+            "public_ipv4": "198.51.100.10",
+            "public_ipv6": "2001:db8::10",
+            "hy2_port_hop_range": "20000-50000",
+            "hy2_hop_interval_sec": 60,
+            "hy2_up_mbps": 40,
+            "hy2_down_mbps": 110,
+            "quota_mode": "monthly",
+            "quota_gb": 2000.0,
+            "quota_accounting": "both",
+            "reset_day": 1,
+            "reset_hour": 0,
+            "enable_kernel_tuning": True,
+            "enable_unbound_dot": True,
+            "enable_ai_egress_warmer": True,
+        },
+        "anti_cn": {
+            "enabled": True,
+            "check_interval_hours": 4,
+            "bad_regions": ["CN", "HK", "MO"],
+            "enable_warp_outbound": True,
+            "warp_private_key": "",
+            "warp_v4": "172.16.0.2/32",
+            "warp_v6": "",
+            "warp_reserved": [0, 0, 0],
+            "enable_google_gfe_sticky": True,
+        },
+        "telemetry": {
+            "cn_isp_targets": copy.deepcopy(DEFAULT_CN_ISP_TARGETS),
+        },
+        "routing": {
+            "media_apps_via_landing": True,
+            "quant_high_freq_via_landing": True,
+            "relay_locked_domains": [
+                "polymarket.com",
+                "poly.market",
+                "polymarket.io",
+                "sunbreak.com",
+                "fun.xyz",
+                "magic.link",
+                "magiclabs.com",
+            ],
+            "direct_bypass_domains": [],
+            "landing_locked_domains": [],
+            "extra_lan_suffixes": [
+                ".local",
+                ".lan",
+                ".internal",
+                ".home.arpa",
+                ".corp",
+                ".intranet",
+            ],
+        },
+        "console": {
+            "https_port": 9443,
+            "loopback_port": 10090,
+            "base_path": "/console",
+        },
+        "notify": {
+            "provider": "none",
+            "webhook_url": "",
+            "telegram_bot_token": "",
+            "telegram_chat_id": "",
+        },
+        "client": {
+            "smart_proxy_port": 7898,
+            "hedged_escape_port": 7895,
+            "hedge_delay_sec": 1.35,
+            "upstream_ports": [7897, 7890],
+            "extra_no_proxy": [],
+        },
+        "relays": relays,
+    }
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge defaults, compute derived FQDNs, and validate all fields strictly."""
+    errors: List[str] = []
+    defaults = make_default_config(generate_secrets=False)
+    # Preserve raw relays list without mixing default empty relays
+    raw_relays = raw.get("relays")
+    cfg = _deep_merge(defaults, {k: v for k, v in raw.items() if k != "relays"})
+    cfg["relays"] = []
+
+    base_domain = str(cfg["domains"].get("base_domain", "")).strip().lower()
+    if not DOMAIN_RE.match(base_domain):
+        errors.append(f"domains.base_domain 无效: {base_domain!r}")
+    cfg["domains"]["base_domain"] = base_domain
+
+    for sub_key in ("landing_sub", "edge_sub", "ipv6_sub", "relay_floating_sub"):
+        sub = str(cfg["domains"].get(sub_key, "")).strip().lower()
+        if not SUBLABEL_RE.match(sub):
+            errors.append(f"domains.{sub_key} 必须为合法子域标签: {sub!r}")
+        cfg["domains"][sub_key] = sub
+
+    cfg["domains"]["landing_fqdn"] = f"{cfg['domains']['landing_sub']}.{base_domain}"
+    cfg["domains"]["edge_fqdn"] = f"{cfg['domains']['edge_sub']}.{base_domain}"
+    cfg["domains"]["ipv6_fqdn"] = f"{cfg['domains']['ipv6_sub']}.{base_domain}"
+    cfg["domains"]["relay_floating_fqdn"] = f"{cfg['domains']['relay_floating_sub']}.{base_domain}"
+    cfg["domains"]["relay_floating_v6_fqdn"] = f"{cfg['domains']['relay_floating_sub']}-v6.{base_domain}"
+
+    # Validate cloudflare auth_mode
+    cf = cfg["cloudflare"]
+    if cf.get("auth_mode") not in ("token", "global_key"):
+        errors.append("cloudflare.auth_mode 必须为 'token' 或 'global_key'")
+
+    # Validate landing
+    landing = cfg["landing"]
+    if landing.get("public_ipv4"):
+        try:
+            ipaddress.IPv4Address(str(landing["public_ipv4"]))
+        except ValueError:
+            errors.append(f"landing.public_ipv4 无效: {landing['public_ipv4']!r}")
+    if landing.get("public_ipv6"):
+        try:
+            ipaddress.IPv6Address(str(landing["public_ipv6"]))
+        except ValueError:
+            errors.append(f"landing.public_ipv6 无效: {landing['public_ipv6']!r}")
+    if not re.fullmatch(r"\d{2,5}-\d{2,5}", str(landing.get("hy2_port_hop_range", ""))):
+        errors.append("landing.hy2_port_hop_range 需形如 '20000-50000'")
+    if landing.get("quota_mode") not in ("monthly", "daily", "unlimited"):
+        errors.append("landing.quota_mode 必须为 monthly / daily / unlimited")
+    if landing.get("quota_accounting") not in ("both", "tx_only", "max_dir"):
+        errors.append("landing.quota_accounting 必须为 both / tx_only / max_dir")
+
+    # Validate secrets
+    sec = cfg["secrets"]
+    if not str(sec.get("ws_path", "")).startswith("/"):
+        errors.append("secrets.ws_path 必须以 '/' 开头")
+    if len(str(sec.get("sub_token", ""))) < 16:
+        errors.append("secrets.sub_token 长度不得少于 16 字符")
+    if len(str(sec.get("probe_token", ""))) < 16:
+        errors.append("secrets.probe_token 长度不得少于 16 字符")
+
+    # Validate notify
+    notify = cfg["notify"]
+    if notify.get("provider") not in ("none", "wecom", "telegram", "bark", "dingtalk", "feishu", "webhook"):
+        errors.append(f"notify.provider 不受支持: {notify.get('provider')!r}")
+
+    # Validate console
+    con = cfg["console"]
+    for pk in ("https_port", "loopback_port"):
+        pv = int(con.get(pk, 0))
+        if not (1024 <= pv <= 65535):
+            errors.append(f"console.{pk} 必须在 1024..65535 之间")
+
+    # Validate relays (0..N)
+    if raw_relays is not None:
+        if not isinstance(raw_relays, list):
+            errors.append("relays 必须为数组")
+        else:
+            seen_ids = {"landing"}
+            relay_defaults = {
+                "flag_emoji": "🇭🇰",
+                "ssh_port": 22,
+                "ssh_user": "root",
+                "ssh_key": "~/.ssh/id_ed25519",
+                "hardened_ssh_port": 45483,
+                "public_ipv4": "",
+                "public_ipv6": "",
+                "network_mode": "auto",
+                "direct_exit_port": 10443,
+                "backup_v4_port": 11443,
+                "hy2_up_mbps": 45,
+                "hy2_down_mbps": 200,
+                "quota_mode": "monthly",
+                "quota_gb": 500.0,
+                "quota_accounting": "both",
+                "reset_day": 1,
+                "reset_hour": 0,
+                "throttle_enter_mbps": 8.0,
+                "throttle_exit_mbps": 15.0,
+                "throttled_probe_interval_sec": 1800,
+            }
+            for idx, item in enumerate(raw_relays):
+                if not isinstance(item, dict):
+                    errors.append(f"relays[{idx}] 必须为对象")
+                    continue
+                r = _deep_merge(relay_defaults, item)
+                rid = str(r.get("id", "")).strip().lower()
+                if not NODE_ID_RE.match(rid):
+                    errors.append(f"relays[{idx}].id 无效: {rid!r}")
+                elif rid in seen_ids:
+                    errors.append(f"relays[{idx}].id 重复: {rid!r}")
+                seen_ids.add(rid)
+                r["id"] = rid
+                r.setdefault("label", rid.upper())
+                r["priority"] = int(r.get("priority", idx + 1))
+                sub = str(r.get("subdomain", rid)).strip().lower()
+                if not SUBLABEL_RE.match(sub):
+                    errors.append(f"relays[{idx}].subdomain 无效: {sub!r}")
+                r["subdomain"] = sub
+                r["fqdn"] = f"{sub}.{base_domain}"
+                r["v6_fqdn"] = f"{sub}-v6.{base_domain}" if r.get("public_ipv6") else ""
+                if r.get("public_ipv4"):
+                    try:
+                        ipaddress.IPv4Address(str(r["public_ipv4"]))
+                    except ValueError:
+                        errors.append(f"relays[{idx}].public_ipv4 无效: {r['public_ipv4']!r}")
+                if r.get("public_ipv6"):
+                    try:
+                        ipaddress.IPv6Address(str(r["public_ipv6"]))
+                    except ValueError:
+                        errors.append(f"relays[{idx}].public_ipv6 无效: {r['public_ipv6']!r}")
+                if r.get("network_mode") not in ("auto", "dual_stack_dnat", "ipv4_nat_bridge"):
+                    errors.append(f"relays[{idx}].network_mode 无效: {r.get('network_mode')!r}")
+                if r.get("quota_mode") not in ("monthly", "daily", "unlimited"):
+                    errors.append(f"relays[{idx}].quota_mode 无效")
+                if r.get("quota_accounting") not in ("both", "tx_only", "max_dir"):
+                    errors.append(f"relays[{idx}].quota_accounting 无效")
+                cfg["relays"].append(r)
+            cfg["relays"].sort(key=lambda x: (int(x["priority"]), x["id"]))
+
+    if errors:
+        raise ValueError("配置校验失败:\n- " + "\n- ".join(errors))
+    return cfg
