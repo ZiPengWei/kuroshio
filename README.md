@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/logo.svg" width="88" height="88" alt="Kuroshio Logo" />
+  <img src="assets/logo.png" width="96" height="96" alt="Kuroshio Logo" />
   <h1>Kuroshio (黑潮)</h1>
   <p><strong>声明式全栈代理集群编排系统与纯 Rust 超轻量运维管制台</strong></p>
   <p>一份 <code>cluster.toml</code> 驱动 1 落地 + 0～N 阶梯中转 · 专为 AI Coding Agent 与高稳定跨境链路打造</p>
@@ -20,6 +20,7 @@
     <a href="#客户端-ai-加速套件可选">客户端加速</a> |
     <a href="#零明文流式强加密灾备">加密灾备</a>
   </p>
+  <p><img src="assets/banner.png" width="100%" alt="Kuroshio Architecture Hero Banner" /></p>
 </div>
 
 ---

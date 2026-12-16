@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/logo.svg" width="88" height="88" alt="Kuroshio Logo" />
+  <img src="assets/logo.png" width="96" height="96" alt="Kuroshio Logo" />
   <h1>Kuroshio (黑潮)</h1>
   <p><strong>Declarative Full-Stack Proxy Cluster Orchestrator &amp; Pure-Rust Ops Console</strong></p>
   <p>One <code>cluster.toml</code> drives 1 Landing + 0..N Tiered Relays · Built for AI Coding Agents &amp; Resilient Cross-Border Links</p>
@@ -20,6 +20,7 @@
     <a href="#optional-client-ai-acceleration-suite">Client Suite</a> |
     <a href="#zero-plaintext-streaming-encrypted-backup">Backup</a>
   </p>
+  <p><img src="assets/banner.png" width="100%" alt="Kuroshio Architecture Hero Banner" /></p>
 </div>
 
 ---
