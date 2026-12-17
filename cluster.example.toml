@@ -123,10 +123,12 @@ telegram_chat_id = ""
 
 [client]
 smart_proxy_port = 7898
+ai_accel_port = 7899
 hedged_escape_port = 7895
 hedge_delay_sec = 1.35
 upstream_ports = [7897, 7890]
 extra_no_proxy = []
+route_aliases = { anthropic = "api.anthropic.com:443", openai = "api.openai.com:443" }
 
 # 阶梯中转专线池（0..N 台；设为 relays = [] 即为纯单机落地模式）
 [[relays]]

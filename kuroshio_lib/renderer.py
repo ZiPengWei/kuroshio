@@ -43,6 +43,7 @@ def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "backup_v4_port": r["backup_v4_port"],
             "hy2_up_mbps": r["hy2_up_mbps"],
             "hy2_down_mbps": r["hy2_down_mbps"],
+            "ai_exclusive": bool(r.get("ai_exclusive", False)),
             "quota_cycle": r["quota_mode"],
             "quota_gb": r["quota_gb"],
             "quota_accounting": r["quota_accounting"],
@@ -416,6 +417,24 @@ server {{
     root /var/www/kuroshio-site;
     index index.html;
 
+    location = /probe/relay-204 {{
+        add_header Cache-Control "no-store" always;
+        if (-f /run/kuroshio-probe/active-block-relay) {{ return 503; }}
+        return 204;
+    }}
+
+    location = /probe/ai-204 {{
+        add_header Cache-Control "no-store" always;
+        if (-f /run/kuroshio-probe/active-block-ai) {{ return 503; }}
+        return 204;
+    }}
+
+    location = /probe/hedge-204 {{
+        add_header Cache-Control "no-store" always;
+        if (-f /run/kuroshio-probe/active-block-hedge) {{ return 503; }}
+        return 204;
+    }}
+
     location = {ws_path} {{
         if ($http_x_kuroshio_probe = "1") {{
             add_header Cache-Control "no-store" always;
@@ -762,10 +781,14 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
         ])
 
+    probe_relay_url = f"https://{dom['landing_fqdn']}/probe/relay-204" if has_relays else "https://www.gstatic.com/generate_204"
+    probe_ai_url = f"https://{dom['landing_fqdn']}/probe/ai-204" if has_relays else "https://www.gstatic.com/generate_204"
+    probe_hedge_url = f"https://{dom['landing_fqdn']}/probe/hedge-204" if has_relays else "https://www.gstatic.com/generate_204"
+
     groups_lines.extend([
         '  - name: "⚡ 自动最优"',
         "    type: url-test",
-        "    url: https://www.gstatic.com/generate_204",
+        f"    url: {probe_relay_url}",
         "    interval: 45",
         "    timeout: 1600",
         "    tolerance: 35",
@@ -776,7 +799,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    type: url-test",
         "    hidden: true",
         "    lazy: false",
-        "    url: https://www.gstatic.com/generate_204",
+        f"    url: {probe_ai_url}",
         "    interval: 45",
         "    timeout: 1500",
         "    tolerance: 45",
@@ -787,7 +810,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    type: fallback",
         "    hidden: true",
         "    lazy: false",
-        "    url: https://www.gstatic.com/generate_204",
+        f"    url: {probe_hedge_url}",
         "    interval: 45",
         "    timeout: 1800",
         "    max-failed-times: 1",
@@ -902,6 +925,38 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         for d in routing.get("relay_locked_domains") or []:
             rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
             rules_lines.append(f"  - DOMAIN-SUFFIX,{d},{r_flag} 中转直出专线")
+    if routing.get("media_apps_via_landing", True):
+        # Pre-position bulk binary & AI model weight CDN offload (plus UDP:443 QUIC block)
+        # BEFORE AI service rules so `*.cdn.hf.co` / `*.xethub.hf.co` bypass low-bandwidth AI relays.
+        for quic_dom in (
+            "cdn.hf.co",
+            "xethub.hf.co",
+            "r2.cloudflarestorage.com",
+            "civitai.com",
+            "replicate.delivery",
+            "fal.media",
+        ):
+            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{quic_dom})),REJECT")
+        for bulk_rule in (
+            "DOMAIN-SUFFIX,cdn.hf.co",
+            "DOMAIN-SUFFIX,xethub.hf.co",
+            "DOMAIN-KEYWORD,cdn-lfs",
+            "DOMAIN-SUFFIX,r2.cloudflarestorage.com",
+            "DOMAIN-SUFFIX,civitai.com",
+            "DOMAIN-SUFFIX,replicate.delivery",
+            "DOMAIN-SUFFIX,fal.media",
+            "DOMAIN-SUFFIX,oaistatic.com",
+            "DOMAIN-SUFFIX,oaiusercontent.com",
+            "DOMAIN-SUFFIX,ghcr.io",
+            "DOMAIN-SUFFIX,registry-1.docker.io",
+            "DOMAIN-SUFFIX,production.cloudflare.docker.com",
+            "DOMAIN-SUFFIX,release-assets.githubusercontent.com",
+            "DOMAIN-SUFFIX,objects.githubusercontent.com",
+            "DOMAIN-SUFFIX,codeload.github.com",
+            "DOMAIN-SUFFIX,files.pythonhosted.org",
+            "DOMAIN-SUFFIX,static.crates.io",
+        ):
+            rules_lines.append(f"  - {bulk_rule},📺 视频与大流量分流")
     rules_lines.extend([
         "  - DOMAIN,youtubei.googleapis.com,📺 视频与大流量分流",
         "  - DOMAIN,youtube.googleapis.com,📺 视频与大流量分流",
@@ -917,6 +972,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,githubcopilot.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,openrouter.ai,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,huggingface.co,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,hf.co,🤖 AI 服务",
     ])
     if routing.get("media_apps_via_landing", True):
         rules_lines.extend([
@@ -944,6 +1001,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     ])
 
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
+# Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}
 # Mode: {'Multi-Relay Pool (' + str(len(cfg['relays'])) + ' relays)' if has_relays else 'Single Landing Node'}
 mixed-port: 7897
 allow-lan: false
@@ -1206,14 +1264,23 @@ def render_client_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "edge_host": dom["edge_fqdn"],
         "landing_host": dom["landing_fqdn"],
         "console_base_url": f"https://{dom['edge_fqdn']}{con['base_path']}",
+        "console_urls": [
+            f"https://{dom['edge_fqdn']}{con['base_path']}",
+            f"https://{dom['landing_fqdn']}{con['base_path']}",
+        ],
         "sub_url_cf": f"https://{dom['edge_fqdn']}/sub/{sec['sub_token']}/clash.yaml",
         "sub_url_direct": f"https://{dom['landing_fqdn']}/sub/{sec['sub_token']}/clash.yaml",
         "api_bearer_token": sec["ai_learner_token"],
         "smart_proxy_port": cli["smart_proxy_port"],
+        "ai_accel_port": cli["ai_accel_port"],
         "hedged_escape_port": cli["hedged_escape_port"],
         "hedge_delay_sec": cli["hedge_delay_sec"],
         "upstream_ports": cli["upstream_ports"],
         "extra_no_proxy": cli["extra_no_proxy"],
+        "route_aliases": dict(cli.get("route_aliases") or {
+            "anthropic": "api.anthropic.com:443",
+            "openai": "api.openai.com:443",
+        }),
         "cf_probe_seeds": list(dict.fromkeys(
             cfg["cloudflare"]["preferred_seeds_ct"]
             + cfg["cloudflare"]["preferred_seeds_cmcc"]

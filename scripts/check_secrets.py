@@ -16,7 +16,7 @@ from typing import List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", "target", "dist", "backups", "__pycache__", ".venv"}
-SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".enc", ".gz", ".bin"}
+SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".icns", ".enc", ".gz", ".bin"}
 
 # Well-known public infrastructure IPs legitimately referenced in docs/configs:
 # - RFC 5737 TEST-NET-1/2/3 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
@@ -26,6 +26,7 @@ SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".enc", ".gz", ".bin"}
 ALLOWED_NETS = [
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),  # RFC 6598 Shared CGNAT / Tailscale
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("172.16.0.0/12"),

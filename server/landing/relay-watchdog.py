@@ -194,18 +194,41 @@ def sync_nft_throttled_sets(relays: List[Dict[str, Any]], states: Dict[str, Dict
             )
 
 
-def update_probe_sentinels(relays: List[Dict[str, Any]], states: Dict[str, Dict[str, Any]]) -> None:
+def _relay_kind_blocked(relay: Dict[str, Any], st: Dict[str, Any], kind: str) -> bool:
+    if not st["ok"]:
+        return True
+    if st["throttled"] and kind in ("relay", "ai"):
+        return True
+    if kind == "relay" and bool(relay.get("ai_exclusive", False)):
+        return True
+    return False
+
+
+def update_probe_sentinels(
+    relays: List[Dict[str, Any]],
+    states: Dict[str, Dict[str, Any]],
+    active_relay: Optional[Dict[str, Any]] = None,
+) -> None:
     PROBE_FLAG_DIR.mkdir(parents=True, exist_ok=True)
+    now_txt = f"{int(time.time())}\n"
     for r in relays:
         rid = r["id"]
         st = states[rid]
         for kind in ("relay", "ai", "hedge"):
             fpath = PROBE_FLAG_DIR / f"block-{kind}-{rid}"
-            should_block = (not st["ok"]) or (kind in ("relay", "ai") and st["throttled"])
-            if should_block:
-                fpath.write_text(f"{int(time.time())}\n", encoding="utf-8")
+            if _relay_kind_blocked(r, st, kind):
+                fpath.write_text(now_txt, encoding="utf-8")
             elif fpath.exists():
                 fpath.unlink()
+
+    if active_relay is not None and active_relay["id"] in states:
+        ast = states[active_relay["id"]]
+        for kind in ("relay", "ai", "hedge"):
+            af = PROBE_FLAG_DIR / f"active-block-{kind}"
+            if _relay_kind_blocked(active_relay, ast, kind):
+                af.write_text(now_txt, encoding="utf-8")
+            elif af.exists():
+                af.unlink()
 
 
 def sync_floating_dns(rt: Dict[str, Any], active_relay: Dict[str, Any]) -> str:
@@ -371,8 +394,14 @@ def main() -> int:
     healthy_any = [r for r in relays if new_relays[r["id"]]["ok"]]
     chosen = (healthy_fast or healthy_any or relays)[0]
     active_id = chosen["id"]
+    if not healthy_fast:
+        relay_mode = "throttled"
+    elif bool(chosen.get("ai_exclusive", False)):
+        relay_mode = "ai-exclusive"
+    else:
+        relay_mode = "normal"
 
-    update_probe_sentinels(relays, new_relays)
+    update_probe_sentinels(relays, new_relays, active_relay=chosen)
     sync_nft_throttled_sets(relays, new_relays)
     dns_status = sync_floating_dns(rt, chosen)
 
@@ -380,11 +409,12 @@ def main() -> int:
     cn_isp_rtt = probe_cn_isp_targets(cn_targets)
 
     prev_active = prev_state.get("active_relay")
+    prev_mode = prev_state.get("relay_mode")
     if prev_active and prev_active != active_id:
         notify(
             rt,
             f"中转主备切换: {prev_active} -> {active_id}",
-            f"当前主力中转已切换至 **{chosen.get('label', active_id)}** (`{chosen['host']}`)\nDNS 同步状态: `{dns_status}`",
+            f"当前主力中转已切换至 **{chosen.get('label', active_id)}** (`{chosen['host']}`)\n模式: `{relay_mode}` | DNS 同步状态: `{dns_status}`",
             level="warn",
         )
 
@@ -393,6 +423,7 @@ def main() -> int:
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
         "active_relay": active_id,
         "active_host": chosen["host"],
+        "relay_mode": relay_mode,
         "floating_fqdn": rt["domains"]["relay_floating_fqdn"],
         "dns_sync": dns_status,
         "relays": new_relays,
@@ -400,6 +431,14 @@ def main() -> int:
         "cn_isp_rtt": cn_isp_rtt,
     }
     atomic_write_json(state_path, state_doc)
+
+    if (prev_active and prev_active != active_id) or (prev_mode and prev_mode != relay_mode):
+        sub_script = rt.get("paths", {}).get("update_sub_script", "/usr/local/bin/update-cf-sub.py")
+        if os.path.isfile(sub_script):
+            try:
+                subprocess.run([sys.executable, sub_script], timeout=60, check=False)
+            except Exception:
+                pass
 
     # Structured single-line log (also parsed by Rust telemetry_history.rs for 7d backfill)
     relay_tokens = []

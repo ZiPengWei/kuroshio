@@ -1,5 +1,7 @@
 """Unit & integration tests for Kuroshio CLI, crypto, TOML compat, schema, and renderer."""
 
+import base64
+import importlib.util
 import json
 import subprocess
 import sys
@@ -100,6 +102,79 @@ class TestDeployCli(unittest.TestCase):
                 )
                 self.assertEqual(r3.returncode, 0, r3.stderr)
                 self.assertTrue((out_dir / "client/client-config.json").is_file())
+
+
+class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
+    def test_hk3_preset_and_client_config_defaults(self) -> None:
+        raw = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
+        cfg = normalize_and_validate(raw)
+        relays_by_id = {r["id"]: r for r in cfg["relays"]}
+        hk3 = relays_by_id["hk3"]
+        self.assertEqual(hk3["hy2_up_mbps"], 25)
+        self.assertEqual(hk3["hy2_down_mbps"], 28)
+        self.assertTrue(hk3["ai_exclusive"])
+        self.assertFalse(relays_by_id["hk1"]["ai_exclusive"])
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg, out)
+            client_cfg = json.loads((out / "client/client-config.json").read_text(encoding="utf-8"))
+            self.assertEqual(client_cfg["smart_proxy_port"], 7898)
+            self.assertEqual(client_cfg["ai_accel_port"], 7899)
+            self.assertEqual(client_cfg["hedged_escape_port"], 7895)
+            self.assertIn("anthropic", client_cfg["route_aliases"])
+            self.assertIn("openai", client_cfg["route_aliases"])
+
+    def test_multi_relay_clash_template_probes_and_cdn_offload_order(self) -> None:
+        raw = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
+        cfg = normalize_and_validate(raw)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg, out)
+            yaml_txt = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            self.assertIn("# Kuroshio-Relay-Mode: normal", yaml_txt)
+            self.assertIn("/probe/relay-204", yaml_txt)
+            self.assertIn("/probe/ai-204", yaml_txt)
+            hf_ai_pos = yaml_txt.find("DOMAIN-SUFFIX,hf.co,🤖 AI 服务")
+            self.assertNotEqual(hf_ai_pos, -1, "Missing hf.co AI service rule")
+            for cdn_dom in ("cdn.hf.co", "xethub.hf.co", "r2.cloudflarestorage.com"):
+                cdn_pos = yaml_txt.find(cdn_dom)
+                self.assertNotEqual(cdn_pos, -1, f"Missing CDN offload rule for {cdn_dom}")
+                self.assertLess(cdn_pos, hf_ai_pos, f"{cdn_dom} must appear before hf.co AI rule")
+
+    def test_update_cf_sub_dynamic_brutal_rewrite_and_base64_nodes(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "kuroshio_update_cf_sub",
+            REPO_ROOT / "server/landing/update-cf-sub.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        raw = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
+        cfg = normalize_and_validate(raw)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg, out)
+            yaml_txt = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            rt = json.loads((out / "landing/etc/kuroshio/cluster-runtime.json").read_text(encoding="utf-8"))
+            hk3 = next(r for r in rt["relays"] if r["id"] == "hk3")
+            relay_fqdn = rt["domains"]["relay_floating_fqdn"]
+            land_up = int(rt["landing"]["hy2_up_mbps"])
+            land_down = int(rt["landing"]["hy2_down_mbps"])
+
+            rewritten = mod.substitute_relay_tier_in_yaml(yaml_txt, relay_fqdn, hk3, "ai-exclusive")
+            self.assertIn("# Kuroshio-Relay-Mode: ai-exclusive", rewritten)
+            self.assertIn('up: "25 Mbps"', rewritten)
+            self.assertIn('down: "28 Mbps"', rewritten)
+            self.assertIn(f'up: "{land_up} Mbps"', rewritten)
+            self.assertIn(f'down: "{land_down} Mbps"', rewritten)
+
+            b64 = mod.build_base64_nodes(rt, ["104.16.1.1"], active_relay=hk3)
+            decoded = base64.b64decode(b64).decode("utf-8")
+            self.assertIn("upmbps=25&downmbps=28", decoded)
+            self.assertIn(f"upmbps={land_up}&downmbps={land_down}", decoded)
 
 
 if __name__ == "__main__":

@@ -112,7 +112,94 @@ def substitute_cf_slots_in_yaml(template_yaml: str, ips: List[str]) -> str:
     return "\n".join(out_lines) + "\n"
 
 
-def build_base64_nodes(rt: Dict[str, Any], cf_ips: List[str]) -> str:
+def substitute_relay_tier_in_yaml(
+    yaml_text: str,
+    relay_floating_fqdn: str,
+    active_relay: Optional[Dict[str, Any]],
+    relay_mode: str,
+) -> str:
+    """Update # Kuroshio-Relay-Mode header and active relay Hysteria2 Brutal up/down rates."""
+    if re.search(r"(?m)^#\s*Kuroshio-Relay-Mode:.*$", yaml_text):
+        yaml_text = re.sub(
+            r"(?m)^#\s*Kuroshio-Relay-Mode:.*$",
+            f"# Kuroshio-Relay-Mode: {relay_mode}",
+            yaml_text,
+            count=1,
+        )
+    else:
+        yaml_text = f"# Kuroshio-Relay-Mode: {relay_mode}\n" + yaml_text
+
+    if not active_relay or not relay_floating_fqdn:
+        return yaml_text
+
+    r_up = int(active_relay.get("hy2_up_mbps", 40))
+    r_down = int(active_relay.get("hy2_down_mbps", 100))
+
+    lines = yaml_text.splitlines()
+    out: List[str] = []
+    in_proxies = False
+    cur_type = ""
+    cur_server = ""
+    for line in lines:
+        if line.startswith("proxies:"):
+            in_proxies = True
+            cur_type = ""
+            cur_server = ""
+            out.append(line)
+            continue
+        if in_proxies and line and not line.startswith(" ") and not line.startswith("#"):
+            in_proxies = False
+            cur_type = ""
+            cur_server = ""
+            out.append(line)
+            continue
+        if in_proxies:
+            if re.match(r"^\s{2}-\s+name:\s*", line):
+                cur_type = ""
+                cur_server = ""
+                out.append(line)
+                continue
+            m_type = re.match(r"^\s+type:\s*(\S+)", line)
+            if m_type:
+                cur_type = m_type.group(1).strip().strip("\"'").lower()
+                out.append(line)
+                continue
+            m_srv = re.match(r"^\s+server:\s*(\S+)", line)
+            if m_srv:
+                cur_server = m_srv.group(1).strip().strip("\"'").lower()
+                out.append(line)
+                continue
+            if cur_type == "hysteria2" and cur_server == relay_floating_fqdn.lower():
+                m_up = re.match(r"^(\s+up:\s*).*$", line)
+                if m_up:
+                    out.append(f'{m_up.group(1)}"{r_up} Mbps"')
+                    continue
+                m_dn = re.match(r"^(\s+down:\s*).*$", line)
+                if m_dn:
+                    out.append(f'{m_dn.group(1)}"{r_down} Mbps"')
+                    continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def resolve_active_relay(rt: Dict[str, Any], state_dir: Path) -> Tuple[Optional[Dict[str, Any]], str]:
+    relays = rt.get("relays") or []
+    if not relays:
+        return None, "solo"
+    rstate = load_json(state_dir / "relay-state.json", {})
+    active_id = str(rstate.get("active_relay") or "").strip()
+    active = next((r for r in relays if r.get("id") == active_id), relays[0])
+    mode = str(rstate.get("relay_mode") or "").strip()
+    if not mode:
+        mode = "ai-exclusive" if bool(active.get("ai_exclusive", False)) else "normal"
+    return active, mode
+
+
+def build_base64_nodes(
+    rt: Dict[str, Any],
+    cf_ips: List[str],
+    active_relay: Optional[Dict[str, Any]] = None,
+) -> str:
     dom = rt["domains"]
     sec = rt["secrets"]
     land = rt["landing"]
@@ -122,8 +209,10 @@ def build_base64_nodes(rt: Dict[str, Any], cf_ips: List[str]) -> str:
     links: List[str] = []
 
     if relays:
-        r0 = relays[0]
+        r0 = active_relay or relays[0]
         r_flag = r0.get("flag_emoji", "🇭🇰")
+        r_up = int(r0.get("hy2_up_mbps", land.get("hy2_up_mbps", 40)))
+        r_down = int(r0.get("hy2_down_mbps", land.get("hy2_down_mbps", 110)))
         links.append(
             f"vless://{sec['vless_uuid']}@{dom['relay_floating_fqdn']}:443?encryption=none&flow=xtls-rprx-vision"
             f"&security=reality&sni={dom['landing_fqdn']}&fp=safari&pbk={sec['landing_reality_public_key']}"
@@ -131,7 +220,7 @@ def build_base64_nodes(rt: Dict[str, Any], cf_ips: List[str]) -> str:
         )
         links.append(
             f"hysteria2://{urllib.parse.quote(sec['hy2_password'])}@{dom['relay_floating_fqdn']}:443"
-            f"?sni={dom['landing_fqdn']}&alpn=h3#{urllib.parse.quote('🚅 落地·中转GIA高速Hy2')}"
+            f"?sni={dom['landing_fqdn']}&alpn=h3&upmbps={r_up}&downmbps={r_down}#{urllib.parse.quote('🚅 落地·中转GIA高速Hy2')}"
         )
         links.append(
             f"vless://{sec['vless_uuid']}@{dom['relay_floating_fqdn']}:{r0['direct_exit_port']}?encryption=none&flow=xtls-rprx-vision"
@@ -150,9 +239,11 @@ def build_base64_nodes(rt: Dict[str, Any], cf_ips: List[str]) -> str:
         f"&security=reality&sni={dom['landing_fqdn']}&fp=safari&pbk={sec['landing_reality_public_key']}"
         f"&sid={sec['landing_reality_short_id']}&type=tcp#{urllib.parse.quote(f'{flag_l} 落地·Reality直连')}"
     )
+    land_up = int(land.get("hy2_up_mbps", 40))
+    land_down = int(land.get("hy2_down_mbps", 110))
     links.append(
         f"hysteria2://{urllib.parse.quote(sec['hy2_password'])}@{dom['landing_fqdn']}:443"
-        f"?mport={land['hy2_port_hop_range']}&sni={dom['landing_fqdn']}&alpn=h3#{urllib.parse.quote(f'{flag_l} 落地·Hy2直连')}"
+        f"?mport={land['hy2_port_hop_range']}&sni={dom['landing_fqdn']}&alpn=h3&upmbps={land_up}&downmbps={land_down}#{urllib.parse.quote(f'{flag_l} 落地·Hy2直连')}"
     )
     return base64.b64encode(("\n".join(links) + "\n").encode("utf-8")).decode("ascii") + "\n"
 
@@ -204,6 +295,14 @@ def main() -> int:
     for ip in sorted(all_candidates):
         probe_cache[ip] = probe_cf_edge_ip(ip, dom["edge_fqdn"], sec["ws_path"])
 
+    active_relay, relay_mode = resolve_active_relay(rt, state_dir)
+    template_yaml = substitute_relay_tier_in_yaml(
+        template_yaml,
+        dom.get("relay_floating_fqdn", ""),
+        active_relay,
+        relay_mode,
+    )
+
     by_isp_slots: Dict[str, List[Dict[str, Any]]] = {}
     for isp in ("default", "ct", "cmcc", "cu"):
         scored: List[Tuple[str, float]] = []
@@ -226,7 +325,7 @@ def main() -> int:
         ips = [s["ip"] for s in slots]
 
         yaml_body = substitute_cf_slots_in_yaml(template_yaml, ips)
-        b64_body = build_base64_nodes(rt, ips)
+        b64_body = build_base64_nodes(rt, ips, active_relay=active_relay)
         if isp == "default":
             atomic_write_text(sub_dir / "clash.yaml", yaml_body)
             atomic_write_text(sub_dir / "nodes.txt", b64_body)

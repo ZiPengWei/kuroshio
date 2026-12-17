@@ -91,13 +91,13 @@ def make_default_config(
     emblem = "".join(ch for ch in brand_name.upper() if ch.isalnum())[:2] or "KS"
     relays: List[Dict[str, Any]] = []
     presets = [
-        ("hk1", "HK1主力节点(1G·月流量包)", "hk1", "203.0.113.11", "2001:db8:1::11", "dual_stack_dnat", "monthly", 500.0, 50, 300, 8.0, 15.0, 3600),
-        ("hk2", "HK2次主力节点(200M·每日刷新)", "hk2", "203.0.113.12", "2001:db8:2::12", "dual_stack_dnat", "daily", 20.0, 45, 200, 8.0, 15.0, 600),
-        ("hk3", "HK3保底节点(30M·不限流量)", "hk3", "203.0.113.13", "", "ipv4_nat_bridge", "unlimited", 0.0, 30, 45, 3.0, 6.0, 600),
+        ("hk1", "HK1主力节点(1G·月流量包)", "hk1", "203.0.113.11", "2001:db8:1::11", "dual_stack_dnat", "monthly", 500.0, 50, 300, 8.0, 15.0, 3600, False),
+        ("hk2", "HK2次主力节点(200M·每日刷新)", "hk2", "203.0.113.12", "2001:db8:2::12", "dual_stack_dnat", "daily", 20.0, 45, 200, 8.0, 15.0, 600, False),
+        ("hk3", "HK3保底节点(30M·不限流量)", "hk3", "203.0.113.13", "", "ipv4_nat_bridge", "unlimited", 0.0, 25, 28, 3.0, 6.0, 600, True),
     ]
     for i in range(max(0, relays_count)):
         if i < len(presets):
-            rid, label, sub, ip4, ip6, nmode, qmode, qgb, upm, dnm, ent, ext, tsec = presets[i]
+            rid, label, sub, ip4, ip6, nmode, qmode, qgb, upm, dnm, ent, ext, tsec, ai_excl = presets[i]
         else:
             idx = i + 1
             rid = f"relay{idx}"
@@ -110,6 +110,7 @@ def make_default_config(
             qgb = 500.0
             upm, dnm = 40, 150
             ent, ext, tsec = 8.0, 15.0, 1800
+            ai_excl = False
         relays.append({
             "id": rid,
             "label": label,
@@ -128,6 +129,7 @@ def make_default_config(
             "backup_v4_port": 11443,
             "hy2_up_mbps": upm,
             "hy2_down_mbps": dnm,
+            "ai_exclusive": ai_excl,
             "quota_mode": qmode,
             "quota_gb": qgb,
             "quota_accounting": "both",
@@ -243,10 +245,15 @@ def make_default_config(
         },
         "client": {
             "smart_proxy_port": 7898,
+            "ai_accel_port": 7899,
             "hedged_escape_port": 7895,
             "hedge_delay_sec": 1.35,
             "upstream_ports": [7897, 7890],
             "extra_no_proxy": [],
+            "route_aliases": {
+                "anthropic": "api.anthropic.com:443",
+                "openai": "api.openai.com:443",
+            },
         },
         "relays": relays,
     }
@@ -333,6 +340,23 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
         if not (1024 <= pv <= 65535):
             errors.append(f"console.{pk} 必须在 1024..65535 之间")
 
+    # Validate client
+    cli = cfg["client"]
+    for pk in ("smart_proxy_port", "ai_accel_port"):
+        pv = int(cli.get(pk, 0))
+        if not (1024 <= pv <= 65535):
+            errors.append(f"client.{pk} 必须在 1024..65535 之间")
+        cli[pk] = pv
+    he_port = int(cli.get("hedged_escape_port", 0))
+    if he_port != 0 and not (1024 <= he_port <= 65535):
+        errors.append("client.hedged_escape_port 必须为 0 或在 1024..65535 之间")
+    cli["hedged_escape_port"] = he_port
+    if not isinstance(cli.get("route_aliases"), dict):
+        cli["route_aliases"] = {
+            "anthropic": "api.anthropic.com:443",
+            "openai": "api.openai.com:443",
+        }
+
     # Validate relays (0..N)
     if raw_relays is not None:
         if not isinstance(raw_relays, list):
@@ -352,6 +376,7 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
                 "backup_v4_port": 11443,
                 "hy2_up_mbps": 45,
                 "hy2_down_mbps": 200,
+                "ai_exclusive": False,
                 "quota_mode": "monthly",
                 "quota_gb": 500.0,
                 "quota_accounting": "both",
@@ -397,6 +422,7 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
                     errors.append(f"relays[{idx}].quota_mode 无效")
                 if r.get("quota_accounting") not in ("both", "tx_only", "max_dir"):
                     errors.append(f"relays[{idx}].quota_accounting 无效")
+                r["ai_exclusive"] = bool(r.get("ai_exclusive", False))
                 cfg["relays"].append(r)
             cfg["relays"].sort(key=lambda x: (int(x["priority"]), x["id"]))
 

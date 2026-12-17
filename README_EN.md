@@ -34,15 +34,15 @@
 - **Single-File Declarative Orchestration, Zero Hardcoding**: One `cluster.toml` defines domains, landing node, `0..N` tiered relays, Cloudflare DNS/mTLS, routing policies, multi-channel notifications, and client settings. Audit every rendered file locally with `render` before running idempotent SSH `apply`.
 - **Seamless Dual-Topology Scaling (`0` to `N` Relays)**:
   - **Single-Node Solo Mode (`0` relays)**: Deploy with just 1 overseas VPS — complete with `VLESS + Reality (Vision)`, `Hysteria2` port-hopping, Cloudflare 3-ISP preferred edge fallback, 5-ecosystem Anti-CN guard, and the pure-Rust Ops Console.
-  - **Tiered Relay Pool Mode (`1 Landing + N Relays`)**: Mix dual-stack DNAT relays (`dual_stack_dnat`) and IPv4 VPC/NAT bridge relays (`ipv4_nat_bridge`). Includes a `4×384KB` steady-state tail bandwidth prober with warm hysteresis (`confirm_enter` / `confirm_exit`), automatic Cloudflare floating DNS failover, and instant alerts when a primary relay throttles or goes down.
+  - **Tiered Relay Pool Mode (`1 Landing + N Relays`)**: Mix dual-stack DNAT relays (`dual_stack_dnat`) and IPv4 VPC/NAT bridge relays (`ipv4_nat_bridge`). Includes a `4×384KB` steady-state tail bandwidth prober with warm hysteresis (`confirm_enter` / `confirm_exit`), **`ai_exclusive`** low-bandwidth backup relay mode (blocks only `/probe/relay-204` while keeping AI/hedge traffic online), and **dynamic Hysteria2 Brutal rate rewriting** tied to the active relay tier.
 - **Ultra-Light Pure-Rust Static Ops Console (`kuroshio-console`)**:
   - Compiles to a **`~1.4 MB`** static musl binary, runs at **`< 2 MB` RSS**, requires zero external database, and serves a single-file vanilla JS + inline SVG UI (Light Washi / Dark Ink dual themes).
   - **Dynamic `1+N` Traffic Ledger**: Supports monthly billing cycles, daily-resetting quotas, unlimited nodes, bidirectional or unidirectional accounting, and one-click web UI usage calibration.
   - **Two-Tier Telemetry History (`24h @ 2m` + `7d @ 30m P95`)**: Continuously records per-relay steady bandwidth, China 3-ISP return RTT & packet loss (CT / CU / CM), and real-time landing throughput, with automatic cold-start backfill from structured watchdog logs.
   - **6-Provider Notifier with Built-In SSRF Guard**: Supports WeCom, Telegram Bot, Bark, DingTalk, Feishu/Lark, and custom public HTTPS Webhooks with masked secrets and live test dispatch.
 - **Built for AI Coding Agents & Long-Context Streams**:
-  - Server-side local Unbound `serve-expired` 0ms optimistic DoT cache, BBR + FQ + thin-stream TCP tuning, AI API TLS 1.3 pre-warming, and automatic offload of video/bulk traffic away from metered relays.
-  - Optional zero-dependency client suite: idempotent TLS `ClientHello` dual-path **Hedged Dialing**, instant stale-connection purge on OS network switches, out-of-band third-party AI API route benchmarking, and multimodal screenshot slimmer.
+  - Server-side local Unbound `serve-expired` 0ms optimistic DoT cache, BBR + FQ + thin-stream TCP tuning, AI API TLS 1.3 pre-warming, and pre-positioned **bulk binary & AI model-weight CDN offload** (`cdn.hf.co`, `xethub.hf.co`, `r2.cloudflarestorage.com`, etc.) with `UDP:443 REJECT` rules before AI domain matching.
+  - Optional zero-dependency client suite and **native macOS menu bar app (`Kuroshio Gateway.app`)**: embeds the single-process pure-Rust `kuroshio-gatewayd` (`:7898` smart hedged proxy, `:7899` warm TLS AI acceleration gateway, `net_guard` switch healer, and `ai_learner` out-of-band prober) with automatic **`Gemini.app` zero-TUN** self-healing.
 - **Zero-Dependency Python 3.9+ CLI**: `deploy.py` uses strictly the Python standard library — shipping a pure-Python RFC 7748 X25519 Reality keypair generator and a stdlib TOML fallback parser.
 
 ---
@@ -96,7 +96,8 @@ kuroshio/
 │   ├── landing/                 # Landing daemons (watchdog/cf-sub/anti-cn/notify/geo/warmer)
 │   └── relay/                   # Relay loopback probe & NIC counter agent (:9449)
 ├── console-rs/                  # Config-driven pure-Rust Ops Console + single-file index.html
-├── client/                      # Optional client AI acceleration suite (smart_proxy/net_guard/ai_learner/img_slim)
+├── client/                      # Client AI acceleration suite (smart_proxy/ai_accel/net_guard/ai_learner/img_slim)
+│   └── macos-app/               # Native macOS menu bar app (pure-Rust kuroshio-gatewayd + SwiftUI)
 ├── scripts/
 │   ├── build_musl.sh            # Portable static musl builder (macOS & Linux, x86_64 & aarch64)
 │   └── check_secrets.py         # Generic secret, PEM key & non-RFC5737 hardcoded IP scanner
@@ -173,14 +174,14 @@ curl -fL "https://github.com/ZiPengWei/kuroshio/releases/latest/download/kuroshi
 | `[project]` | Yes | `brand_name`, `brand_emblem`, `sub_profile_name`, `region_badge`, `utc_offset_hours` |
 | `[domains]` | Yes | `base_domain` plus subdomain prefixes (`landing_sub`, `edge_sub`, `ipv6_sub`, `relay_floating_sub`, etc.) |
 | `[landing]` | Yes | Landing VPS SSH connection, `public_ipv4`/`public_ipv6`, `hy2_port_hop_range`, `quota_mode`/`quota_gb`, `enable_unbound_dot` |
-| `[[relays]]` | Optional (`0..N`) | Per-relay `id`, `priority` (lower = higher priority), `network_mode` (`dual_stack_dnat` or `ipv4_nat_bridge`), `throttle_enter_mbps`/`throttle_exit_mbps`, `quota_mode` (`monthly`/`daily`/`unlimited`) & reset schedule |
+| `[[relays]]` | Optional (`0..N`) | Per-relay `id`, `priority` (lower = higher priority), `network_mode` (`dual_stack_dnat` or `ipv4_nat_bridge`), `hy2_up_mbps`/`hy2_down_mbps` (dynamic Brutal cap rewriting), `ai_exclusive` (reserve backup relay for AI traffic only), `throttle_enter_mbps`/`throttle_exit_mbps`, `quota_mode` (`monthly`/`daily`/`unlimited`) & reset schedule |
 | `[cloudflare]` | Optional | `auth_mode` (`token` recommended or `global_key`), `zone_id`, `enable_authenticated_origin_pulls` (mTLS), `target_colo`, 3-ISP seed IP lists |
 | `[anti_cn]` | Optional | `enabled`, `bad_regions` (default `["CN","HK","MO"]`), `enable_warp_outbound`, `enable_google_gfe_sticky` |
 | `[telemetry]` | Optional | `cn_isp_targets` (China Telecom / Unicom / Mobile return RTT probe targets) |
 | `[notify]` | Optional | `provider` (`none`/`wecom`/`telegram`/`bark`/`dingtalk`/`feishu`/`webhook`) and credentials (also editable live in Ops Console) |
 | `[routing]` | Optional | `direct_bypass_domains`, `landing_locked_domains`, `relay_locked_domains`, `media_apps_via_landing` (keeps video/IM off metered relays) |
 | `[console]` | Optional | `base_path` (default `/console`), `loopback_port` (default `19443`), `https_port` (`9443` loopback Nginx) |
-| `[client]` | Optional | `smart_proxy_port` (`17899`), `hedged_escape_port` (`7898`), `hedge_delay_sec` (`1.35`), `upstream_ports`, `extra_no_proxy` |
+| `[client]` | Optional | `smart_proxy_port` (`7898`), `ai_accel_port` (`7899`), `hedged_escape_port` (`7895`), `hedge_delay_sec` (`1.35`), `route_aliases` (`anthropic`/`openai`), `upstream_ports`, `extra_no_proxy` |
 | `[secrets]` | Auto-generated | Derived offline by `./deploy.py init` (UUIDs, X25519 Reality keys, Hy2 password, tokens). **Never commit to Git.** |
 
 ---
@@ -199,19 +200,27 @@ After deployment, visit `https://<edge_fqdn>/console/` (Cloudflare-accelerated) 
 
 ## Optional Client AI Acceleration Suite
 
-Install background daemons locally using the rendered `dist/rendered/client/client-config.json` (supports macOS `LaunchAgents` and Linux `systemd --user`):
+Install locally using the rendered `dist/rendered/client/client-config.json` (on macOS, `--mode auto` builds and installs the native **`Kuroshio Gateway.app`** menu bar app when Rust and Xcode CLI are present, or falls back to Python `LaunchAgents`; on Linux, installs 3 `systemd --user` units):
 
 ```bash
 python3 client/install_client.py install -c dist/rendered/client/client-config.json
+# On macOS, optionally pass: --mode app or --mode launchd
 python3 client/install_client.py status
 # To uninstall: python3 client/install_client.py uninstall
 ```
 
-Includes four zero-dependency utilities:
-- **`client/smart_proxy.py`**: Local mixed proxy (`127.0.0.1:17899`) with graceful direct fallback when Clash is stopped; peeks idempotent TLS `ClientHello` on HTTPS CONNECT tunnels and races a heterogeneous escape port after `1.35s` to eliminate Coding Agent first-byte stalls.
-- **`client/net_guard.py`**: Watches OS network changes (Wi-Fi/cellular/Ethernet), purges stale Mihomo/Clash connections immediately, and reports real client-side Cloudflare edge latency telemetry.
-- **`client/ai_learner.py`**: Out-of-band benchmarks custom/third-party AI API domains (`python3 client/ai_learner.py api.example.org`) and registers the fastest zero-loss route into Clash `rule-providers`.
-- **`client/ai_img_slim.py`**: Downscales oversized screenshots before multimodal AI uploads (`python3 client/ai_img_slim.py screenshot.png --max-edge 1600`), reducing payload size by 60–85%.
+You can also stage the macOS app bundle directly (or download `Kuroshio-Gateway-macOS-arm64.zip` from GitHub Releases):
+
+```bash
+./client/macos-app/build-app.sh --no-install   # Stages into dist/macos-app/Kuroshio Gateway.app
+```
+
+Key components:
+- **`client/macos-app/` (`Kuroshio Gateway.app`)**: Native SwiftUI menu bar app (quitting cleanly stops the engine and restores GUI proxy env; login item uses `KeepAlive=false`) bundling the single-process pure-Rust `kuroshio-gatewayd`. 100% config-driven via `~/.config/kuroshio-client/config.json` with one-click flush, ISP sync, zero-TUN repair, redacted logs, and dynamic Ops Console shortcut.
+- **`client/smart_proxy.py` (`:7898`)**: Local mixed proxy with graceful direct fallback when Clash is stopped (AI domains stay protected by `NEVER_DIRECT`); buffers full TLS `ClientHello` on HTTPS CONNECT tunnels and races the `:7895` heterogeneous escape port after `1.35s`.
+- **`client/ai_accel.py` (`:7899`)**: Warm TLS `http/1.1` ALPN connection-pool AI gateway supporting `route_aliases` (`/anthropic`, `/openai`) and `/https/<host>/...`, prompt-cache `tools` key normalization, macOS `sips` multimodal image slimming, `>=32KB` request gzip (with automatic fallback on `400/415/422`), and 15s SSE `: kuroshio-keepalive` heartbeats.
+- **`client/net_guard.py`**: Watches OS network changes, purges stale Mihomo connections over Unix socket / REST API, exports macOS GUI session proxy env with automatic **`Gemini.app` zero-TUN** prefs (`EnableProxyResolver=true, DirectConnection=false`), and reports real client-side Cloudflare edge latency telemetry.
+- **`client/ai_learner.py` & `client/ai_img_slim.py`**: Out-of-band third-party AI API domain prober (`python3 client/ai_learner.py api.example.org`) and standalone multimodal screenshot downscaler.
 
 ---
 

@@ -34,15 +34,15 @@
 - **单文件声明式编排，零硬编码**：一份 `cluster.toml` 统一描述域名、落地节点、`0..N` 台阶梯中转、Cloudflare DNS/mTLS、路由策略、多渠道通知与客户端配置；本地可先 `render` 完整审计全部渲染产物，再 `apply` 幂等下发。
 - **双拓扑无缝伸缩（单机 / 阶梯中转池）**：
   - **纯单机落地模式（`0` 中转）**：仅 1 台海外 VPS 即可跑通 `VLESS + Reality (Vision)`、`Hysteria2` 端口跳跃、Cloudflare 三网优选边缘出口、5 生态防送中检测与纯 Rust 管制台。
-  - **阶梯中转池模式（`1 落地 + N 中转`）**：同时支持双栈 DNAT 中转（`dual_stack_dnat`）与纯 IPv4 VPC/NAT 桥接中转（`ipv4_nat_bridge`）混编；内建 `4×384KB` 稳态尾部带宽探针与热滞回（`confirm_enter` / `confirm_exit`），主力限速或故障时自动摘除、漂移 Cloudflare 浮动 DNS 并推送通知。
+  - **阶梯中转池模式（`1 落地 + N 中转`）**：同时支持双栈 DNAT 中转（`dual_stack_dnat`）与纯 IPv4 VPC/NAT 桥接中转（`ipv4_nat_bridge`）混编；内建 `4×384KB` 稳态尾部带宽探针与热滞回（`confirm_enter` / `confirm_exit`）、低带宽保底中转 **`ai_exclusive`** 专用模式（仅屏蔽普通流量探针 `/probe/relay-204`，保留 AI/逃生链路）以及按当前活跃中转**动态重写 Hysteria2 Brutal 速率**。
 - **超轻量纯 Rust 静态管制台（`kuroshio-console`）**：
   - 静态 musl 链接仅约 **`1.4 MB`**，运行内存 **`< 2 MB`**，零外部数据库，纯原生前端单页 + 内联 SVG（浅色和纸 / 深色墨韵双主题）。
   - **动态 `1+N` 流量账本**：支持按月重置、每日定时刷新、不限流量三种周期及双向/单向计费，并支持网页端实时手动校准已用流量。
   - **两级时序遥测库（`24h @ 2m` + `7d @ 30m P95`）**：持续采集各中转实测带宽、中国电信/联通/移动三网回程 RTT 与丢包率、落地机实时吞吐，支持重启后从巡检日志自动回填历史曲线。
   - **6 渠道告警推送（内建 SSRF 拦截）**：原生支持企业微信、Telegram Bot、Bark、钉钉、飞书/Lark 与自定义公网 HTTPS Webhook，网页端配置密钥自动脱敏与一键测试。
 - **专为 AI / Coding Agent 优化的传输与客户端套件**：
-  - 服务端启用本地 Unbound `serve-expired` 0ms 乐观 DoT 缓存、TCP BBR + FQ + 薄流优化、AI API TLS 1.3 会话预热，以及视频/大流量自动分流免耗中转配额。
-  - 可选客户端零依赖套件：幂等 TLS `ClientHello` 双路异构对冲拨号（Hedged Dialing，首包超时自动竞速逃生）、切网僵死连接瞬清、第三方 AI API 旁路测速学习与多模态截图上传瘦身。
+  - 服务端启用本地 Unbound `serve-expired` 0ms 乐观 DoT 缓存、TCP BBR + FQ + 薄流优化、AI API TLS 1.3 会话预热，以及前置大体积二进制与 **AI 模型权重 CDN 分流**（`cdn.hf.co` / `xethub.hf.co` / `r2.cloudflarestorage.com` 等）+ `UDP:443 REJECT` 规则，避免大下载挤占中转配额。
+  - 可选客户端零依赖套件与 **原生 macOS 菜单栏网关 App（`Kuroshio Gateway.app`）**：内置单进程纯 Rust `kuroshio-gatewayd`（`:7898` 智能对冲代理 + `:7899` AI 热连接池加速网关 + `net_guard` 切网自愈 + `ai_learner` 旁路测速学习），并支持 `Gemini.app` 免 TUN 自动修复。
 - **零外部依赖 CLI**：`deploy.py` 仅使用 Python 3.9+ 标准库，内置纯 Python RFC 7748 X25519 Reality 公私钥派生与 TOML 回退解析器，开箱即可运行。
 
 ---
@@ -96,7 +96,8 @@ kuroshio/
 │   ├── landing/                 # 落地守护矩阵 (watchdog/cf-sub/anti-cn/notify/geo/warmer)
 │   └── relay/                   # 中转回环探针与网卡流量计数器 (:9449)
 ├── console-rs/                  # 配置驱动纯 Rust 管制台 + 纯原生单页前端 index.html
-├── client/                      # 可选客户端 AI 加速套件 (smart_proxy/net_guard/ai_learner/img_slim)
+├── client/                      # 客户端 AI 加速套件 (smart_proxy/ai_accel/net_guard/ai_learner/img_slim)
+│   └── macos-app/               # 原生 macOS 菜单栏 App (纯 Rust kuroshio-gatewayd + SwiftUI)
 ├── scripts/
 │   ├── build_musl.sh            # 跨平台静态 musl 一键编译脚本 (x86_64 / aarch64)
 │   └── check_secrets.py         # 通用密钥/私钥/非 RFC5737 硬编码 IP 卫生扫描器
@@ -173,14 +174,14 @@ curl -fL "https://github.com/ZiPengWei/kuroshio/releases/latest/download/kuroshi
 | `[project]` | 必填 | `brand_name`（品牌名）、`brand_emblem`（单字角标）、`sub_profile_name`（订阅文件名）、`region_badge`、`utc_offset_hours` |
 | `[domains]` | 必填 | `base_domain`（主域名）及 `landing_sub`、`edge_sub`、`ipv6_sub`、`relay_floating_sub` 等子域前缀 |
 | `[landing]` | 必填 | 落地 VPS 的 `ssh_host`/`ssh_port`/`ssh_key`、`public_ipv4`/`public_ipv6`、`hy2_port_hop_range`、`quota_mode`/`quota_gb`、`enable_unbound_dot` |
-| `[[relays]]` | 可选（0～N 段） | 每台中转节点的 `id`、`priority`（越小越优先）、`network_mode`（`dual_stack_dnat` / `ipv4_nat_bridge`）、`throttle_enter_mbps`/`throttle_exit_mbps`、`quota_mode`（`monthly`/`daily`/`unlimited`）与配额重置时间 |
+| `[[relays]]` | 可选（0～N 段） | 每台中转节点的 `id`、`priority`（越小越优先）、`network_mode`（`dual_stack_dnat` / `ipv4_nat_bridge`）、`hy2_up_mbps`/`hy2_down_mbps`（动态配平 Brutal 速率）、`ai_exclusive`（保底中转仅承载 AI 流量）、`throttle_enter_mbps`/`throttle_exit_mbps`、`quota_mode`（`monthly`/`daily`/`unlimited`）与配额重置时间 |
 | `[cloudflare]` | 可选 | `auth_mode`（`token` 推荐或 `global_key`）、`zone_id`、`enable_authenticated_origin_pulls`（mTLS 回源）、`target_colo`、三网优选种子列表 |
 | `[anti_cn]` | 可选 | `enabled`、`bad_regions`（默认 `["CN","HK","MO"]`）、`enable_warp_outbound`（WARP 隔离出口）、`enable_google_gfe_sticky` |
 | `[telemetry]` | 可选 | `cn_isp_targets`（电信/联通/移动回程 RTT 探测目标，支持自定义 IP/域名） |
 | `[notify]` | 可选 | `provider`（`none`/`wecom`/`telegram`/`bark`/`dingtalk`/`feishu`/`webhook`）及对应凭据（部署后亦可直接在网页管制台热修改） |
 | `[routing]` | 可选 | `direct_bypass_domains`（直连白名单）、`landing_locked_domains`、`relay_locked_domains`、`media_apps_via_landing`（视频/IM 免耗中转分流） |
 | `[console]` | 可选 | `base_path`（默认 `/console`）、`loopback_port`（默认 `19443`）、`https_port`（内层 Nginx 回环端口 `9443`） |
-| `[client]` | 可选 | `smart_proxy_port`（默认 `17899`）、`hedged_escape_port`（默认 `7898`）、`hedge_delay_sec`（默认 `1.35`）、`upstream_ports`、`extra_no_proxy` |
+| `[client]` | 可选 | `smart_proxy_port`（默认 `7898`）、`ai_accel_port`（默认 `7899`）、`hedged_escape_port`（默认 `7895`）、`hedge_delay_sec`（默认 `1.35`）、`route_aliases`（如 `anthropic`/`openai`）、`upstream_ports`、`extra_no_proxy` |
 | `[secrets]` | 自动生成 | 由 `./deploy.py init` 离线派生（UUID、X25519 Reality 公私钥、Hy2 密码、Token），**严禁提交至 Git** |
 
 ---
@@ -199,19 +200,27 @@ curl -fL "https://github.com/ZiPengWei/kuroshio/releases/latest/download/kuroshi
 
 ## 客户端 AI 加速套件（可选）
 
-使用渲染生成的 `dist/rendered/client/client-config.json` 一键注册后台守护（自动适配 macOS `LaunchAgents` 与 Linux `systemd --user`）：
+使用渲染生成的 `dist/rendered/client/client-config.json` 一键安装（macOS 默认 `--mode auto`，检测到 Rust 与 Xcode CLI 时自动编译安装原生菜单栏 **`Kuroshio Gateway.app`**，否则回退 Python `LaunchAgents`；Linux 自动注册 3 个 `systemd --user` 单元）：
 
 ```bash
 python3 client/install_client.py install -c dist/rendered/client/client-config.json
+# macOS 可显式指定：--mode app 或 --mode launchd
 python3 client/install_client.py status
 # 如需卸载：python3 client/install_client.py uninstall
 ```
 
-套件包含 4 个零第三方依赖模块：
-- **`client/smart_proxy.py`**：本地混合代理（`127.0.0.1:17899`），代理关闭自动优雅回退直连；对 HTTPS CONNECT 隧道窃听幂等 TLS `ClientHello`，主路径超过 `1.35s` 未返回 `ServerHello` 即向异构逃生端口并发对冲拨号，显著消除 Coding Agent 首包卡顿。
-- **`client/net_guard.py`**：监听 Wi-Fi/蜂窝/有线切网事件，自动调用 Mihomo/Clash REST API 清理僵死连接，并从真实客户端侧定期测速上报 CF 优选延迟遥测。
-- **`client/ai_learner.py`**：旁路测速并向管制台注册自定义/第三方 AI API 域名（如 `python3 client/ai_learner.py api.example.org`），Clash 通过 `rule-providers` 自动拉取生效。
-- **`client/ai_img_slim.py`**：上传高分截图给多模态 AI 前自动等比瘦身（`python3 client/ai_img_slim.py screenshot.png --max-edge 1600`），可减少 60%～85% 上传体积。
+也可以直接打包 macOS 原生菜单栏应用（或从 GitHub Releases 下载 `Kuroshio-Gateway-macOS-arm64.zip`）：
+
+```bash
+./client/macos-app/build-app.sh --no-install   # 打包至 dist/macos-app/Kuroshio Gateway.app
+```
+
+套件核心能力：
+- **`client/macos-app/`（`Kuroshio Gateway.app`）**：原生 SwiftUI 菜单栏常驻 App（退出即停引擎并回退 GUI 代理环境变量，登录自启项 `KeepAlive=false`），内嵌单进程纯 Rust `kuroshio-gatewayd`，全量读取 `~/.config/kuroshio-client/config.json`（零硬编码），内置切网刷新、ISP 优选同步、一键免 TUN 修复、脱敏日志与动态管制台入口。
+- **`client/smart_proxy.py`（`:7898`）**：本地混合代理，代理关闭自动优雅回退直连（AI 核心域名受 `NEVER_DIRECT` 保护）；对 HTTPS CONNECT 隧道缓冲完整 TLS `ClientHello`，主路径超过 `1.35s` 未返回 `ServerHello` 即向 `:7895` 异构逃生端口并发对冲拨号。
+- **`client/ai_accel.py`（`:7899`）**：本地 AI 热连接池加速网关（ALPN `http/1.1` TLS 复用），支持 `route_aliases`（`/anthropic`、`/openai`）与 `/https/<host>/...`、Prompt Cache `tools` 键排序规范化、macOS `sips` 多模态图片自动瘦身、`>=32KB` 请求体 gzip（遇 `400/415/422` 自动回退）与 15s SSE `: kuroshio-keepalive` 防断流心跳。
+- **`client/net_guard.py`**：监听切网事件，通过 Mihomo Unix Socket / REST API 清理僵死连接，自动配置 macOS GUI 会话代理与 **`Gemini.app` 免 TUN 代理参数**（`EnableProxyResolver=true, DirectConnection=false`），并向管制台上报真实客户端侧 CF 优选延迟遥测。
+- **`client/ai_learner.py` & `client/ai_img_slim.py`**：旁路测速并注册第三方 AI API 域名（如 `python3 client/ai_learner.py api.example.org`），以及独立的多模态截图等比瘦身工具。
 
 ---
 

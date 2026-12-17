@@ -1,0 +1,518 @@
+import SwiftUI
+
+struct MenuBarView: View {
+    @Bindable var store: GatewayStore
+    @State private var showLogs = false
+
+    private var displayBrand: String {
+        store.overview?.brandName ?? store.configuredBrandName
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            headerSection
+            if let toast = store.toast {
+                toastBanner(toast)
+            }
+            if let ov = store.overview {
+                enginesRow(ov)
+                mihomoCard(ov)
+                actionsGrid(ov)
+                logsSection(ov)
+            } else {
+                loadingCard
+            }
+            Divider()
+                .opacity(0.6)
+            footerSection
+        }
+        .padding(14)
+        .frame(width: 368)
+        .onAppear {
+            store.setPopoverVisible(true)
+        }
+        .onDisappear {
+            store.setPopoverVisible(false)
+        }
+    }
+
+    private var statusColor: Color {
+        if let ov = store.overview, ov.mihomo.online && ov.mihomo.tunEnable {
+            return .orange
+        }
+        switch store.status {
+        case .running: return .green
+        case .starting, .restarting: return .blue
+        case .degraded: return .orange
+        case .stopped, .error: return .red
+        }
+    }
+
+    private var headerSection: some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(statusColor.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "bolt.shield.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(statusColor)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("\(displayBrand) 网关")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                    statusPill(text: store.status.label, color: statusColor)
+                    Spacer(minLength: 0)
+                    if let ov = store.overview {
+                        networkCapsule(ov.network)
+                    }
+                }
+
+                if let ov = store.overview {
+                    Text("PID \(ov.engine.pid) · \(String(format: "%.1f", ov.engine.rssMb)) MB · 运行 \(GatewayFormatters.uptime(ov.engine.uptimeSec))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    Text(store.lastError ?? "正在连接本地 Rust 网关引擎...")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func networkCapsule(_ net: NetworkInfo) -> some View {
+        let nic = net.serviceName.isEmpty ? (net.iface.isEmpty ? "离线" : net.iface) : net.serviceName
+        let parts = [nic, net.ispDisplayName, net.relayModeDisplayName].filter { !$0.isEmpty }
+        Text(parts.joined(separator: " · "))
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+    }
+
+    private func statusPill(text: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func enginesRow(_ ov: GatewayOverview) -> some View {
+        HStack(spacing: 8) {
+            let sp = ov.smartProxy
+            let spColor: Color = sp.upstreamState == "healthy" ? .green : .orange
+            cardContainer {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 4) {
+                        Text("智能代理")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(sp.portSuffix)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Circle()
+                            .fill(spColor)
+                            .frame(width: 6.5, height: 6.5)
+                    }
+
+                    HStack(spacing: 5) {
+                        Text(sp.stateLabel)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(spColor)
+                        if sp.hedgeAddr != nil {
+                            Text(sp.hedgeOpen ? "\(sp.hedgePortSuffix) 开" : "\(sp.hedgePortSuffix) 关")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(sp.hedgeOpen ? .blue : .secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background((sp.hedgeOpen ? Color.blue : Color.secondary).opacity(0.12), in: Capsule())
+                        }
+                    }
+
+                    Text("代理 \(sp.stats.proxied) · 对冲 \(sp.stats.hedgedWins) · 直连 \(sp.stats.directBypass + sp.stats.fallbackDirect)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+
+            let ac = ov.aiAccel
+            let acColor: Color = ac.ok ? .green : .red
+            cardContainer {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 4) {
+                        Text("AI 加速")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(ac.portSuffix)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Circle()
+                            .fill(acColor)
+                            .frame(width: 6.5, height: 6.5)
+                    }
+
+                    HStack(spacing: 5) {
+                        Text("热池 \(ac.poolIdleConns)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .monospacedDigit()
+                        Text("省 \(GatewayFormatters.bytes(ac.stats.totalBytesSaved))")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+
+                    Text("复用 \(ac.stats.reusedConnections)/\(ac.stats.requests) · 心跳 \(ac.stats.ssePings)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func mihomoCard(_ ov: GatewayOverview) -> some View {
+        let mh = ov.mihomo
+        let ng = ov.netGuard
+        let lrn = ov.aiLearner
+
+        return cardContainer {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Text("Mihomo 策略组")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    if mh.online {
+                        Text("\(mh.activeConnections) 连接")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 0)
+                    miniBadge(
+                        mh.online ? (mh.tunEnable ? "TUN 开启" : "无 TUN") : "离线",
+                        color: mh.online ? (mh.tunEnable ? .orange : .green) : .secondary
+                    )
+                    if ng.geminiInstalled {
+                        miniBadge(
+                            ng.geminiZeroTunOk ? "Gemini 免 TUN" : "Gemini 待修",
+                            color: ng.geminiZeroTunOk ? .blue : .orange
+                        )
+                    }
+                }
+
+                if mh.online && !mh.groups.isEmpty {
+                    VStack(spacing: 4.5) {
+                        ForEach(mh.groups) { grp in
+                            HStack(spacing: 6) {
+                                Text(grp.shortName)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 62, alignment: .leading)
+                                Text(grp.displayNode)
+                                    .font(.system(size: 11))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                delayLabel(grp.delayMs)
+                            }
+                        }
+                    }
+                } else {
+                    Text(mh.online ? "当前未加载 \(ov.brandName) 策略组" : "Clash Verge 未运行，\(ov.smartProxy.portSuffix) 将自动直连兜底")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
+                }
+
+                Divider()
+                    .opacity(0.45)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    if lrn.configured {
+                        Text("AI 路由学习：已收录 \(lrn.knownCount) · \(lrn.profileActive ? "活跃" : "待机")")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    } else {
+                        Text("AI 路由学习：未配置令牌（待机）")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if ng.claudeAccelOk {
+                        miniBadge("Claude \(ov.aiAccel.portSuffix)", color: .teal)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func delayLabel(_ ms: Int?) -> some View {
+        if let ms {
+            let color: Color = ms < 150 ? .green : (ms < 400 ? .orange : .red)
+            Text("\(ms) ms")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(color)
+                .monospacedDigit()
+                .frame(minWidth: 44, alignment: .trailing)
+        } else {
+            Text("—")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .frame(minWidth: 44, alignment: .trailing)
+        }
+    }
+
+    private func miniBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func actionsGrid(_ ov: GatewayOverview) -> some View {
+        let hasConsole = !ov.consoleUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+            actionButton(
+                title: "切网刷新",
+                symbol: "arrow.triangle.2.circlepath",
+                loading: store.busyAction == .flush,
+                disabled: store.busyAction != nil && store.busyAction != .flush
+            ) {
+                store.triggerAction(.flush)
+            }
+            actionButton(
+                title: ov.netGuard.syncInProgress ? "同步中..." : "同步优选",
+                symbol: "icloud.and.arrow.down",
+                loading: store.busyAction == .syncIsp || ov.netGuard.syncInProgress,
+                disabled: store.busyAction != nil && store.busyAction != .syncIsp
+            ) {
+                store.triggerAction(.syncIsp)
+            }
+            actionButton(
+                title: "免 TUN 修复",
+                symbol: "shield.checkered",
+                loading: store.busyAction == .fixZeroTun,
+                disabled: store.busyAction != nil && store.busyAction != .fixZeroTun
+            ) {
+                store.triggerAction(.fixZeroTun)
+            }
+            actionButton(
+                title: "运维管制台",
+                symbol: "safari",
+                loading: false,
+                disabled: !hasConsole
+            ) {
+                store.openConsole()
+            }
+        }
+    }
+
+    private func actionButton(title: String, symbol: String, loading: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+            .opacity(disabled ? 0.45 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    private func logsSection(_ ov: GatewayOverview) -> some View {
+        cardContainer {
+            DisclosureGroup(isExpanded: $showLogs) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if ov.recentLogs.isEmpty {
+                        Text("暂无日志")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2.5) {
+                                    ForEach(Array(ov.recentLogs.enumerated()), id: \.offset) { idx, entry in
+                                        HStack(alignment: .top, spacing: 4) {
+                                            Text(entry.ts)
+                                                .foregroundStyle(.tertiary)
+                                            Text("[\(entry.module)]")
+                                                .foregroundStyle(logColor(entry.level))
+                                            Text(entry.message)
+                                                .foregroundStyle(.primary)
+                                                .textSelection(.enabled)
+                                        }
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id(idx)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .frame(maxHeight: 150)
+                            .onAppear {
+                                if !ov.recentLogs.isEmpty {
+                                    proxy.scrollTo(ov.recentLogs.count - 1, anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: ov.recentLogs.count) { _, newCount in
+                                if newCount > 0 {
+                                    proxy.scrollTo(newCount - 1, anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("复制日志") { store.copyRecentLogs() }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10.5))
+                        Button("在访达中显示") { store.revealLogFile() }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10.5))
+                        Spacer()
+                    }
+                }
+                .padding(.top, 4)
+            } label: {
+                HStack {
+                    Text("最近日志（已脱敏）")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Text("\(ov.recentLogs.count) 条")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+        }
+    }
+
+    private func logColor(_ level: String) -> Color {
+        switch level {
+        case "ERROR": return .red
+        case "WARN": return .orange
+        default: return .secondary
+        }
+    }
+
+    private func toastBanner(_ toast: ToastBanner) -> some View {
+        let color: Color = toast.isError ? .red : .green
+        return HStack(spacing: 6) {
+            Image(systemName: toast.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(color)
+            Text(toast.text)
+                .font(.system(size: 11))
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var loadingCard: some View {
+        cardContainer {
+            HStack(spacing: 10) {
+                if case .error = store.status {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Text(store.lastError ?? "正在初始化 :\(store.smartPort) / :\(store.accelPort) 网关引擎...")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.vertical, 8)
+        }
+    }
+
+    private var footerSection: some View {
+        HStack(spacing: 10) {
+            Toggle("开机自启", isOn: Binding(
+                get: { store.launchAtLogin },
+                set: { store.setLaunchAtLogin($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .font(.system(size: 11.5))
+
+            Spacer(minLength: 4)
+
+            Button("重启引擎") {
+                store.restartEngine()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(.system(size: 11))
+
+            Button("退出网关") {
+                store.quitApp()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.secondary)
+            .controlSize(.small)
+            .font(.system(size: 11))
+            .keyboardShortcut("q", modifiers: .command)
+            .help("退出 App 并同时停止 :\(store.smartPort) / :\(store.accelPort) 本地网关")
+        }
+    }
+
+    private func cardContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+    }
+}

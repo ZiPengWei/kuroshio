@@ -44,6 +44,22 @@ jobs:
         working-directory: console-rs
         run: cargo test --verbose
 
+  verify-macos-app:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check build-app.sh syntax
+        run: bash -n client/macos-app/build-app.sh
+
+      - name: Build & codesign Kuroshio Gateway.app
+        run: |
+          chmod +x client/macos-app/build-app.sh
+          ./client/macos-app/build-app.sh --no-install
+          codesign --verify --deep --strict "dist/macos-app/Kuroshio Gateway.app"
+
   release-musl:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v')
@@ -78,3 +94,29 @@ jobs:
           files: |
             kuroshio-console-linux-${{ matrix.arch }}
             kuroshio-console-linux-${{ matrix.arch }}.sha256
+
+  release-macos-app:
+    needs: [verify, verify-macos-app]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build, archive & checksum macOS app
+        run: |
+          chmod +x client/macos-app/build-app.sh
+          ./client/macos-app/build-app.sh --no-install
+          ditto -c -k --sequesterRsrc --keepParent "dist/macos-app/Kuroshio Gateway.app" Kuroshio-Gateway-macOS-arm64.zip
+          shasum -a 256 Kuroshio-Gateway-macOS-arm64.zip > Kuroshio-Gateway-macOS-arm64.zip.sha256
+
+      - name: Upload macOS Release artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            Kuroshio-Gateway-macOS-arm64.zip
+            Kuroshio-Gateway-macOS-arm64.zip.sha256

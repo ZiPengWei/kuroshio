@@ -1,0 +1,1788 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use parking_lot::Mutex;
+use regex::{NoExpand, Regex};
+use rustls_pki_types::ServerName;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+use crate::mihomo::{find_mihomo_socket, mihomo_request};
+use crate::{
+    atomic_write_bytes, build_strict_tls_config, expand_home, find_header_end, is_tcp_port_open,
+    unix_now_secs, AppState, ClientConfigFile, LogHub,
+};
+
+const GEMINI_APP_BUNDLE: &str = "/Applications/Gemini.app";
+const TELEMETRY_INTERVAL_SEC: f64 = 3.0 * 3600.0;
+const PERIODIC_ISP_SYNC_SEC: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+const BASE_NO_PROXY: &[&str] = &[
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    ".local",
+    ".lan",
+    ".internal",
+    ".qq.com",
+    ".wechat.com",
+    ".weixin.qq.com",
+    ".dingtalk.com",
+    ".aliyun.com",
+    ".aliyuncs.com",
+    ".alibabacloud.com",
+    ".feishu.cn",
+    ".feishucdn.com",
+    ".bytedance.com",
+    ".baidu.com",
+    ".taobao.com",
+    ".tmall.com",
+    ".alipay.com",
+    ".jd.com",
+    ".163.com",
+    ".126.net",
+    ".bilibili.com",
+    ".hdslb.com",
+];
+
+const PROXY_ENV_KEYS: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+const PROBE_GROUPS: &[&str] = &[
+    "🛡️ AI 零丢包自动容灾",
+    "🛡️ AI 异构逃生专组",
+    "🛡️ AI 中转直出容灾",
+    "⚡ 自动最优",
+    "🧭 落地直连极速容灾",
+    "📺 视频大流量自动选快",
+    "⚡ CF优选自动选最快",
+];
+
+const PROTECTED_STREAM_PROCS: &[&str] = &[
+    "language_server",
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+];
+
+const PROTECTED_STREAM_HOST_SUFFIXES: &[&str] = &[
+    "googleapis.com",
+    "antigravity.google",
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "openai.com",
+    "chatgpt.com",
+];
+
+const PROTECTED_STREAM_GROUPS: &[&str] = &[
+    "🤖 AI 服务",
+    "🛡️ AI 零丢包自动容灾",
+    "🛡️ AI 异构逃生专组",
+    "🛡️ AI 中转直出容灾",
+];
+
+fn state_dir() -> PathBuf {
+    expand_home("~/.local/state/kuroshio-net-guard")
+}
+
+fn isp_state_path() -> PathBuf {
+    state_dir().join("isp-state.json")
+}
+
+fn isp_sync_lock_path() -> PathBuf {
+    state_dir().join("isp-sync.lock")
+}
+
+fn clash_verge_dir() -> PathBuf {
+    expand_home("~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev")
+}
+
+fn clash_verge_profiles_yaml() -> PathBuf {
+    clash_verge_dir().join("profiles.yaml")
+}
+
+fn clash_verge_runtime_yaml() -> PathBuf {
+    clash_verge_dir().join("clash-verge.yaml")
+}
+
+fn gemini_config_dir() -> PathBuf {
+    expand_home("~/Library/Application Support/com.google.GeminiMacOS")
+}
+
+fn gemini_sys_prefs_path() -> PathBuf {
+    gemini_config_dir().join("sys_preferences.json")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkState {
+    pub iface: String,
+    pub service: String,
+    pub service_name: String,
+    pub ip: String,
+    pub router: String,
+}
+
+impl NetworkState {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.iface, &self.ip, &self.router)
+    }
+}
+
+struct GuardInner {
+    last_net: NetworkState,
+    env_exported: bool,
+    gemini_zero_tun_ok: bool,
+    claude_accel_ok: bool,
+    last_isp: String,
+    last_relay_mode: String,
+    last_slots: Vec<String>,
+    last_sync_at: String,
+}
+
+pub struct NetGuardState {
+    _log: Arc<LogHub>,
+    inner: Mutex<GuardInner>,
+    sync_lock: AsyncMutex<()>,
+    sync_in_progress: AtomicBool,
+    accel_port: AtomicU16,
+    tls_http1: Arc<rustls::ClientConfig>,
+}
+
+impl NetGuardState {
+    pub fn new(log: Arc<LogHub>) -> Self {
+        let isp_st = load_isp_state();
+        let last_isp = isp_st
+            .get("last_isp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let last_relay_mode = {
+            let rt = current_runtime_relay_mode();
+            if rt != "unknown" {
+                rt
+            } else {
+                isp_st
+                    .get("last_relay_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string()
+            }
+        };
+        let last_slots = isp_st
+            .get("last_slots")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            _log: log,
+            inner: Mutex::new(GuardInner {
+                last_net: NetworkState::default(),
+                env_exported: false,
+                gemini_zero_tun_ok: check_gemini_prefs_ok(),
+                claude_accel_ok: check_claude_accel_ok(7899),
+                last_isp,
+                last_relay_mode,
+                last_slots,
+                last_sync_at: String::new(),
+            }),
+            sync_lock: AsyncMutex::new(()),
+            sync_in_progress: AtomicBool::new(false),
+            accel_port: AtomicU16::new(7899),
+            tls_http1: build_strict_tls_config(true),
+        }
+    }
+
+    pub async fn current_network_json(&self) -> Value {
+        let cached = self.inner.lock().last_net.clone();
+        let ns = if cached.iface.is_empty() {
+            let fresh = query_network_state().await;
+            if !fresh.iface.is_empty() {
+                self.inner.lock().last_net = fresh.clone();
+            }
+            fresh
+        } else {
+            cached
+        };
+        let rt_mode = current_runtime_relay_mode();
+        let (isp, stored_mode) = {
+            let mut g = self.inner.lock();
+            if rt_mode != "unknown" {
+                g.last_relay_mode = rt_mode.clone();
+            }
+            (g.last_isp.clone(), g.last_relay_mode.clone())
+        };
+        json!({
+            "iface": ns.iface,
+            "service": ns.service,
+            "service_name": ns.service_name,
+            "ip": ns.ip,
+            "router": ns.router,
+            "isp": isp,
+            "relay_mode": if rt_mode != "unknown" { rt_mode } else { stored_mode },
+        })
+    }
+
+    pub fn status_json(&self) -> Value {
+        let port = self.accel_port.load(Ordering::Relaxed);
+        let g_ok = check_gemini_prefs_ok();
+        let c_ok = check_claude_accel_ok(port);
+        let mut g = self.inner.lock();
+        g.gemini_zero_tun_ok = g_ok;
+        g.claude_accel_ok = c_ok;
+        json!({
+            "env_exported": g.env_exported,
+            "gemini_installed": Path::new(GEMINI_APP_BUNDLE).exists(),
+            "gemini_zero_tun_ok": g.gemini_zero_tun_ok,
+            "claude_accel_ok": g.claude_accel_ok,
+            "sync_in_progress": self.sync_in_progress.load(Ordering::Relaxed),
+            "last_isp": g.last_isp,
+            "last_relay_mode": g.last_relay_mode,
+            "last_slots": g.last_slots,
+            "last_sync_at": g.last_sync_at,
+        })
+    }
+}
+
+struct FlockGuard(File);
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn try_acquire_flock(path: &Path) -> Option<FlockGuard> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Some(FlockGuard(f))
+    } else {
+        None
+    }
+}
+
+fn build_no_proxy(client: &ClientConfigFile) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut items: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let s = raw.trim().to_string();
+        if !s.is_empty() && seen.insert(s.to_ascii_lowercase()) {
+            items.push(s);
+        }
+    };
+    for &entry in BASE_NO_PROXY {
+        push(entry);
+    }
+    let base = client.base_domain.trim().trim_start_matches('.');
+    if !base.is_empty() {
+        push(base);
+        push(&format!(".{}", base));
+    }
+    for extra in &client.extra_no_proxy {
+        push(extra);
+    }
+    items.join(",")
+}
+
+pub fn check_gemini_prefs_ok() -> bool {
+    let p = gemini_sys_prefs_path();
+    if !Path::new(GEMINI_APP_BUNDLE).exists() && !gemini_config_dir().is_dir() {
+        return true;
+    }
+    let Ok(txt) = fs::read_to_string(&p) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return false;
+    };
+    val.get("EnableProxyResolver").and_then(|v| v.as_bool()) == Some(true)
+        && val.get("DirectConnection").and_then(|v| v.as_bool()) != Some(true)
+}
+
+pub fn check_claude_accel_ok(accel_port: u16) -> bool {
+    let p = expand_home("~/.claude/settings.json");
+    let Ok(txt) = fs::read_to_string(&p) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return false;
+    };
+    let p1 = format!("http://127.0.0.1:{}", accel_port);
+    let p2 = format!("http://localhost:{}", accel_port);
+    val.get("env")
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+        .and_then(|u| u.as_str())
+        .map(|u| u.starts_with(&p1) || u.starts_with(&p2))
+        .unwrap_or(false)
+}
+
+pub fn ensure_gemini_app_zero_tun_prefs(log: &Arc<LogHub>) -> bool {
+    let dir = gemini_config_dir();
+    if !Path::new(GEMINI_APP_BUNDLE).exists() && !dir.is_dir() {
+        return true;
+    }
+    let path = gemini_sys_prefs_path();
+    let mut map = if let Ok(txt) = fs::read_to_string(&path) {
+        serde_json::from_str::<Value>(&txt)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    if map.get("EnableProxyResolver").and_then(|v| v.as_bool()) == Some(true)
+        && map.get("DirectConnection").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return true;
+    }
+    map.insert("DirectConnection".to_string(), Value::Bool(false));
+    map.insert("EnableProxyResolver".to_string(), Value::Bool(true));
+
+    let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sorted = serde_json::Map::with_capacity(entries.len());
+    for (k, v) in entries {
+        sorted.insert(k, v);
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(sorted)).unwrap_or_default();
+    bytes.push(b'\n');
+    match atomic_write_bytes(&path, &bytes, 0o600) {
+        Ok(()) => {
+            log.info(
+                "net_guard",
+                "Ensured Gemini.app zero-TUN proxy resolver config (EnableProxyResolver=true)",
+            );
+            true
+        }
+        Err(e) => {
+            log.warn(
+                "net_guard",
+                format!("Failed to update Gemini.app sys_preferences.json: {}", e),
+            );
+            false
+        }
+    }
+}
+
+pub async fn export_gui_proxy_env(state: &Arc<AppState>) -> bool {
+    state
+        .guard
+        .accel_port
+        .store(state.cfg.accel_port, Ordering::Relaxed);
+    if state.cfg.no_gui_env {
+        return true;
+    }
+    let proxy_url = format!("http://127.0.0.1:{}", state.cfg.smart_port);
+    let no_proxy = build_no_proxy(&state.cfg.client);
+    let pairs = [
+        ("http_proxy", proxy_url.as_str()),
+        ("https_proxy", proxy_url.as_str()),
+        ("all_proxy", proxy_url.as_str()),
+        ("HTTP_PROXY", proxy_url.as_str()),
+        ("HTTPS_PROXY", proxy_url.as_str()),
+        ("ALL_PROXY", proxy_url.as_str()),
+        ("no_proxy", no_proxy.as_str()),
+        ("NO_PROXY", no_proxy.as_str()),
+    ];
+    let mut ok = true;
+    for (k, v) in pairs {
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new("/bin/launchctl")
+                .args(["setenv", k, v])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                ok = false;
+                state.log.warn(
+                    "net_guard",
+                    format!(
+                        "launchctl setenv {} failed: {}",
+                        k,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                );
+            }
+            _ => {
+                ok = false;
+                state
+                    .log
+                    .warn("net_guard", format!("launchctl setenv {} error/timeout", k));
+            }
+        }
+    }
+    if ok {
+        state.log.info(
+            "net_guard",
+            format!("Exported zero-TUN GUI session proxy env -> {}", proxy_url),
+        );
+    }
+    let gemini_ok = ensure_gemini_app_zero_tun_prefs(&state.log);
+    {
+        let mut g = state.guard.inner.lock();
+        g.env_exported = ok;
+        g.gemini_zero_tun_ok = gemini_ok;
+        g.claude_accel_ok = check_claude_accel_ok(state.cfg.accel_port);
+    }
+    ok
+}
+
+pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<LogHub>) {
+    let mihomo_open = is_tcp_port_open("127.0.0.1", fallback_port, 250).await;
+    if mihomo_open {
+        let fallback_url = format!("http://127.0.0.1:{}", fallback_port);
+        for &k in PROXY_ENV_KEYS {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                Command::new("/bin/launchctl")
+                    .args(["setenv", k, &fallback_url])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+        log.info(
+            "net_guard",
+            format!(
+                "Shutdown cleanup: stepped GUI proxy env back to {}",
+                fallback_url
+            ),
+        );
+    } else {
+        for &k in PROXY_ENV_KEYS {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                Command::new("/bin/launchctl")
+                    .args(["unsetenv", k])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+        log.info(
+            "net_guard",
+            format!(
+                "Shutdown cleanup: unset GUI proxy env (127.0.0.1:{} closed)",
+                fallback_port
+            ),
+        );
+    }
+}
+
+async fn run_scutil_query(input: &str) -> String {
+    let Ok(mut child) = Command::new("/usr/sbin/scutil")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return String::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    match tokio::time::timeout(Duration::from_secs(3), child.wait_with_output()).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
+pub async fn query_network_state() -> NetworkState {
+    static RE_KV: OnceLock<Regex> = OnceLock::new();
+    static RE_NAME: OnceLock<Regex> = OnceLock::new();
+    static RE_IP: OnceLock<Regex> = OnceLock::new();
+    let re_kv = RE_KV.get_or_init(|| Regex::new(r"^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$").unwrap());
+    let re_name = RE_NAME.get_or_init(|| Regex::new(r"UserDefinedName\s*:\s*(.+)").unwrap());
+    let re_ip = RE_IP.get_or_init(|| {
+        Regex::new(r"(?s)Addresses\s*:\s*<array>\s*\{\s*0\s*:\s*([0-9.]+)").unwrap()
+    });
+
+    let out = run_scutil_query("show State:/Network/Global/IPv4\nquit\n").await;
+    let mut kv: HashMap<String, String> = HashMap::new();
+    for ln in out.lines() {
+        if let Some(c) = re_kv.captures(ln) {
+            kv.insert(c[1].to_string(), c[2].to_string());
+        }
+    }
+    let iface = kv.get("PrimaryInterface").cloned().unwrap_or_default();
+    let service = kv.get("PrimaryService").cloned().unwrap_or_default();
+    let router = kv.get("Router").cloned().unwrap_or_default();
+    if iface.is_empty() {
+        return NetworkState {
+            iface,
+            service,
+            service_name: String::new(),
+            ip: String::new(),
+            router,
+        };
+    }
+
+    let mut cmds = String::new();
+    if !service.is_empty() {
+        cmds.push_str(&format!("show Setup:/Network/Service/{}\n", service));
+    }
+    cmds.push_str(&format!("show State:/Network/Interface/{}/IPv4\nquit\n", iface));
+    let out2 = run_scutil_query(&cmds).await;
+    let service_name = re_name
+        .captures(&out2)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_else(|| iface.clone());
+    let ip = re_ip
+        .captures(&out2)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_default();
+
+    NetworkState {
+        iface,
+        service,
+        service_name,
+        ip,
+        router,
+    }
+}
+
+fn extract_relay_mode(yaml_txt: &str) -> String {
+    static RE_MODE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MODE.get_or_init(|| Regex::new(r"^\s*#\s*Kuroshio-Relay-Mode:\s*(\S+)").unwrap());
+    for ln in yaml_txt.lines().take(12) {
+        if let Some(c) = re.captures(ln) {
+            return c[1].trim().to_ascii_lowercase();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn current_runtime_relay_mode() -> String {
+    let p = clash_verge_runtime_yaml();
+    let Ok(txt) = fs::read_to_string(&p) else {
+        return "unknown".to_string();
+    };
+    extract_relay_mode(&txt)
+}
+
+fn group_probe_url(grp: &str, relay_mode: &str, landing_host: &str) -> String {
+    let host = landing_host.trim();
+    if host.is_empty() || matches!(relay_mode, "throttled" | "down" | "solo") {
+        return DEFAULT_PROBE_URL.to_string();
+    }
+    match grp {
+        "🛡️ AI 零丢包自动容灾" => format!("https://{}/probe/ai-204", host),
+        "🛡️ AI 异构逃生专组" => format!("https://{}/probe/hedge-204", host),
+        "⚡ 自动最优" | "📈 量化行情高速容灾" => format!("https://{}/probe/relay-204", host),
+        _ => DEFAULT_PROBE_URL.to_string(),
+    }
+}
+
+async fn probe_mihomo_groups(log: Arc<LogHub>, landing_host: String, verbose: bool) {
+    let mode = current_runtime_relay_mode();
+    let mut handles = Vec::new();
+    for &grp in PROBE_GROUPS {
+        let m = mode.clone();
+        let lh = landing_host.clone();
+        let l = Arc::clone(&log);
+        handles.push(tokio::spawn(async move {
+            let q = urlencoding::encode(grp);
+            let probe = group_probe_url(grp, &m, &lh);
+            let u = urlencoding::encode(&probe);
+            let path = format!("/group/{}/delay?url={}&timeout=4000", q, u);
+            let (st, body) = mihomo_request("GET", &path, None, 6.5).await;
+            if verbose && st == 200 && !body.is_empty() {
+                let preview: String = body.chars().take(200).collect();
+                l.info("net_guard", format!("Refreshed Mihomo group {} -> {}", grp, preview));
+            }
+        }));
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(7), async {
+        for h in handles {
+            let _ = h.await;
+        }
+    })
+    .await;
+}
+
+pub async fn heal_after_switch(state: &Arc<AppState>, reason: &str, ns: NetworkState) {
+    state.guard.inner.lock().last_net = ns.clone();
+    state.log.info(
+        "net_guard",
+        format!(
+            "Healing proxy stack ({}) on active network: {} ({}, ip={}, gw={})",
+            reason,
+            if ns.service_name.is_empty() { "unknown" } else { &ns.service_name },
+            if ns.iface.is_empty() { "none" } else { &ns.iface },
+            if ns.ip.is_empty() { "none" } else { &ns.ip },
+            if ns.router.is_empty() { "none" } else { &ns.router },
+        ),
+    );
+
+    export_gui_proxy_env(state).await;
+    let _ = state.smart.reset_on_network_change().await;
+
+    if state.cfg.no_gui_env {
+        return;
+    }
+
+    let mut before_cnt = 0usize;
+    let (st_get, body) = mihomo_request("GET", "/connections", None, 3.0).await;
+    if st_get == 200 && !body.is_empty() {
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            before_cnt = v
+                .get("connections")
+                .and_then(|c| c.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+        }
+    }
+    let (st_del, _) = mihomo_request("DELETE", "/connections", None, 10.0).await;
+    if (200..300).contains(&st_del) {
+        state.log.info(
+            "net_guard",
+            format!(
+                "Purged {} stale Mihomo connections for clean switch onto {}",
+                before_cnt,
+                if ns.iface.is_empty() { "new-nic" } else { &ns.iface }
+            ),
+        );
+    } else if st_del != 0 {
+        state.log.warn(
+            "net_guard",
+            format!("Mihomo DELETE /connections returned HTTP {}", st_del),
+        );
+    }
+
+    let log_clone = Arc::clone(&state.log);
+    let lh = state.cfg.client.landing_host.clone();
+    tokio::spawn(async move {
+        probe_mihomo_groups(log_clone, lh, true).await;
+    });
+
+    let st_clone = Arc::clone(state);
+    let r_str = format!("net-switch:{}", reason);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if !st_clone.is_shutting_down() {
+            let _ = sync_isp_subscription_and_telemetry(&st_clone, &r_str, false).await;
+        }
+    });
+}
+
+pub async fn fix_zero_tun_now(state: &Arc<AppState>) -> Value {
+    let env_ok = export_gui_proxy_env(state).await;
+    let gemini_ok = if state.cfg.no_gui_env {
+        check_gemini_prefs_ok()
+    } else {
+        ensure_gemini_app_zero_tun_prefs(&state.log)
+    };
+
+    let mut tun_disabled = true;
+    let (st, body) = mihomo_request("GET", "/configs", None, 3.0).await;
+    if st == 200 {
+        let cur_tun = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        if cur_tun && !state.cfg.no_gui_env {
+            let (ps, _) = mihomo_request(
+                "PATCH",
+                "/configs",
+                Some(&json!({"tun": {"enable": false}})),
+                4.0,
+            )
+            .await;
+            tun_disabled = (200..300).contains(&ps);
+            state.log.info(
+                "net_guard",
+                format!("fix-zero-tun: patched Mihomo tun.enable=false (HTTP {})", ps),
+            );
+        } else if cur_tun {
+            tun_disabled = false;
+        }
+    }
+
+    let hedge_port = state.cfg.client.hedged_escape_port;
+    let mut hedge_open = if hedge_port > 0 {
+        is_tcp_port_open("127.0.0.1", hedge_port, 250).await
+    } else {
+        true
+    };
+    if hedge_port > 0 && !hedge_open && !state.cfg.no_gui_env {
+        let q = urlencoding::encode("🛡️ AI 异构逃生专组");
+        let (hs, _) = mihomo_request("GET", &format!("/proxies/{}", q), None, 2.5).await;
+        if hs == 200 {
+            let _ = trigger_isp_sync_async(Arc::clone(state), "heal-hedge-listener", false);
+        }
+        hedge_open = is_tcp_port_open("127.0.0.1", hedge_port, 250).await;
+    }
+
+    let ok = env_ok && gemini_ok && tun_disabled;
+    let msg = if ok {
+        "免 TUN 环境、Gemini 代理与 Mihomo 已对齐"
+    } else {
+        "部分修复项未通过，请查看日志"
+    };
+    json!({
+        "ok": ok,
+        "message": msg,
+        "env_ok": env_ok,
+        "gemini_ok": gemini_ok,
+        "tun_disabled": tun_disabled,
+        "hedge_open": hedge_open,
+    })
+}
+
+pub fn trigger_isp_sync_async(state: Arc<AppState>, reason: &str, force_telemetry: bool) -> bool {
+    if state.cfg.no_gui_env {
+        return false;
+    }
+    if state.guard.sync_in_progress.load(Ordering::SeqCst) {
+        return false;
+    }
+    let r = reason.to_string();
+    tokio::spawn(async move {
+        let _ = sync_isp_subscription_and_telemetry(&state, &r, force_telemetry).await;
+    });
+    true
+}
+
+fn load_isp_state() -> Value {
+    let p = isp_state_path();
+    if let Ok(txt) = fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if v.is_object() {
+                return v;
+            }
+        }
+    }
+    json!({"last_isp": "", "last_relay_mode": "unknown", "last_slots": [], "last_telemetry_ts_by_isp": {}})
+}
+
+fn save_isp_state(val: &Value) {
+    let mut bytes = serde_json::to_vec_pretty(val).unwrap_or_default();
+    bytes.push(b'\n');
+    let _ = atomic_write_bytes(&isp_state_path(), &bytes, 0o600);
+}
+
+fn url_matches_base_domain(raw_url: &str, base_domain: &str) -> bool {
+    let base = base_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    (h == base || h.ends_with(&format!(".{}", base)))
+        && parsed.path().contains("/sub/")
+        && parsed.path().contains("clash")
+}
+
+fn discover_sub_and_profile(client: &ClientConfigFile) -> (String, Option<PathBuf>) {
+    static RE_URL: OnceLock<Regex> = OnceLock::new();
+    let re_url = RE_URL.get_or_init(|| Regex::new(r"(?m)^\s*url:\s*(https?://[^\s]+)").unwrap());
+
+    let mut sub_url = client.sub_url_cf.trim().to_string();
+    if sub_url.is_empty() {
+        sub_url = client.sub_url_direct.trim().to_string();
+    }
+    let mut profile_path = None;
+    let base = client.base_domain.trim();
+    if !base.is_empty() {
+        let prof_yaml = clash_verge_profiles_yaml();
+        if let Ok(txt) = fs::read_to_string(&prof_yaml) {
+            let re_blk = Regex::new(r"(?m)^-\s+uid:\s*").unwrap();
+            for blk in re_blk.split(&txt).skip(1) {
+                let uid = blk
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'');
+                if let Some(c) = re_url.captures(blk) {
+                    let u = c[1].trim().trim_matches(|ch| ch == '"' || ch == '\'');
+                    if url_matches_base_domain(u, base) {
+                        if sub_url.is_empty() {
+                            sub_url = u.to_string();
+                        }
+                        let cand = clash_verge_dir().join("profiles").join(format!("{}.yaml", uid));
+                        if cand.exists() {
+                            profile_path = Some(cand);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (sub_url, profile_path)
+}
+
+fn extract_cf_slots(yaml_txt: &str) -> Vec<String> {
+    static RE_SLOT: OnceLock<Regex> = OnceLock::new();
+    let re_slot = RE_SLOT.get_or_init(|| Regex::new(r"CF优选([1-4])\b").unwrap());
+    let mut slots: HashMap<usize, String> = HashMap::new();
+    let mut cur: Option<usize> = None;
+    for ln in yaml_txt.lines() {
+        let s = ln.trim();
+        if let Some(after) = s.strip_prefix('-') {
+            let rest = after.trim_start();
+            if rest.starts_with("name:") {
+                cur = re_slot
+                    .captures(rest)
+                    .and_then(|c| c[1].parse::<usize>().ok());
+                continue;
+            }
+        }
+        if let Some(slot_id) = cur {
+            if let Some(rest) = s.strip_prefix("server:") {
+                let ip = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                if ip.parse::<Ipv4Addr>().is_ok() {
+                    slots.insert(slot_id, ip.to_string());
+                    cur = None;
+                }
+            }
+        }
+    }
+    (1..=4)
+        .map(|i| slots.get(&i).cloned().unwrap_or_default())
+        .collect()
+}
+
+fn normalized_sub_digest(yaml_txt: &str) -> String {
+    let core = match yaml_txt.find("\nproxies:") {
+        Some(idx) => &yaml_txt[idx + 1..],
+        None => yaml_txt,
+    };
+    let body: String = core
+        .lines()
+        .filter(|ln| !ln.trim().is_empty() && !ln.trim_start().starts_with('#'))
+        .map(|ln| ln.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().take(8).map(|b| format!("{:02x}", b)).collect()
+}
+
+fn escape_curl_cfg(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Runs `/usr/bin/curl` passing URL & headers via stdin `-K -` so secrets never appear in `ps`.
+pub async fn curl_direct_http(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout_sec: u64,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
+    let mut cfg = format!(
+        "url = \"{}\"\nrequest = \"{}\"\nmax-time = {}\nnoproxy = \"*\"\nsilent\nshow-error\ninclude\n",
+        escape_curl_cfg(url),
+        method,
+        timeout_sec
+    );
+    for &(k, v) in headers {
+        cfg.push_str(&format!(
+            "header = \"{}\"\n",
+            escape_curl_cfg(&format!("{}: {}", k, v))
+        ));
+    }
+
+    let tmp_body = if let Some(b) = body {
+        let p = std::env::temp_dir().join(format!(
+            "kuroshio-curl-{}-{}.bin",
+            std::process::id(),
+            unix_now_secs().to_bits()
+        ));
+        atomic_write_bytes(&p, b, 0o600).map_err(|e| e.to_string())?;
+        cfg.push_str(&format!(
+            "data-binary = \"@{}\"\n",
+            escape_curl_cfg(&p.to_string_lossy())
+        ));
+        Some(p)
+    } else {
+        None
+    };
+
+    let res = async {
+        let mut child = Command::new("/usr/bin/curl")
+            .args(["-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(cfg.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = stdin.shutdown().await;
+        }
+        let out = tokio::time::timeout(
+            Duration::from_secs(timeout_sec + 3),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| "curl timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        parse_curl_include_response(&out.stdout)
+    }
+    .await;
+
+    if let Some(p) = tmp_body {
+        let _ = fs::remove_file(p);
+    }
+    res
+}
+
+fn parse_curl_include_response(raw: &[u8]) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
+    let mut pos = 0usize;
+    let mut last_status = 0u16;
+    let mut last_hdrs = HashMap::new();
+    while pos < raw.len() {
+        let Some(rel) = find_header_end(&raw[pos..]) else {
+            break;
+        };
+        let blk = &raw[pos..pos + rel];
+        if !blk.starts_with(b"HTTP/") {
+            break;
+        }
+        let txt = String::from_utf8_lossy(blk);
+        let mut lines = txt.split("\r\n");
+        let first = lines.next().unwrap_or("");
+        last_status = first
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        last_hdrs.clear();
+        for ln in lines {
+            if let Some((k, v)) = ln.split_once(':') {
+                last_hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        pos += rel + 4;
+    }
+    if last_status == 0 {
+        return Err("invalid HTTP response from curl".to_string());
+    }
+    Ok((last_status, last_hdrs, raw[pos..].to_vec()))
+}
+
+fn is_protected_ai_stream(cn: &Value) -> bool {
+    if let Some(chains) = cn.get("chains").and_then(|c| c.as_array()) {
+        for ch in chains {
+            if let Some(s) = ch.as_str() {
+                if PROTECTED_STREAM_GROUPS.contains(&s) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(md) = cn.get("metadata") {
+        let proc_s = md
+            .get("process")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !proc_s.is_empty() && PROTECTED_STREAM_PROCS.iter().any(|p| proc_s.contains(p)) {
+            return true;
+        }
+        let host = md
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !host.is_empty()
+            && PROTECTED_STREAM_HOST_SUFFIXES
+                .iter()
+                .any(|s| host == *s || host.ends_with(&format!(".{}", s)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn close_stale_relay_connections(log: &Arc<LogHub>) {
+    let (st, body) = mihomo_request("GET", "/connections", None, 4.0).await;
+    if st != 200 || body.is_empty() {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&body) else {
+        return;
+    };
+    let Some(conns) = v.get("connections").and_then(|c| c.as_array()) else {
+        return;
+    };
+    let keywords = ["中转GIA", "中转专线", "中转备线", "中转高速", "Relay"];
+    let mut closed = 0u32;
+    for cn in conns {
+        let Some(cid) = cn.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if is_protected_ai_stream(cn) {
+            continue;
+        }
+        let chains = cn
+            .get("chains")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if keywords.iter().any(|k| chains.contains(k)) {
+            let (ds, _) = mihomo_request("DELETE", &format!("/connections/{}", cid), None, 2.0).await;
+            if (200..300).contains(&ds) {
+                closed += 1;
+            }
+        }
+    }
+    if closed > 0 {
+        log.info(
+            "net_guard",
+            format!(
+                "Evacuated {} stale relay connection(s) after relay mode switch",
+                closed
+            ),
+        );
+    }
+}
+
+async fn merge_and_reload_subscription(
+    sub_txt: &str,
+    profile_path: Option<&Path>,
+    hedge_port: u16,
+    landing_host: &str,
+    log: &Arc<LogHub>,
+) -> bool {
+    let Some(sock_path) = find_mihomo_socket() else {
+        return false;
+    };
+    let rt_path = clash_verge_runtime_yaml();
+    let Ok(old_rt) = fs::read_to_string(&rt_path) else {
+        return false;
+    };
+
+    let preserve_keys = [
+        "mixed-port",
+        "external-controller",
+        "external-controller-unix",
+        "secret",
+        "allow-lan",
+        "bind-address",
+        "log-level",
+        "mode",
+        "external-ui",
+        "external-ui-url",
+        "geo-auto-update",
+        "geo-update-interval",
+    ];
+    let mut merged = sub_txt.to_string();
+    for k in preserve_keys {
+        let re_find = Regex::new(&format!(r"(?m)^{}:\s*(.+)$", regex::escape(k))).unwrap();
+        if let Some(cap) = re_find.captures(&old_rt) {
+            let val = cap[1].trim();
+            let re_rep = Regex::new(&format!(r"(?m)^{}:.*$", regex::escape(k))).unwrap();
+            let line = format!("{}: {}", k, val);
+            if re_rep.is_match(&merged) {
+                merged = re_rep.replace_all(&merged, NoExpand(&line)).into_owned();
+            } else {
+                merged = format!("{}\n{}", line, merged);
+            }
+        }
+    }
+
+    let re_ud = Regex::new(r"(?m)^unified-delay:.*$").unwrap();
+    if re_ud.is_match(&merged) {
+        merged = re_ud
+            .replace_all(&merged, NoExpand("unified-delay: true"))
+            .into_owned();
+    } else {
+        merged = format!("unified-delay: true\n{}", merged);
+    }
+
+    let re_tun_hdr = Regex::new(r"(?m)^tun:").unwrap();
+    if re_tun_hdr.is_match(&merged) {
+        let re_tun_en =
+            Regex::new(r"(?ms)(^tun:\n(?:[ \t]+[^\n]+\n)*?[ \t]+enable:\s*)true\b").unwrap();
+        merged = re_tun_en.replace_all(&merged, "${1}false").into_owned();
+    } else {
+        merged = format!("tun:\n  enable: false\n{}", merged);
+    }
+
+    if !merged.contains("external-controller-unix:") {
+        merged = format!("external-controller-unix: {}\n{}", sock_path.display(), merged);
+    }
+
+    if hedge_port > 0
+        && merged.contains("name: \"🛡️ AI 异构逃生专组\"")
+        && !merged.contains("kuroshio-ai-hedge")
+    {
+        let hedge_item = format!(
+            "  - name: kuroshio-ai-hedge\n    type: mixed\n    port: {}\n    listen: 127.0.0.1\n    proxy: \"🛡️ AI 异构逃生专组\"\n",
+            hedge_port
+        );
+        let re_lis = Regex::new(r"(?m)^listeners:\s*$").unwrap();
+        if re_lis.is_match(&merged) {
+            let re_lis_nl = Regex::new(r"(?m)^listeners:\s*\n").unwrap();
+            let rep = format!("listeners:\n{}", hedge_item);
+            merged = re_lis_nl.replace(&merged, NoExpand(&rep)).into_owned();
+        } else if merged.contains("\nproxies:\n") {
+            let rep = format!("\nlisteners:\n{}\nproxies:\n", hedge_item);
+            merged = merged.replacen("\nproxies:\n", &rep, 1);
+        } else {
+            merged = format!("listeners:\n{}{}", hedge_item, merged);
+        }
+    }
+
+    if let Some(pp) = profile_path {
+        if pp.exists() {
+            if let Err(e) = atomic_write_bytes(pp, sub_txt.as_bytes(), 0o644) {
+                log.warn("net_guard", format!("Failed writing profile YAML: {}", e));
+            }
+        }
+    }
+    if let Err(e) = atomic_write_bytes(&rt_path, merged.as_bytes(), 0o644) {
+        log.warn("net_guard", format!("Failed writing runtime YAML: {}", e));
+    }
+
+    let (st, body) = mihomo_request(
+        "PUT",
+        "/configs?force=true",
+        Some(&json!({"payload": merged})),
+        15.0,
+    )
+    .await;
+    if (200..300).contains(&st) {
+        log.info("net_guard", "Hot-reloaded ISP subscription into Mihomo OK");
+        probe_mihomo_groups(Arc::clone(log), landing_host.to_string(), false).await;
+        return true;
+    }
+    let preview: String = body.chars().take(160).collect();
+    log.warn(
+        "net_guard",
+        format!(
+            "ISP subscription PUT /configs?force=true failed (HTTP {}): {}",
+            st, preview
+        ),
+    );
+    false
+}
+
+async fn probe_single_cf_ip(
+    ip: String,
+    host: String,
+    probe_path: String,
+    tls_cfg: Arc<rustls::ClientConfig>,
+) -> Option<(String, f64)> {
+    let t0 = Instant::now();
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(2200),
+        TcpStream::connect((ip.as_str(), 443)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let sni = ServerName::try_from(host.clone()).ok()?;
+    let connector = TlsConnector::from(tls_cfg);
+    let mut tls = tokio::time::timeout(Duration::from_millis(2500), connector.connect(sni, tcp))
+        .await
+        .ok()?
+        .ok()?;
+
+    let req = format!(
+        "HEAD {} HTTP/1.1\r\nHost: {}\r\nX-Kuroshio-Probe: 1\r\nConnection: close\r\nUser-Agent: Kuroshio-NetGuard/1.1\r\n\r\n",
+        probe_path, host
+    );
+    tokio::time::timeout(Duration::from_millis(2000), tls.write_all(req.as_bytes()))
+        .await
+        .ok()?
+        .ok()?;
+
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_millis(2500), tls.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 {
+        return None;
+    }
+    let rtt_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let hdr = String::from_utf8_lossy(&buf[..n]);
+    let first_line = hdr.lines().next().unwrap_or("");
+    let status_ok = first_line.contains(" 200 ")
+        || first_line.contains(" 204 ")
+        || first_line.contains(" 404 ")
+        || first_line.contains(" 405 ");
+    if !status_ok || rtt_ms <= 0.0 || rtt_ms >= 5000.0 {
+        return None;
+    }
+    Some((ip, rtt_ms))
+}
+
+async fn probe_and_report_cf_telemetry(state: &Arc<AppState>, isp: &str, sub_url: &str) -> bool {
+    let client = &state.cfg.client;
+    let console_urls = client.effective_console_urls();
+    let bearer_token = client.api_bearer_token.trim();
+    let edge_host = client.edge_host.trim();
+    if console_urls.is_empty()
+        || bearer_token.is_empty()
+        || edge_host.is_empty()
+        || client.cf_probe_seeds.is_empty()
+    {
+        return false;
+    }
+
+    let probe_path = Url::parse(sub_url)
+        .ok()
+        .map(|u| u.path().to_string())
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or_else(|| "/".to_string());
+
+    let mut seen = HashSet::new();
+    let mut seeds = Vec::new();
+    for s in &client.cf_probe_seeds {
+        let ip = s.trim();
+        if ip.parse::<Ipv4Addr>().is_ok() && seen.insert(ip.to_string()) {
+            seeds.push(ip.to_string());
+        }
+        if seeds.len() >= 32 {
+            break;
+        }
+    }
+    if seeds.is_empty() {
+        return false;
+    }
+
+    let sem = Arc::new(Semaphore::new(10));
+    let mut handles = Vec::new();
+    for ip in seeds {
+        let sem_c = Arc::clone(&sem);
+        let eh = edge_host.to_string();
+        let pp = probe_path.clone();
+        let tls = Arc::clone(&state.guard.tls_http1);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await.ok()?;
+            probe_single_cf_ip(ip, eh, pp, tls).await
+        }));
+    }
+    let mut results: Vec<(String, f64)> = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.await {
+            results.push(item);
+        }
+    }
+    if results.is_empty() {
+        state.log.warn(
+            "net_guard",
+            format!("CF probe for isp={} returned 0 reachable seed IPs", isp),
+        );
+        return false;
+    }
+    results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let samples: Vec<Value> = results
+        .iter()
+        .take(12)
+        .map(|(ip, rtt)| json!({"ip": ip, "rtt_ms": rtt}))
+        .collect();
+    let payload = json!({"samples": samples});
+    let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let auth_hdr = format!("Bearer {}", bearer_token);
+
+    for base in console_urls {
+        let url = format!("{}/api/cf-telemetry", base);
+        match curl_direct_http(
+            "POST",
+            &url,
+            &[
+                ("Authorization", &auth_hdr),
+                ("Content-Type", "application/json"),
+                ("X-Kuroshio-ISP", isp),
+                ("User-Agent", "Kuroshio-NetGuard/1.1"),
+            ],
+            Some(&payload_bytes),
+            8,
+        )
+        .await
+        {
+            Ok((st, _, body)) if (200..300).contains(&st) => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                        let accepted = v
+                            .get("accepted")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(samples.len() as u64);
+                        state.log.info(
+                            "net_guard",
+                            format!(
+                                "Reported {} CF telemetry samples for isp={} (best={} {:.0}ms)",
+                                accepted, isp, results[0].0, results[0].1
+                            ),
+                        );
+                        return true;
+                    }
+                }
+            }
+            Ok((st, _, _)) => {
+                state.log.warn(
+                    "net_guard",
+                    format!("CF telemetry POST returned HTTP {}", st),
+                );
+            }
+            Err(e) => {
+                state
+                    .log
+                    .warn("net_guard", format!("CF telemetry POST failed: {}", e));
+            }
+        }
+    }
+    false
+}
+
+pub async fn sync_isp_subscription_and_telemetry(
+    state: &Arc<AppState>,
+    reason: &str,
+    force_telemetry: bool,
+) -> bool {
+    if state.cfg.no_gui_env {
+        return false;
+    }
+    let Ok(_async_guard) = state.guard.sync_lock.try_lock() else {
+        return false;
+    };
+    let Some(_flock) = try_acquire_flock(&isp_sync_lock_path()) else {
+        return false;
+    };
+    state.guard.sync_in_progress.store(true, Ordering::SeqCst);
+
+    let res = sync_isp_inner(state, reason, force_telemetry).await;
+
+    state.guard.sync_in_progress.store(false, Ordering::SeqCst);
+    res
+}
+
+async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bool) -> bool {
+    let (sub_url, profile_path) = discover_sub_and_profile(&state.cfg.client);
+    if sub_url.is_empty() {
+        state.log.info(
+            "net_guard",
+            format!("ISP sync skipped ({}): subscription URL not configured", reason),
+        );
+        return false;
+    }
+
+    let mut candidates = vec![sub_url.clone()];
+    let direct_alt = state.cfg.client.sub_url_direct.trim().to_string();
+    if !direct_alt.is_empty() && direct_alt != sub_url {
+        candidates.push(direct_alt);
+    }
+
+    let mut fetched: Option<(String, String)> = None;
+    for cand in &candidates {
+        match curl_direct_http(
+            "GET",
+            cand,
+            &[("User-Agent", "ClashVerge/Kuroshio-NetGuard")],
+            None,
+            10,
+        )
+        .await
+        {
+            Ok((200, hdrs, body)) => {
+                let isp = hdrs
+                    .get("x-kuroshio-isp")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                fetched = Some((isp, String::from_utf8_lossy(&body).into_owned()));
+                break;
+            }
+            Ok((st, _, _)) => {
+                state.log.warn(
+                    "net_guard",
+                    format!("ISP subscription fetch failed ({}): HTTP {}", reason, st),
+                );
+            }
+            Err(e) => {
+                state.log.warn(
+                    "net_guard",
+                    format!("ISP subscription fetch failed ({}): {}", reason, e),
+                );
+            }
+        }
+    }
+    let Some((detected_isp, sub_txt)) = fetched else {
+        return false;
+    };
+
+    if !sub_txt.contains("proxies:") || !sub_txt.contains("proxy-groups:") {
+        state.log.warn(
+            "net_guard",
+            format!("ISP subscription fetch returned invalid YAML ({})", reason),
+        );
+        return false;
+    }
+
+    let new_slots = extract_cf_slots(&sub_txt);
+    let new_mode = extract_relay_mode(&sub_txt);
+    let new_digest = normalized_sub_digest(&sub_txt);
+
+    let mut cur_slots = Vec::new();
+    let mut cur_mode = "unknown".to_string();
+    let mut cur_digest = String::new();
+    if let Ok(cur_rt) = fs::read_to_string(clash_verge_runtime_yaml()) {
+        cur_slots = extract_cf_slots(&cur_rt);
+        cur_mode = extract_relay_mode(&cur_rt);
+        cur_digest = normalized_sub_digest(&cur_rt);
+    } else if let Some(ref pp) = profile_path {
+        if let Ok(cur_p) = fs::read_to_string(pp) {
+            cur_digest = normalized_sub_digest(&cur_p);
+        }
+    }
+
+    let mut isp_state = load_isp_state();
+    let prev_isp = isp_state
+        .get("last_isp")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let isp_changed = !detected_isp.is_empty() && detected_isp != prev_isp;
+    let slots_changed = new_slots.iter().any(|s| !s.is_empty()) && new_slots != cur_slots;
+    let mode_changed = new_mode != "unknown" && new_mode != cur_mode;
+    let content_changed = !new_digest.is_empty() && new_digest != cur_digest;
+
+    state.log.info(
+        "net_guard",
+        format!(
+            "ISP check ({}): isp={} (prev={}), relay_mode={} (prev={}), content_changed={}",
+            reason,
+            detected_isp,
+            if prev_isp.is_empty() { "none" } else { &prev_isp },
+            new_mode,
+            cur_mode,
+            content_changed,
+        ),
+    );
+
+    if slots_changed
+        || isp_changed
+        || mode_changed
+        || content_changed
+        || matches!(reason, "manual-cli" | "heal-hedge-listener" | "app-action-sync")
+    {
+        merge_and_reload_subscription(
+            &sub_txt,
+            profile_path.as_deref(),
+            state.cfg.client.hedged_escape_port,
+            &state.cfg.client.landing_host,
+            &state.log,
+        )
+        .await;
+        if mode_changed && cur_mode != "unknown" {
+            close_stale_relay_connections(&state.log).await;
+        }
+    }
+
+    let last_tele_ts = isp_state
+        .get("last_telemetry_ts_by_isp")
+        .and_then(|m| m.get(&detected_isp))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let now_ts = unix_now_secs();
+    let should_probe = force_telemetry
+        || (matches!(detected_isp.as_str(), "ct" | "cmcc" | "cu" | "default")
+            && (isp_changed || (now_ts - last_tele_ts >= TELEMETRY_INTERVAL_SEC)));
+
+    if let Some(obj) = isp_state.as_object_mut() {
+        obj.insert("last_isp".to_string(), Value::String(detected_isp.clone()));
+        obj.insert(
+            "last_relay_mode".to_string(),
+            Value::String(new_mode.clone()),
+        );
+        obj.insert(
+            "last_slots".to_string(),
+            Value::Array(new_slots.iter().cloned().map(Value::String).collect()),
+        );
+        if !obj
+            .get("last_telemetry_ts_by_isp")
+            .map(|v| v.is_object())
+            .unwrap_or(false)
+        {
+            obj.insert("last_telemetry_ts_by_isp".to_string(), json!({}));
+        }
+    }
+    save_isp_state(&isp_state);
+
+    {
+        let mut g = state.guard.inner.lock();
+        g.last_isp = detected_isp.clone();
+        g.last_relay_mode = new_mode.clone();
+        g.last_slots = new_slots;
+        g.last_sync_at = Local::now().format("%H:%M:%S").to_string();
+    }
+
+    if should_probe {
+        if probe_and_report_cf_telemetry(state, &detected_isp, &sub_url).await {
+            if let Some(tm) = isp_state
+                .get_mut("last_telemetry_ts_by_isp")
+                .and_then(|v| v.as_object_mut())
+            {
+                tm.insert(detected_isp, json!(unix_now_secs()));
+            }
+            save_isp_state(&isp_state);
+        }
+    }
+    true
+}
+
+async fn ensure_hedge_listener_alive(state: &Arc<AppState>) {
+    let port = state.cfg.client.hedged_escape_port;
+    if port == 0 || is_tcp_port_open("127.0.0.1", port, 200).await {
+        return;
+    }
+    let q = urlencoding::encode("🛡️ AI 异构逃生专组");
+    let (st, _) = mihomo_request("GET", &format!("/proxies/{}", q), None, 3.0).await;
+    if st == 200 {
+        state.log.info(
+            "net_guard",
+            format!(
+                "Detected missing 127.0.0.1:{} hedge listener; triggering subscription self-heal",
+                port
+            ),
+        );
+        let _ = sync_isp_subscription_and_telemetry(state, "heal-hedge-listener", false).await;
+    }
+}
+
+pub async fn run(state: Arc<AppState>) {
+    state
+        .guard
+        .accel_port
+        .store(state.cfg.accel_port, Ordering::Relaxed);
+    export_gui_proxy_env(&state).await;
+
+    let mut last_state = query_network_state().await;
+    state.guard.inner.lock().last_net = last_state.clone();
+
+    if state.cfg.no_gui_env {
+        state.log.info(
+            "net_guard",
+            "started in isolated --no-gui-env mode (skipping launchctl/ISP sync/watchdog)",
+        );
+        let mut rx = state.shutdown_rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        state.log.info("net_guard", "stopped");
+        return;
+    }
+
+    state
+        .log
+        .info("net_guard", "started (zero-TUN event-driven mode)");
+
+    // 5s startup ISP sync
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut rx = st.shutdown_rx.clone();
+            tokio::select! {
+                _ = rx.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    if !st.is_shutting_down() {
+                        let _ = sync_isp_subscription_and_telemetry(&st, "startup", false).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // 60s watchdog + 15m periodic ISP sync
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut rx = st.shutdown_rx.clone();
+            let mut last_isp_sync = Instant::now();
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        ensure_hedge_listener_alive(&st).await;
+                        ensure_gemini_app_zero_tun_prefs(&st.log);
+                        if last_isp_sync.elapsed() >= PERIODIC_ISP_SYNC_SEC {
+                            last_isp_sync = Instant::now();
+                            let _ = trigger_isp_sync_async(Arc::clone(&st), "periodic-15m", false);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Event-driven scutil watcher loop
+    let mut rx = state.shutdown_rx.clone();
+    while !*rx.borrow() {
+        let child_res = Command::new("/usr/sbin/scutil")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let Ok(mut child) = child_res else {
+            state
+                .log
+                .warn("net_guard", "Failed to spawn scutil watcher; retrying in 2s");
+            tokio::select! {
+                _ = rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin
+                .write_all(b"n.add State:/Network/Global/IPv4\nn.add State:/Network/Global/IPv6\nn.watch\n")
+                .await;
+            let _ = stdin.flush().await;
+        }
+        if let Some(stdout) = child.stdout.take() {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                let next_line = tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            let _ = child.kill().await;
+                            return;
+                        }
+                        continue;
+                    }
+                    _ = state.flush_notify.notified() => {
+                        let cur = query_network_state().await;
+                        if !cur.iface.is_empty() {
+                            last_state = cur.clone();
+                            heal_after_switch(&state, "notify-flush", cur).await;
+                        }
+                        continue;
+                    }
+                    ln = lines.next_line() => ln,
+                };
+                match next_line {
+                    Ok(Some(line)) => {
+                        if !line.contains("changedKey") && !line.contains("State:/Network/Global/") {
+                            continue;
+                        }
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+                        loop {
+                            tokio::select! {
+                                _ = rx.changed() => {
+                                    if *rx.borrow() {
+                                        let _ = child.kill().await;
+                                        return;
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(deadline) => break,
+                                res = lines.next_line() => {
+                                    if matches!(res, Ok(None) | Err(_)) { break; }
+                                }
+                            }
+                        }
+                        let cur = query_network_state().await;
+                        if cur.iface.is_empty() {
+                            if last_state.key() != ("", "", "") {
+                                last_state = cur.clone();
+                                state.guard.inner.lock().last_net = cur;
+                            }
+                            continue;
+                        }
+                        if cur.key() != last_state.key() {
+                            let reason = format!(
+                                "{}({}) -> {}({})",
+                                if last_state.service_name.is_empty() { "down" } else { &last_state.service_name },
+                                if last_state.iface.is_empty() { "-" } else { &last_state.iface },
+                                cur.service_name,
+                                cur.iface
+                            );
+                            last_state = cur.clone();
+                            heal_after_switch(&state, &reason, cur).await;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        let _ = child.kill().await;
+        if !*rx.borrow() {
+            tokio::select! {
+                _ = rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    }
+    state.log.info("net_guard", "stopped");
+}
