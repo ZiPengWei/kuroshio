@@ -139,12 +139,22 @@ def probe_steady_bandwidth_mbps(relay_ip: str, sni_host: str, port: int, token: 
     return round(sum(tail) / len(tail), 2)
 
 
-def probe_cn_isp_targets(targets: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+def probe_cn_isp_targets(targets: Any) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
-    for key, info in targets.items():
+    items: List[Tuple[str, Any]] = []
+    if isinstance(targets, dict):
+        items = [(str(k), v) for k, v in targets.items()]
+    elif isinstance(targets, list):
+        for idx, info in enumerate(targets):
+            if isinstance(info, dict):
+                key = str(info.get("id") or f"isp{idx + 1}").strip()
+                items.append((key, info))
+            elif isinstance(info, str) and info.strip():
+                items.append((f"isp{idx + 1}", info.strip()))
+    for key, info in items:
         if isinstance(info, dict):
-            host = str(info.get("host", "")).strip()
-            label = str(info.get("label", key.upper()))
+            host = str(info.get("ip") or info.get("host") or "").strip()
+            label = str(info.get("label") or key.upper())
         else:
             host = str(info).strip()
             label = key.upper()
@@ -170,7 +180,15 @@ def probe_cn_isp_targets(targets: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
                 ok = loss_pct < 100.0
         except Exception:
             pass
-        out[key] = {"label": label, "host": host, "rtt_ms": rtt_ms, "loss_pct": loss_pct, "ok": ok}
+        out[key] = {
+            "id": key,
+            "label": label,
+            "host": host,
+            "ms": rtt_ms if ok else None,
+            "rtt_ms": rtt_ms,
+            "loss_pct": loss_pct,
+            "ok": ok,
+        }
     return out
 
 
@@ -258,8 +276,10 @@ def sync_floating_dns(rt: Dict[str, Any], active_relay: Dict[str, Any]) -> str:
 
     dom = rt["domains"]
     updates = [("A", dom["relay_floating_fqdn"], active_relay.get("ipv4", ""))]
-    if active_relay.get("ipv6") and dom.get("relay_floating_v6_fqdn"):
-        updates.append(("AAAA", dom["relay_floating_v6_fqdn"], active_relay["ipv6"]))
+    v6_fqdn = dom.get("relay_floating_v6_fqdn", "")
+    active_v6 = str(active_relay.get("ipv6") or "").strip()
+    if active_v6 and v6_fqdn:
+        updates.append(("AAAA", v6_fqdn, active_v6))
 
     changed = False
     try:
@@ -275,6 +295,13 @@ def sync_floating_dns(rt: Dict[str, Any], active_relay: Dict[str, Any]) -> str:
             else:
                 cf_req("POST", f"/zones/{zone_id}/dns_records", payload)
             changed = True
+        if v6_fqdn and not active_v6:
+            stale_v6 = cf_req("GET", f"/zones/{zone_id}/dns_records?type=AAAA&name={v6_fqdn}").get("result") or []
+            for rec in stale_v6:
+                rec_id = rec.get("id")
+                if rec_id:
+                    cf_req("DELETE", f"/zones/{zone_id}/dns_records/{rec_id}")
+                    changed = True
         return f"synced->{active_relay['id']}" if changed else f"unchanged({active_relay['id']})"
     except Exception as exc:
         return f"error({str(exc)[:60]})"
@@ -307,6 +334,7 @@ def main() -> int:
         rid = r["id"]
         ip4 = r.get("ipv4") or r["host"]
         sni = r["host"]
+        probe_sni = (rt.get("domains") or {}).get("relay_floating_fqdn") or sni
         dport = int(r.get("direct_exit_port", 10443))
         prev_r = prev_relays.get(rid) or {}
 
@@ -318,12 +346,12 @@ def main() -> int:
         netstat: Dict[str, Any] = {}
         if tcp_dir_ok and probe_token:
             try:
-                code, body, _ = https_get_relay(ip4, sni, dport, "/__kuroshio_quic_probe", probe_token, timeout=5.0)
+                code, body, _ = https_get_relay(ip4, probe_sni, dport, "/__kuroshio_quic_probe", probe_token, timeout=5.0)
                 quic_ok = code == 200
             except Exception:
                 quic_ok = False
             try:
-                code, body, _ = https_get_relay(ip4, sni, dport, "/__kuroshio_netstat", probe_token, timeout=5.0)
+                code, body, _ = https_get_relay(ip4, probe_sni, dport, "/__kuroshio_netstat", probe_token, timeout=5.0)
                 if code == 200:
                     netstat = json.loads(body.decode("utf-8", errors="ignore"))
             except Exception:
@@ -341,7 +369,7 @@ def main() -> int:
         throttled = prev_thr
 
         if ok and (now - last_bw_ts >= bw_interval or bw_mbps is None):
-            measured = probe_steady_bandwidth_mbps(ip4, sni, dport, probe_token)
+            measured = probe_steady_bandwidth_mbps(ip4, probe_sni, dport, probe_token)
             if measured is not None:
                 bw_mbps = measured
                 last_bw_ts = now

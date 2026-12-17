@@ -157,6 +157,8 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertEqual(cfg["domains"]["landing_fqdn"], "node.example.com")
             self.assertIn("learned-ai-landing", yaml_txt)
             self.assertIn("learned-ai-relay", yaml_txt)
+            self.assertIn("proxy-server-nameserver:", yaml_txt)
+            self.assertIn("port: 7895", yaml_txt)
             self.assertNotIn("learned-ai-jp", yaml_txt)
             self.assertNotIn("learned-ai-hk", yaml_txt)
             hf_ai_pos = yaml_txt.find("DOMAIN-SUFFIX,hf.co,🤖 AI 服务")
@@ -272,6 +274,46 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertIn("English", res.stdout, f"{tag} missing English section")
             if tag in ("v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
+
+    def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "kuroshio_relay_watchdog",
+            REPO_ROOT / "server/landing/relay-watchdog.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        fake_proc = mock.Mock(returncode=0, stdout="0% packet loss\nrtt min/avg/max/mdev = 30.0/35.5/40.0/1.0 ms\n", stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=fake_proc):
+            res = mod.probe_cn_isp_targets([{"id": "ct", "label": "CT", "ip": "202.96.134.133"}])
+        self.assertIn("ct", res)
+        self.assertTrue(res["ct"]["ok"])
+        self.assertEqual(res["ct"]["ms"], 35.5)
+
+        cfg = make_default_config(domain="example.org", relays_count=3)
+        cfg["anti_cn"]["warp_domains"] = ["meta.com"]
+        cfg["anti_cn"]["sticky_hosts"] = {"api.example.net": "198.51.100.7"}
+        cfg["anti_cn"]["warp_private_key"] = "dummy-key-placeholder"
+        toml_txt = render_cluster_toml(cfg)
+        reparsed = normalize_and_validate(parse_toml_fallback(toml_txt))
+        self.assertEqual(reparsed["anti_cn"]["sticky_hosts"]["api.example.net"], "198.51.100.7")
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(reparsed, out)
+            ng = (out / "landing/etc/nginx/conf.d/kuroshio-landing.conf").read_text(encoding="utf-8")
+            self.assertIn("$effective_sub_isp", ng)
+            self.assertIn("$kuroshio_probe_lane", ng)
+            self.assertNotIn("$resolved_isp", ng)
+            self.assertTrue((out / "landing/etc/nginx/snippets/china-isp-geo.conf").is_file())
+            self.assertTrue((out / "relays/relay1/etc/systemd/system/kuroshio-relay.service").is_file())
+            self.assertTrue((out / "relays/relay1/etc/systemd/system/kuroshio-singbox.service").is_file())
+            sb = json.loads((out / "landing/etc/sing-box/config.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(r.get("override_port") == 9450 for r in sb["route"]["rules"]))
 
 
 if __name__ == "__main__":

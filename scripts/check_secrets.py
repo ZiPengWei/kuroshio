@@ -32,6 +32,7 @@ ALLOWED_NETS = [
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.18.0.0/15"),  # RFC 2544 benchmark / fake-ip
     ipaddress.ip_network("198.51.100.0/24"),
     ipaddress.ip_network("203.0.113.0/24"),
     # Official Cloudflare CIDRs
@@ -54,6 +55,7 @@ ALLOWED_NETS = [
 
 ALLOWED_SINGLE_IPS = {
     "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9",
+    "223.5.5.5", "119.29.29.29",
     "162.159.192.1",
     "202.96.134.133", "221.12.1.227", "211.136.192.6",
 }

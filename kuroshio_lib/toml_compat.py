@@ -201,6 +201,13 @@ def _toml_str(s: str) -> str:
     return json.dumps(str(s), ensure_ascii=False)
 
 
+def _toml_key(k: Any) -> str:
+    ks = str(k)
+    if re.fullmatch(r"[A-Za-z0-9_-]+", ks):
+        return ks
+    return _toml_str(ks)
+
+
 def _toml_val(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -216,14 +223,16 @@ def _toml_val(v: Any) -> str:
         if all(isinstance(x, dict) for x in v):
             items = []
             for item in v:
-                pairs = ", ".join(f"{k} = {_toml_val(val)}" for k, val in item.items())
+                pairs = ", ".join(f"{_toml_key(k)} = {_toml_val(val)}" for k, val in item.items())
                 items.append("{ " + pairs + " }")
             return "[\n  " + ",\n  ".join(items) + "\n]"
         if len(v) > 4:
             return "[\n  " + ",\n  ".join(_toml_val(x) for x in v) + "\n]"
         return "[" + ", ".join(_toml_val(x) for x in v) + "]"
     if isinstance(v, dict):
-        pairs = ", ".join(f"{k} = {_toml_val(val)}" for k, val in v.items())
+        if not v:
+            return "{}"
+        pairs = ", ".join(f"{_toml_key(k)} = {_toml_val(val)}" for k, val in v.items())
         return "{ " + pairs + " }"
     return _toml_str(str(v))
 
@@ -258,7 +267,7 @@ def render_cluster_toml(cfg: Dict[str, Any]) -> str:
         lines.append(f"# --- {title} ---")
         lines.append(f"[{sec}]")
         for k, v in data.items():
-            lines.append(f"{k} = {_toml_val(v)}")
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
         lines.append("")
 
     relays = cfg.get("relays") or []
@@ -272,7 +281,7 @@ def render_cluster_toml(cfg: Dict[str, Any]) -> str:
             lines.append(f"# 中转节点 #{idx} (优先级 priority={relay.get('priority', idx)})")
             lines.append("[[relays]]")
             for k, v in relay.items():
-                lines.append(f"{k} = {_toml_val(v)}")
+                lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
             lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

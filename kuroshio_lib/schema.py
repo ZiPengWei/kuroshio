@@ -207,6 +207,8 @@ def make_default_config(
             "warp_v6": "",
             "warp_reserved": [0, 0, 0],
             "enable_google_gfe_sticky": True,
+            "warp_domains": [],
+            "sticky_hosts": {},
         },
         "telemetry": {
             "cn_isp_targets": copy.deepcopy(DEFAULT_CN_ISP_TARGETS),
@@ -375,12 +377,34 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
             "openai": "api.openai.com:443",
         }
 
+    # Validate anti_cn optional routing/sticky maps
+    anti = cfg["anti_cn"]
+    if not isinstance(anti.get("warp_domains"), list):
+        anti["warp_domains"] = []
+    else:
+        anti["warp_domains"] = [str(d).strip().lower() for d in anti["warp_domains"] if str(d).strip()]
+    if not isinstance(anti.get("sticky_hosts"), dict):
+        anti["sticky_hosts"] = {}
+    else:
+        clean_sticky: Dict[str, Any] = {}
+        for hk, hv in anti["sticky_hosts"].items():
+            hks = str(hk).strip().lower()
+            if not hks:
+                continue
+            if isinstance(hv, list):
+                vals = [str(x).strip() for x in hv if str(x).strip()]
+                if vals:
+                    clean_sticky[hks] = vals[0] if len(vals) == 1 else vals
+            elif str(hv).strip():
+                clean_sticky[hks] = str(hv).strip()
+        anti["sticky_hosts"] = clean_sticky
+
     # Validate relays (0..N)
     if raw_relays is not None:
         if not isinstance(raw_relays, list):
             errors.append("relays 必须为数组")
         else:
-            seen_ids = {"landing"}
+            seen_ids = {"landing", str(landing.get("id", "landing")).strip().lower() or "landing"}
             relay_defaults = {
                 "flag_emoji": "auto",
                 "region_code": "AUTO",

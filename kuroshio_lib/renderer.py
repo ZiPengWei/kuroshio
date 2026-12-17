@@ -191,11 +191,12 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     routing = cfg["routing"]
 
     dns_servers: List[Dict[str, Any]] = []
+    sticky_hosts = dict(anti.get("sticky_hosts") or {})
     if anti["enable_google_gfe_sticky"]:
         dns_servers.append({
             "tag": "sticky-hosts",
             "type": "hosts",
-            "predefined": {},
+            "predefined": sticky_hosts,
         })
     if land["enable_unbound_dot"]:
         dns_servers.append({
@@ -233,14 +234,95 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     route_rules: List[Dict[str, Any]] = [
         {"action": "sniff"},
         {"protocol": "dns", "action": "hijack-dns"},
-        {"port": [25, 143, 585], "action": "reject"},
         {"domain_suffix": routing.get("extra_lan_suffixes") or [".local", ".lan", ".internal"], "action": "reject"},
     ]
-    if endpoints:
+    # Loopback hairpin route rules so inner-tunnel HTTPS probes to landing_fqdn:443
+    # hit per-relay Nginx SSL probe lanes (9450+idx) or landing_hy2 (9447) / direct (9443).
+    for idx, r in enumerate(cfg.get("relays") or []):
+        cidrs: List[str] = []
+        if r.get("public_ipv4"):
+            cidrs.append(f"{r['public_ipv4']}/32")
+        if r.get("public_ipv6"):
+            cidrs.append(f"{r['public_ipv6']}/128")
+        if cidrs:
+            route_rules.append({
+                "source_ip_cidr": cidrs,
+                "domain": [dom["landing_fqdn"]],
+                "network": ["tcp"],
+                "port": [443],
+                "action": "route",
+                "outbound": "direct",
+                "override_address": "127.0.0.1",
+                "override_port": 9450 + idx,
+            })
+    route_rules.extend([
+        {
+            "inbound": ["hy2-in"],
+            "domain": [dom["landing_fqdn"]],
+            "network": ["tcp"],
+            "port": [443],
+            "action": "route",
+            "outbound": "direct",
+            "override_address": "127.0.0.1",
+            "override_port": 9447,
+        },
+        {
+            "domain": [dom["landing_fqdn"]],
+            "network": ["tcp"],
+            "port": [443],
+            "action": "route",
+            "outbound": "direct",
+            "override_address": "127.0.0.1",
+            "override_port": cfg["console"]["https_port"],
+        },
+    ])
+    if anti["enable_google_gfe_sticky"] and sticky_hosts:
         route_rules.append({
-            "auth_user": ["kuroshio-warp"],
-            "outbound": "warp-egress",
+            "domain": list(sticky_hosts.keys()),
+            "action": "resolve",
+            "server": "sticky-hosts",
+            "strategy": "ipv4_only",
         })
+    if land["enable_unbound_dot"]:
+        route_rules.append({
+            "domain_suffix": [
+                "googleapis.com",
+                "google.com",
+                "antigravity.google",
+                "gemini.google.com",
+                "aistudio.google.com",
+                "openai.com",
+                "chatgpt.com",
+                "anthropic.com",
+                "claude.ai",
+                "claude.com",
+                "githubcopilot.com",
+                "openrouter.ai",
+                "x.ai",
+                "grok.com",
+                "huggingface.co",
+                "hf.co",
+            ],
+            "action": "resolve",
+            "server": "local-unbound",
+            "strategy": "ipv4_only",
+        })
+    route_rules.extend([
+        {"ip_is_private": True, "action": "reject"},
+        {"ip_cidr": ["198.18.0.0/15"], "action": "reject"},
+        {"port": [25, 143, 585], "action": "reject"},
+    ])
+    if endpoints:
+        route_rules.extend([
+            {"auth_user": ["kuroshio-warp"], "network": ["udp"], "port": [443], "action": "reject"},
+            {"auth_user": ["kuroshio-warp"], "outbound": "warp-egress"},
+        ])
+        warp_domains = list(anti.get("warp_domains") or [])
+        if warp_domains:
+            route_rules.extend([
+                {"domain_suffix": warp_domains, "network": ["udp"], "port": [443], "action": "reject"},
+                {"domain_suffix": warp_domains, "outbound": "warp-egress"},
+            ])
 
     sb: Dict[str, Any] = {
         "log": {"level": "warn", "timestamp": True},
@@ -324,6 +406,46 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return sb
 
 
+def render_default_isp_geo_snippet() -> str:
+    """Fallback ISP geo snippet when no full CIDR table exists on a fresh landing VPS."""
+    return """# Default Kuroshio ISP geo variable map (replaced automatically if full CIDR table is present)
+map $ssl_client_verify $trusted_sub_client_ip {
+    "SUCCESS" $http_cf_connecting_ip;
+    default   "";
+}
+
+geo $trusted_sub_client_ip $detected_isp {
+    default "default";
+}
+
+map $arg_isp $explicit_isp {
+    "ct"         "ct";
+    "cmcc"       "cmcc";
+    "cu"         "cu";
+    "~^default$" "default";
+    default      "";
+}
+
+map "$explicit_isp:$detected_isp" $effective_sub_isp {
+    "~^ct:"      "ct";
+    "~^cmcc:"    "cmcc";
+    "~^cu:"      "cu";
+    "~^default:" "default";
+    ":ct"        "ct";
+    ":cmcc"      "cmcc";
+    ":cu"        "cu";
+    default      "default";
+}
+
+map $effective_sub_isp $sub_isp_suffix {
+    "ct"    "-ct";
+    "cmcc"  "-cmcc";
+    "cu"    "-cu";
+    default "";
+}
+"""
+
+
 def render_landing_nginx_conf(cfg: Dict[str, Any]) -> str:
     dom = cfg["domains"]
     sec = cfg["secrets"]
@@ -332,36 +454,59 @@ def render_landing_nginx_conf(cfg: Dict[str, Any]) -> str:
     brand = cfg["project"]["sub_profile_name"]
     sub_tok = sec["sub_token"]
     ws_path = sec["ws_path"]
+    https_port = int(con["https_port"])
 
     mtls_block = ""
     if cf["enable_authenticated_origin_pulls"]:
         mtls_block = """    ssl_client_certificate /etc/nginx/cloudflare-origin-pull-ca.pem;
-    ssl_verify_client optional;
+    ssl_verify_client on;
 """
 
-    probe_servers = []
+    lane_lines = ['    default "direct";', '    9447    "landing_hy2";']
+    listen_default_lines = [
+        f"    listen 127.0.0.1:{https_port} ssl http2 default_server;",
+        "    listen 127.0.0.1:9447 ssl http2 default_server;",
+    ]
+    listen_direct_lines = [
+        f"    listen 127.0.0.1:{https_port} ssl http2;",
+        "    listen 127.0.0.1:9447 ssl http2;",
+    ]
     for idx, r in enumerate(cfg["relays"]):
         pport = 9450 + idx
         rid = r["id"]
-        probe_servers.append(f"""server {{
-    listen 127.0.0.1:{pport};
-    server_name _;
-    access_log off;
-    location = /probe/relay {{
-        if (-f /run/kuroshio-probe/block-relay-{rid}) {{ return 444; }}
-        return 204;
+        lane_lines.append(f'    {pport}    "{rid}";')
+        listen_default_lines.append(f"    listen 127.0.0.1:{pport} ssl http2 default_server;")
+        listen_direct_lines.append(f"    listen 127.0.0.1:{pport} ssl http2;")
+
+    lane_map_body = "\n".join(lane_lines)
+    listen_default_body = "\n".join(listen_default_lines)
+    listen_direct_body = "\n".join(listen_direct_lines)
+
+    sub_locations = f"""    location = /sub/{sub_tok}/clash.yaml {{
+        default_type text/yaml;
+        charset utf-8;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        add_header Content-Disposition "attachment; filename={brand}.yaml" always;
+        add_header profile-update-interval "4" always;
+        add_header X-Kuroshio-ISP $effective_sub_isp always;
+        try_files /sub/{sub_tok}/clash$sub_isp_suffix.yaml /sub/{sub_tok}/clash.yaml =404;
     }}
-    location = /probe/ai {{
-        if (-f /run/kuroshio-probe/block-ai-{rid}) {{ return 444; }}
-        return 204;
-    }}
-    location = /probe/hedge {{
-        if (-f /run/kuroshio-probe/block-hedge-{rid}) {{ return 444; }}
-        return 204;
-    }}
-}}""")
+
+    location = /sub/{sub_tok}/nodes.txt {{
+        default_type text/plain;
+        charset utf-8;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        add_header Content-Disposition "attachment; filename={brand}-nodes.txt" always;
+        add_header profile-update-interval "4" always;
+        add_header X-Kuroshio-ISP $effective_sub_isp always;
+        try_files /sub/{sub_tok}/nodes$sub_isp_suffix.txt /sub/{sub_tok}/nodes.txt =404;
+    }}"""
 
     return f"""include /etc/nginx/snippets/china-isp-geo.conf;
+
+map $server_port $kuroshio_probe_lane {{
+{lane_map_body}
+}}
 
 ssl_session_cache shared:SSL:30m;
 ssl_session_timeout 15m;
@@ -392,18 +537,90 @@ server {{
 
     location = / {{ try_files /index.html =404; }}
     location = /robots.txt {{ try_files /robots.txt =404; }}
+{sub_locations}
+    location / {{ return 404; }}
 }}
 
 server {{
-    listen 127.0.0.1:{con['https_port']} ssl http2 default_server;
+{listen_default_body}
     server_name _;
+    access_log off;
     ssl_reject_handshake on;
 }}
 
 server {{
-    listen 127.0.0.1:{con['https_port']} ssl http2;
-    server_name {dom['landing_fqdn']} {dom['ipv6_fqdn']} {dom['edge_fqdn']};
+{listen_direct_body}
+    server_name {dom['landing_fqdn']} {dom['ipv6_fqdn']};
     server_tokens off;
+    absolute_redirect off;
+    port_in_redirect off;
+    access_log off;
+
+    ssl_certificate /etc/sing-box/cert/fullchain.pem;
+    ssl_certificate_key /etc/sing-box/cert/privkey.pem;
+    ssl_protocols TLSv1.3;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    root /var/www/kuroshio-site;
+    index index.html;
+
+    location = /probe/relay-204 {{
+        add_header Cache-Control "no-store" always;
+        add_header X-Kuroshio-Lane $kuroshio_probe_lane always;
+        if (-f /run/kuroshio-probe/block-relay-$kuroshio_probe_lane) {{ return 444; }}
+        if (-f /run/kuroshio-probe/active-block-relay) {{ return 503; }}
+        return 204;
+    }}
+
+    location = /probe/ai-204 {{
+        add_header Cache-Control "no-store" always;
+        add_header X-Kuroshio-Lane $kuroshio_probe_lane always;
+        if (-f /run/kuroshio-probe/block-ai-$kuroshio_probe_lane) {{ return 444; }}
+        if (-f /run/kuroshio-probe/active-block-ai) {{ return 503; }}
+        return 204;
+    }}
+
+    location = /probe/hedge-204 {{
+        add_header Cache-Control "no-store" always;
+        add_header X-Kuroshio-Lane $kuroshio_probe_lane always;
+        if (-f /run/kuroshio-probe/block-hedge-$kuroshio_probe_lane) {{ return 444; }}
+        if (-f /run/kuroshio-probe/active-block-hedge) {{ return 503; }}
+        return 204;
+    }}
+
+{sub_locations}
+
+    location = {con['base_path']} {{
+        return 301 {con['base_path']}/;
+    }}
+
+    location ^~ {con['base_path']}/ {{
+        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Trusted-Client-IP "";
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+    }}
+
+    location = / {{ try_files /index.html =404; }}
+    location = /robots.txt {{ try_files /robots.txt =404; }}
+    location / {{ return 404; }}
+}}
+
+server {{
+    listen 127.0.0.1:{https_port} ssl http2;
+    server_name {dom['edge_fqdn']};
+    server_tokens off;
+    absolute_redirect off;
+    port_in_redirect off;
     access_log off;
 
     ssl_certificate /etc/sing-box/cert/fullchain.pem;
@@ -418,24 +635,6 @@ server {{
     root /var/www/kuroshio-site;
     index index.html;
 
-    location = /probe/relay-204 {{
-        add_header Cache-Control "no-store" always;
-        if (-f /run/kuroshio-probe/active-block-relay) {{ return 503; }}
-        return 204;
-    }}
-
-    location = /probe/ai-204 {{
-        add_header Cache-Control "no-store" always;
-        if (-f /run/kuroshio-probe/active-block-ai) {{ return 503; }}
-        return 204;
-    }}
-
-    location = /probe/hedge-204 {{
-        add_header Cache-Control "no-store" always;
-        if (-f /run/kuroshio-probe/active-block-hedge) {{ return 503; }}
-        return 204;
-    }}
-
     location = {ws_path} {{
         if ($http_x_kuroshio_probe = "1") {{
             add_header Cache-Control "no-store" always;
@@ -446,40 +645,33 @@ server {{
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
+        proxy_buffering off;
+        tcp_nodelay on;
+        proxy_read_timeout 900s;
+        proxy_send_timeout 900s;
     }}
 
-    location = /sub/{sub_tok}/clash.yaml {{
-        default_type text/yaml;
-        charset utf-8;
-        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
-        add_header Content-Disposition "attachment; filename={brand}.yaml" always;
-        add_header X-Kuroshio-ISP $resolved_isp always;
-        try_files /sub/{sub_tok}/clash-$resolved_isp.yaml /sub/{sub_tok}/clash.yaml =404;
+{sub_locations}
+
+    location = {con['base_path']} {{
+        return 301 {con['base_path']}/;
     }}
 
-    location = /sub/{sub_tok}/nodes.txt {{
-        default_type text/plain;
-        charset utf-8;
-        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
-        add_header X-Kuroshio-ISP $resolved_isp always;
-        try_files /sub/{sub_tok}/nodes-$resolved_isp.txt /sub/{sub_tok}/nodes.txt =404;
-    }}
-
-    location ^~ {con['base_path']} {{
+    location ^~ {con['base_path']}/ {{
         proxy_pass http://kuroshio_console;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Trusted-Client-IP $trusted_sub_client_ip;
-        proxy_set_header X-Kuroshio-ISP $resolved_isp;
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
         proxy_read_timeout 60s;
     }}
 
-    location / {{ try_files $uri $uri/ /index.html; }}
+    location = / {{ try_files /index.html =404; }}
+    location = /robots.txt {{ try_files /robots.txt =404; }}
+    location / {{ return 404; }}
 }}
-
-{chr(10).join(probe_servers)}
 """
 
 
@@ -494,9 +686,11 @@ def render_landing_nftables(cfg: Dict[str, Any]) -> str:
         rid = r["id"]
         counters.append(f"    counter {rid}_rx {{}}")
         if r.get("public_ipv4"):
-            counter_rules.append(f"        ip saddr {r['public_ipv4']} counter name {rid}_rx")
+            counter_rules.append(f'        ip saddr {r["public_ipv4"]} tcp dport 443 counter name "{rid}_rx"')
+            counter_rules.append(f'        ip saddr {r["public_ipv4"]} udp dport 443 counter name "{rid}_rx"')
         if r.get("public_ipv6"):
-            counter_rules.append(f"        ip6 saddr {r['public_ipv6']} counter name {rid}_rx")
+            counter_rules.append(f'        ip6 saddr {r["public_ipv6"]} tcp dport 443 counter name "{rid}_rx"')
+            counter_rules.append(f'        ip6 saddr {r["public_ipv6"]} udp dport 443 counter name "{rid}_rx"')
 
     counters_block = "\n".join(counters)
     counter_rules_block = "\n".join(counter_rules)
@@ -516,13 +710,14 @@ table inet filter {{
     chain input {{
         type filter hook input priority 0; policy drop;
         iifname "lo" accept
+{counter_rules_block}
+        udp dport 443 @th,72,32 0x1a2a3a4a accept
+        ip saddr @throttled_relay_udp_v4 udp dport 443 reject with icmpx type port-unreachable
+        ip6 saddr @throttled_relay_udp_v6 udp dport 443 reject with icmpx type port-unreachable
         ct state established,related accept
         ct state invalid drop
         ip protocol icmp accept
         ip6 nexthdr ipv6-icmp accept
-        ip saddr @throttled_relay_udp_v4 udp dport 443 drop
-        ip6 saddr @throttled_relay_udp_v6 udp dport 443 drop
-{counter_rules_block}
         tcp dport {ssh_port} accept
         tcp dport 443 accept
         udp dport 443 accept
@@ -1035,6 +1230,16 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - MATCH,🚀 节点选择",
     ])
 
+    hedge_port = int((cfg.get("client") or {}).get("hedged_escape_port", 7895))
+    listeners_block = ""
+    if hedge_port > 0:
+        listeners_block = f"""listeners:
+  - name: kuroshio-ai-hedge
+    type: mixed
+    port: {hedge_port}
+    listen: 127.0.0.1
+    proxy: "🛡️ AI 异构逃生专组"
+"""
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
 # Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}
 # Mode: {'Multi-Relay Pool (' + str(len(cfg['relays'])) + ' relays)' if has_relays else 'Single Landing Node'}
@@ -1050,7 +1255,7 @@ keep-alive-interval: 10
 geodata-loader: memconservative
 quic-go-disable-ecn: true
 quic-go-disable-gso: true
-
+{listeners_block}
 dns:
   enable: true
   ipv6: false
@@ -1059,6 +1264,12 @@ dns:
   respect-rules: true
   follow-rule: true
   direct-nameserver-follow-policy: true
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
   direct-nameserver:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
@@ -1084,18 +1295,21 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
     primary_remote = f"[{land_v6}]:443" if (land_v6 and not is_nat_bridge and relay.get("public_ipv6")) else f"{land['public_ipv4']}:443"
 
     # 1. realm config (pure TCP zero-copy relay)
+    listen_bind = "[::]" if relay.get("public_ipv6") else "0.0.0.0"
     realm_cfg = {
-        "log": {"level": "warn", "output": "stderr"},
+        "log": {"level": "warn"},
         "network": {
             "no_tcp": False,
             "use_udp": False,
             "zero_copy": True,
+            "fast_open": True,
             "tcp_timeout": 3,
             "tcp_keepalive": 15,
+            "tcp_keepalive_probe": 3,
         },
         "endpoints": [
-            {"listen": "0.0.0.0:443", "remote": primary_remote},
-            {"listen": f"0.0.0.0:{relay['backup_v4_port']}", "remote": f"{land['public_ipv4']}:443"},
+            {"listen": f"{listen_bind}:443", "remote": primary_remote},
+            {"listen": f"{listen_bind}:{relay['backup_v4_port']}", "remote": f"{land['public_ipv4']}:443"},
         ],
     }
     _write_json(out_dir / "etc/kuroshio-relay/realm.json", realm_cfg)
@@ -1267,7 +1481,56 @@ table inet filter {{
 {nat_block}""")
 
 
-    # 5. systemd unit for loopback relay probe & NIC counter agent
+    # 5. systemd units for relay Realm, sing-box, and loopback probe agent
+    _write_text(out_dir / "etc/systemd/system/kuroshio-relay.service", """[Unit]
+Description=Kuroshio Pure-TCP Zero-Copy Relay (Realm)
+Wants=network-online.target nftables.service
+After=network-online.target nftables.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/local/bin/realm -c /etc/kuroshio-relay/realm.json
+Restart=always
+RestartSec=2s
+OOMScoreAdjust=-900
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
+""")
+    _write_text(out_dir / "etc/systemd/system/kuroshio-singbox.service", """[Unit]
+Description=Kuroshio Relay sing-box Direct Exit & Bridge
+Wants=network-online.target nftables.service
+After=network-online.target nftables.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+Restart=always
+RestartSec=2s
+OOMScoreAdjust=-700
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+""")
     _write_text(out_dir / "etc/systemd/system/kuroshio-relay-probe.service", """[Unit]
 Description=Kuroshio Relay Loopback Probe & NIC Counter Agent
 After=network.target
@@ -1335,6 +1598,7 @@ def render_all(cfg: Dict[str, Any], out_root: Path) -> Dict[str, Any]:
     _write_json(landing_dir / "etc/sing-box/config.json", render_landing_singbox_config(cfg))
     _write_text(landing_dir / "etc/sing-box/clash-template.yaml", render_clash_template(cfg))
     _write_text(landing_dir / "etc/nginx/conf.d/kuroshio-landing.conf", render_landing_nginx_conf(cfg))
+    _write_text(landing_dir / "etc/nginx/snippets/china-isp-geo.conf", render_default_isp_geo_snippet())
     _write_text(landing_dir / "etc/nftables.conf", render_landing_nftables(cfg))
 
     # Sysctl turbo & hardening

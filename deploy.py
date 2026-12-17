@@ -116,10 +116,22 @@ def sync_cloudflare_dns(cfg: Dict[str, Any], dry_run: bool = False) -> None:
         zone_id = zones[0]["id"]
         cf["zone_id"] = zone_id
 
+    relay_v4_map = {str(r["public_ipv4"]): r for r in cfg["relays"] if r.get("public_ipv4")}
+    active_floating_relay = None
     for rtype, rname, content, proxied in records:
         if not content:
             continue
         existing = _cf_api_request(cf, "GET", f"/zones/{zone_id}/dns_records?type={rtype}&name={rname}").get("result") or []
+        if rtype == "A" and rname == dom.get("relay_floating_fqdn") and existing:
+            cur_ip = str(existing[0].get("content") or "")
+            if cur_ip in relay_v4_map:
+                active_floating_relay = relay_v4_map[cur_ip]
+                print(f"[CF] 保留浮动入口 {rname} -> {cur_ip} (当前活跃节点 {active_floating_relay['id']}，由 watchdog 托管)")
+                continue
+        if rtype == "AAAA" and rname == dom.get("relay_floating_v6_fqdn") and active_floating_relay is not None:
+            if not active_floating_relay.get("public_ipv6"):
+                print(f"[CF] 跳过 {rname} AAAA 写入（当前活跃节点 {active_floating_relay['id']} 为纯 IPv4）")
+                continue
         body = {"type": rtype, "name": rname, "content": content, "ttl": 60 if not proxied else 1, "proxied": proxied}
         if existing:
             _cf_api_request(cf, "PUT", f"/zones/{zone_id}/dns_records/{existing[0]['id']}", body)
@@ -258,6 +270,16 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         if fp.exists():
             _scp_file(node, fp, f"/{rel}")
 
+    # Only upload fallback china-isp-geo.conf when missing on remote (preserves full CIDR tables)
+    geo_fp = lroot / "etc/nginx/snippets/china-isp-geo.conf"
+    if geo_fp.exists():
+        has_geo = subprocess.run(
+            _ssh_base_args(node) + ["test -f /etc/nginx/snippets/china-isp-geo.conf"],
+            check=False,
+        ).returncode == 0
+        if not has_geo:
+            _scp_file(node, geo_fp, "/etc/nginx/snippets/china-isp-geo.conf")
+
     for optional in [
         "etc/unbound/unbound.conf.d/99-kuroshio.conf",
         "etc/systemd/system/relay-watchdog.service",
@@ -294,14 +316,27 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             f"或从 https://github.com/ZiPengWei/kuroshio/releases/latest 下载 kuroshio-console-linux-{arch} 放置于仓库根目录。"
         )
 
+    sub_tok = sec["sub_token"]
     subprocess.run(
         _ssh_base_args(node) + [
             "chmod 0755 /usr/local/bin/*.py /usr/local/bin/reload-certs.sh 2>/dev/null || true; "
-            "sysctl --system >/dev/null && systemctl daemon-reload && "
+            f"mkdir -p /var/www/kuroshio-site/sub/{shlex.quote(sub_tok)}; "
+            "test -f /var/www/kuroshio-site/index.html || printf '<!doctype html><title>OK</title>\\n' > /var/www/kuroshio-site/index.html; "
+            "test -f /var/www/kuroshio-site/robots.txt || printf 'User-agent: *\\nDisallow: /\\n' > /var/www/kuroshio-site/robots.txt; "
+            "sysctl --system >/dev/null && "
+            "(! command -v sing-box >/dev/null 2>&1 || sing-box check -c /etc/sing-box/config.json) && "
+            "(! command -v nft >/dev/null 2>&1 || nft -c -f /etc/nftables.conf) && "
+            "(! command -v nginx >/dev/null 2>&1 || nginx -t) && "
+            "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
+            "systemctl daemon-reload && "
+            "(systemctl list-unit-files unbound.service --no-legend 2>/dev/null | grep -q . && systemctl restart unbound || true) && "
+            "(systemctl list-unit-files sing-box.service --no-legend 2>/dev/null | grep -q . && systemctl restart sing-box || true) && "
+            "(systemctl list-unit-files nginx.service --no-legend 2>/dev/null | grep -q . && systemctl reload-or-restart nginx || true) && "
             "systemctl enable --now update-cf-sub.timer && "
             "(test -f /etc/systemd/system/relay-watchdog.timer && systemctl enable --now relay-watchdog.timer || true) && "
             "(test -f /etc/systemd/system/anti-cn-guard.timer && systemctl enable --now anti-cn-guard.timer || true) && "
-            "(test -x /usr/local/bin/kuroshio-console && systemctl enable --now kuroshio-console.service || true)"
+            "(test -x /usr/local/bin/kuroshio-console && systemctl enable kuroshio-console.service && systemctl restart kuroshio-console.service || true) && "
+            f"(test -f /var/www/kuroshio-site/sub/{shlex.quote(sub_tok)}/clash.yaml || /usr/bin/python3 /usr/local/bin/update-cf-sub.py || true)"
         ],
         check=True,
     )
@@ -329,11 +364,35 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
         text=True,
         check=True,
     )
+    if relay.get("network_mode") == "ipv4_nat_bridge":
+        has_cert = subprocess.run(
+            _ssh_base_args(relay) + ["test -f /etc/sing-box/cert/landing-fullchain.pem && test -f /etc/sing-box/cert/landing-privkey.pem"],
+            check=False,
+        ).returncode == 0
+        if not has_cert:
+            copied_local = subprocess.run(
+                _ssh_base_args(relay) + [
+                    "test -f /etc/sing-box/cert-jp/fullchain.pem && test -f /etc/sing-box/cert-jp/privkey.pem && "
+                    "cp /etc/sing-box/cert-jp/fullchain.pem /etc/sing-box/cert/landing-fullchain.pem && "
+                    "cp /etc/sing-box/cert-jp/privkey.pem /etc/sing-box/cert/landing-privkey.pem && "
+                    "chmod 0644 /etc/sing-box/cert/landing-fullchain.pem && chmod 0640 /etc/sing-box/cert/landing-privkey.pem"
+                ],
+                check=False,
+            ).returncode == 0
+            if not copied_local:
+                fc = subprocess.run(_ssh_base_args(cfg["landing"]) + ["cat /etc/sing-box/cert/fullchain.pem"], capture_output=True, check=True).stdout
+                pk = subprocess.run(_ssh_base_args(cfg["landing"]) + ["cat /etc/sing-box/cert/privkey.pem"], capture_output=True, check=True).stdout
+                subprocess.run(_ssh_base_args(relay) + ["umask 033 && cat > /etc/sing-box/cert/landing-fullchain.pem && chmod 0644 /etc/sing-box/cert/landing-fullchain.pem"], input=fc, check=True)
+                subprocess.run(_ssh_base_args(relay) + ["umask 077 && cat > /etc/sing-box/cert/landing-privkey.pem && chmod 0640 /etc/sing-box/cert/landing-privkey.pem"], input=pk, check=True)
+                print(f"  [CERT] 已将落地机 TLS 证书同步至 {rid}:/etc/sing-box/cert/landing-*.pem")
+
     for rel in [
         "etc/kuroshio-relay/realm.json",
         "etc/sing-box/config.json",
         "etc/nginx/conf.d/relay-local.conf",
         "etc/nftables.conf",
+        "etc/systemd/system/kuroshio-relay.service",
+        "etc/systemd/system/kuroshio-singbox.service",
         "etc/systemd/system/kuroshio-relay-probe.service",
     ]:
         _scp_file(relay, rroot / rel, f"/{rel}")
@@ -341,8 +400,17 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
     subprocess.run(
         _ssh_base_args(relay) + [
             "chmod 0755 /usr/local/bin/kuroshio-relay-probe.py && "
-            "systemctl daemon-reload && systemctl enable --now kuroshio-relay-probe.service && "
-            "nginx -t && systemctl reload nginx"
+            "test -x /usr/local/bin/realm || (test -x /usr/bin/realm && ln -sf /usr/bin/realm /usr/local/bin/realm || true); "
+            "test -f /var/www/kuroshio-relay/index.html || printf '<!doctype html><title>OK</title>\\n' > /var/www/kuroshio-relay/index.html; "
+            "test -f /var/www/kuroshio-relay/robots.txt || printf 'User-agent: *\\nDisallow: /\\n' > /var/www/kuroshio-relay/robots.txt; "
+            "(! command -v sing-box >/dev/null 2>&1 || sing-box check -c /etc/sing-box/config.json) && "
+            "(! command -v nft >/dev/null 2>&1 || nft -c -f /etc/nftables.conf) && "
+            "nginx -t && "
+            "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
+            "systemctl daemon-reload && "
+            "systemctl enable kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
+            "systemctl restart kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
+            "systemctl reload-or-restart nginx"
         ],
         check=True,
     )
@@ -426,10 +494,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "free -h | awk 'NR==2 {printf \"  memory : %s / %s (avail %s)\\n\", $3, $2, $7}'; "
         "df -h / | awk 'NR==2 {printf \"  disk / : %s / %s (%s)\\n\", $3, $2, $5}'; "
         "echo \"  failed : $(systemctl --failed --no-legend --plain | wc -l)\"; "
-        "for s in sing-box nginx unbound nftables fail2ban kuroshio-console kuroshio-relay-probe; do "
+        "for s in sing-box nginx unbound nftables fail2ban kuroshio-console kuroshio-relay kuroshio-singbox kuroshio-relay-probe; do "
         "  systemctl list-unit-files \"${s}.service\" --no-legend 2>/dev/null | grep -q . && "
         "  printf \"  %-22s : %s\\n\" \"$s\" \"$(systemctl is-active \"$s\" 2>/dev/null || echo inactive)\"; "
-        "done"
+        "done; true"
     )
     for role, node in nodes:
         print(f"\n=== [{role}] {node['label']} ({node['ssh_host']}) ===")
