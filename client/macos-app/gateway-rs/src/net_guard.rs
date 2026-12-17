@@ -35,6 +35,7 @@ const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 const BULK_LEARN_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 const BULK_LEARN_TTL_SEC: f64 = 7.0 * 86400.0;
 const BULK_POLL_INTERVAL_SEC: Duration = Duration::from_secs(5);
+static LAST_SMART_PORT: AtomicU16 = AtomicU16::new(7898);
 
 const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
     "google.com",
@@ -683,6 +684,8 @@ pub async fn export_gui_proxy_env(state: &Arc<AppState>) -> bool {
         );
     }
     let gemini_ok = ensure_gemini_app_zero_tun_prefs(&state.log);
+    LAST_SMART_PORT.store(state.cfg.smart_port, Ordering::Relaxed);
+    ensure_macos_system_proxy(state).await;
     {
         let mut g = state.guard.inner.lock();
         g.env_exported = ok;
@@ -692,8 +695,258 @@ pub async fn export_gui_proxy_env(state: &Arc<AppState>) -> bool {
     ok
 }
 
+fn is_loopback_proxy_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h.is_empty() || h == "127.0.0.1" || h == "localhost"
+}
+
+fn parse_scutil_proxy_map(txt: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for ln in txt.lines() {
+        let s = ln.trim();
+        if let Some((k, v)) = s.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() && !val.starts_with('<') {
+                map.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    map
+}
+
+async fn read_scutil_proxy() -> HashMap<String, String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("/usr/sbin/scutil")
+            .arg("--proxy")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    match out {
+        Ok(Ok(o)) => parse_scutil_proxy_map(&String::from_utf8_lossy(&o.stdout)),
+        _ => HashMap::new(),
+    }
+}
+
+async fn run_networksetup(args: &[String]) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            Command::new("/usr/sbin/networksetup")
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await,
+        Ok(Ok(st)) if st.success()
+    )
+}
+
+async fn resolve_active_network_service() -> Option<String> {
+    let ns = query_network_state().await;
+    if !ns.service_name.trim().is_empty() && ns.service_name != ns.iface {
+        return Some(ns.service_name.trim().to_string());
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("/usr/sbin/networksetup")
+            .arg("-listallnetworkservices")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(o)) = out else {
+        return (!ns.service_name.trim().is_empty()).then(|| ns.service_name.trim().to_string());
+    };
+    let txt = String::from_utf8_lossy(&o.stdout);
+    let services: Vec<String> = txt
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('*'))
+        .map(str::to_string)
+        .collect();
+    if !ns.service_name.trim().is_empty() && services.iter().any(|s| s == ns.service_name.trim()) {
+        return Some(ns.service_name.trim().to_string());
+    }
+    services.into_iter().next()
+}
+
+pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
+    if state.cfg.no_gui_env {
+        return;
+    }
+    let smart_port = state.cfg.smart_port;
+    if smart_port == 0 {
+        return;
+    }
+    let mut ready = false;
+    for _ in 0..8 {
+        if is_tcp_port_open("127.0.0.1", smart_port, 150).await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    if !ready {
+        return;
+    }
+    let pm = read_scutil_proxy().await;
+    let http_en = pm.get("HTTPEnable").map(|s| s.as_str()) == Some("1");
+    let https_en = pm.get("HTTPSEnable").map(|s| s.as_str()) == Some("1");
+    let socks_en = pm.get("SOCKSEnable").map(|s| s.as_str()) == Some("1");
+    // Respect user turning macOS System Proxy completely off
+    if !http_en && !https_en && !socks_en {
+        return;
+    }
+    let http_host = pm.get("HTTPProxy").map(|s| s.as_str()).unwrap_or("");
+    let https_host = pm.get("HTTPSProxy").map(|s| s.as_str()).unwrap_or("");
+    let socks_host = pm.get("SOCKSProxy").map(|s| s.as_str()).unwrap_or("");
+    let http_port = pm.get("HTTPPort").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let https_port = pm.get("HTTPSPort").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let socks_port = pm.get("SOCKSPort").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+
+    if (http_en && !is_loopback_proxy_host(http_host))
+        || (https_en && !is_loopback_proxy_host(https_host))
+        || (socks_en && !is_loopback_proxy_host(socks_host))
+    {
+        return;
+    }
+    let upstreams = &state.cfg.client.upstream_ports;
+    let is_managed_port = |p: u16| p == smart_port || upstreams.contains(&p);
+    let any_upstream = (http_en && upstreams.contains(&http_port))
+        || (https_en && upstreams.contains(&https_port))
+        || (socks_en && upstreams.contains(&socks_port));
+    let all_managed = (!http_en || is_managed_port(http_port))
+        && (!https_en || is_managed_port(https_port))
+        && (!socks_en || is_managed_port(socks_port));
+    if !any_upstream || !all_managed {
+        return;
+    }
+    let Some(service) = resolve_active_network_service().await else {
+        return;
+    };
+
+    // Merge base_domain & extra_no_proxy into macOS bypass domains to avoid loops
+    let mut required_bypass: Vec<String> = Vec::new();
+    let base = state.cfg.client.base_domain.trim().trim_start_matches('.');
+    if !base.is_empty() {
+        required_bypass.push(format!("*.{}", base));
+        required_bypass.push(base.to_string());
+    }
+    for raw in &state.cfg.client.extra_no_proxy {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(stripped) = s.strip_prefix('.') {
+            required_bypass.push(format!("*.{}", stripped));
+        } else {
+            required_bypass.push(s.to_string());
+        }
+    }
+    if !required_bypass.is_empty() {
+        if let Ok(Ok(o)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new("/usr/sbin/networksetup")
+                .args(["-getproxybypassdomains", &service])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await
+        {
+            let mut cur: Vec<String> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("There aren't any"))
+                .map(str::to_string)
+                .collect();
+            let mut changed = false;
+            for req in &required_bypass {
+                if !cur.iter().any(|c| c.eq_ignore_ascii_case(req)) {
+                    cur.push(req.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut args = vec!["-setproxybypassdomains".to_string(), service.clone()];
+                args.extend(cur);
+                let _ = run_networksetup(&args).await;
+            }
+        }
+    }
+
+    let port_s = smart_port.to_string();
+    let mut ok = true;
+    ok &= run_networksetup(&["-setwebproxy".into(), service.clone(), "127.0.0.1".into(), port_s.clone()]).await;
+    ok &= run_networksetup(&["-setwebproxystate".into(), service.clone(), "on".into()]).await;
+    ok &= run_networksetup(&["-setsecurewebproxy".into(), service.clone(), "127.0.0.1".into(), port_s.clone()]).await;
+    ok &= run_networksetup(&["-setsecurewebproxystate".into(), service.clone(), "on".into()]).await;
+    ok &= run_networksetup(&["-setsocksfirewallproxy".into(), service.clone(), "127.0.0.1".into(), port_s.clone()]).await;
+    ok &= run_networksetup(&["-setsocksfirewallproxystate".into(), service.clone(), "on".into()]).await;
+    if ok {
+        state.log.info(
+            "net_guard",
+            format!(
+                "Steered macOS System Proxy ({}) to 127.0.0.1:{} (Hedged Dialing active)",
+                service, smart_port
+            ),
+        );
+    } else {
+        state.log.warn(
+            "net_guard",
+            format!(
+                "Failed steering macOS System Proxy ({}) to 127.0.0.1:{}",
+                service, smart_port
+            ),
+        );
+    }
+}
+
 pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<LogHub>) {
     let mihomo_open = is_tcp_port_open("127.0.0.1", fallback_port, 250).await;
+    let smart_port = LAST_SMART_PORT.load(Ordering::Relaxed);
+    let pm = read_scutil_proxy().await;
+    let on_smart = (pm.get("HTTPEnable").map(|s| s.as_str()) == Some("1")
+        && pm.get("HTTPPort").and_then(|s| s.parse::<u16>().ok()) == Some(smart_port))
+        || (pm.get("HTTPSEnable").map(|s| s.as_str()) == Some("1")
+            && pm.get("HTTPSPort").and_then(|s| s.parse::<u16>().ok()) == Some(smart_port))
+        || (pm.get("SOCKSEnable").map(|s| s.as_str()) == Some("1")
+            && pm.get("SOCKSPort").and_then(|s| s.parse::<u16>().ok()) == Some(smart_port));
+    if on_smart {
+        if let Some(service) = resolve_active_network_service().await {
+            if mihomo_open {
+                let fp = fallback_port.to_string();
+                let _ = run_networksetup(&["-setwebproxy".into(), service.clone(), "127.0.0.1".into(), fp.clone()]).await;
+                let _ = run_networksetup(&["-setsecurewebproxy".into(), service.clone(), "127.0.0.1".into(), fp.clone()]).await;
+                let _ = run_networksetup(&["-setsocksfirewallproxy".into(), service.clone(), "127.0.0.1".into(), fp]).await;
+                log.info(
+                    "net_guard",
+                    format!(
+                        "Shutdown cleanup: stepped macOS System Proxy ({}) back to 127.0.0.1:{}",
+                        service, fallback_port
+                    ),
+                );
+            } else {
+                let _ = run_networksetup(&["-setwebproxystate".into(), service.clone(), "off".into()]).await;
+                let _ = run_networksetup(&["-setsecurewebproxystate".into(), service.clone(), "off".into()]).await;
+                let _ = run_networksetup(&["-setsocksfirewallproxystate".into(), service.clone(), "off".into()]).await;
+                log.info(
+                    "net_guard",
+                    format!(
+                        "Shutdown cleanup: disabled macOS System Proxy ({}) because 127.0.0.1:{} is closed",
+                        service, fallback_port
+                    ),
+                );
+            }
+        }
+    }
     if mihomo_open {
         let fallback_url = format!("http://127.0.0.1:{}", fallback_port);
         for &k in PROXY_ENV_KEYS {
@@ -1514,7 +1767,7 @@ async fn probe_single_cf_ip(
         || first_line.contains(" 204 ")
         || first_line.contains(" 404 ")
         || first_line.contains(" 405 ");
-    if !status_ok || rtt_ms <= 0.0 || rtt_ms >= 5000.0 {
+    if !status_ok || rtt_ms <= 0.0 || rtt_ms >= 1500.0 {
         return None;
     }
     Some((ip, rtt_ms))
@@ -1677,6 +1930,35 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         candidates.push(direct_alt);
     }
 
+    if force_telemetry {
+        let isp_hint = load_isp_state()
+            .get("last_isp")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        if probe_and_report_cf_telemetry(state, &isp_hint, &sub_url).await {
+            let mut st_pre = load_isp_state();
+            if let Some(obj) = st_pre.as_object_mut() {
+                if !obj
+                    .get("last_telemetry_ts_by_isp")
+                    .map(|v| v.is_object())
+                    .unwrap_or(false)
+                {
+                    obj.insert("last_telemetry_ts_by_isp".to_string(), json!({}));
+                }
+                if let Some(tm) = obj
+                    .get_mut("last_telemetry_ts_by_isp")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    tm.insert(isp_hint, json!(unix_now_secs()));
+                }
+            }
+            save_isp_state(&st_pre);
+        }
+    }
+
     let mut fetched: Option<(String, String)> = None;
     for cand in &candidates {
         match curl_direct_http(
@@ -1822,7 +2104,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         g.last_sync_at = Local::now().format("%H:%M:%S").to_string();
     }
 
-    if should_probe {
+    if should_probe && !force_telemetry {
         if probe_and_report_cf_telemetry(state, &detected_isp, &sub_url).await {
             if let Some(tm) = isp_state
                 .get_mut("last_telemetry_ts_by_isp")
@@ -1914,6 +2196,7 @@ pub async fn run(state: Arc<AppState>) {
                         if *rx.borrow() { break; }
                     }
                     _ = ticker.tick() => {
+                        ensure_macos_system_proxy(&st).await;
                         ensure_hedge_listener_alive(&st).await;
                         ensure_gemini_app_zero_tun_prefs(&st.log);
                         if last_isp_sync.elapsed() >= PERIODIC_ISP_SYNC_SEC {

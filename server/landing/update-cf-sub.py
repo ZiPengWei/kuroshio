@@ -9,6 +9,7 @@ Publishes 8 atomic files under paths.sub_dir:
 """
 
 import base64
+import concurrent.futures
 import fcntl
 import json
 import os
@@ -71,6 +72,31 @@ def probe_cf_edge_ip(ip: str, edge_fqdn: str, ws_path: str, timeout: float = 3.0
 def prefix_16(ip: str) -> str:
     parts = ip.split(".")
     return ".".join(parts[:2]) if len(parts) == 4 else ip
+
+
+UNVERIFIED_SEED_PENALTY_MS = 1000.0
+
+
+def score_cf_candidates(
+    candidates: List[str],
+    probe_cache: Dict[str, Tuple[bool, float]],
+    client_rtt: Dict[str, float],
+) -> List[Tuple[str, float]]:
+    """Rank reachable Cloudflare IPs, always preferring client-verified latency over origin-only seeds."""
+    has_client = bool(client_rtt)
+    scored: List[Tuple[str, float]] = []
+    for ip in list(dict.fromkeys(list(client_rtt.keys()) + list(candidates))):
+        ok, origin_rtt = probe_cache.get(ip, (False, 9999.0))
+        if not ok:
+            continue
+        if ip in client_rtt:
+            score = float(client_rtt[ip])
+        elif has_client:
+            score = UNVERIFIED_SEED_PENALTY_MS + float(origin_rtt)
+        else:
+            score = float(origin_rtt)
+        scored.append((ip, score))
+    return scored
 
 
 def pick_4_diverse_slots(scored: List[Tuple[str, float]], fallback_seeds: List[str]) -> List[Dict[str, Any]]:
@@ -362,8 +388,13 @@ def main() -> int:
                     all_candidates.add(str(rec["ip"]))
 
     probe_cache: Dict[str, Tuple[bool, float]] = {}
-    for ip in sorted(all_candidates):
-        probe_cache[ip] = probe_cf_edge_ip(ip, dom["edge_fqdn"], sec["ws_path"])
+    cand_list = sorted(all_candidates)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for ip, res in zip(
+            cand_list,
+            ex.map(lambda item: probe_cf_edge_ip(item, dom["edge_fqdn"], sec["ws_path"]), cand_list),
+        ):
+            probe_cache[ip] = res
 
     active_relay, relay_mode = resolve_active_relay(rt, state_dir)
     flag_l, r_flag, resolved_colo = _resolve_runtime_geo(state_dir, rt, active_relay)
@@ -378,22 +409,24 @@ def main() -> int:
         relay_mode,
     )
 
-    by_isp_slots: Dict[str, List[Dict[str, Any]]] = {}
-    for isp in ("default", "ct", "cmcc", "cu"):
-        scored: List[Tuple[str, float]] = []
-        # Blend client-reported latency if fresh
-        bucket = (telemetry.get("by_isp") or {}).get(isp) or {}
-        client_rtt: Dict[str, float] = {}
+    fresh_by_isp: Dict[str, Dict[str, float]] = {}
+    merged_all_client_rtt: Dict[str, float] = {}
+    for isp_key, bucket in (telemetry.get("by_isp") or {}).items():
         if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
+            cmap: Dict[str, float] = {}
             for rec in bucket.get("samples") or []:
                 if isinstance(rec, dict) and rec.get("ip") and float(rec.get("rtt_ms", 0)) > 0:
-                    client_rtt[str(rec["ip"])] = float(rec["rtt_ms"])
+                    ip_s = str(rec["ip"])
+                    rtt_v = float(rec["rtt_ms"])
+                    cmap[ip_s] = min(cmap.get(ip_s, rtt_v), rtt_v)
+                    merged_all_client_rtt[ip_s] = min(merged_all_client_rtt.get(ip_s, rtt_v), rtt_v)
+            if cmap:
+                fresh_by_isp[str(isp_key).lower()] = cmap
 
-        for ip in list(dict.fromkeys(list(client_rtt.keys()) + isp_seeds[isp])):
-            ok, origin_rtt = probe_cache.get(ip, (False, 9999.0))
-            if ok:
-                score = client_rtt[ip] if ip in client_rtt else origin_rtt
-                scored.append((ip, score))
+    by_isp_slots: Dict[str, List[Dict[str, Any]]] = {}
+    for isp in ("default", "ct", "cmcc", "cu"):
+        client_rtt = fresh_by_isp.get(isp) or merged_all_client_rtt
+        scored = score_cf_candidates(isp_seeds[isp], probe_cache, client_rtt)
 
         slots = pick_4_diverse_slots(scored, isp_seeds[isp] or isp_seeds["default"])
         by_isp_slots[isp] = slots

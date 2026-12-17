@@ -397,6 +397,18 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
     ]:
         _scp_file(relay, rroot / rel, f"/{rel}")
     _scp_file(relay, REPO_ROOT / "server/relay/kuroshio-relay-probe.py", "/usr/local/bin/kuroshio-relay-probe.py")
+    is_nat_bridge = relay.get("network_mode") == "ipv4_nat_bridge"
+    if is_nat_bridge:
+        svc_cmd = (
+            "systemctl disable --now kuroshio-relay.service 2>/dev/null || true; "
+            "systemctl enable kuroshio-singbox.service kuroshio-relay-probe.service && "
+            "systemctl restart kuroshio-singbox.service kuroshio-relay-probe.service && "
+        )
+    else:
+        svc_cmd = (
+            "systemctl enable kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
+            "systemctl restart kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
+        )
     subprocess.run(
         _ssh_base_args(relay) + [
             "chmod 0755 /usr/local/bin/kuroshio-relay-probe.py && "
@@ -408,9 +420,8 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
             "nginx -t && "
             "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
             "systemctl daemon-reload && "
-            "systemctl enable kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
-            "systemctl restart kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
-            "systemctl reload-or-restart nginx"
+            + svc_cmd
+            + "systemctl reload-or-restart nginx"
         ],
         check=True,
     )

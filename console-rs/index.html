@@ -1554,6 +1554,9 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
       } else if (r.throttled) {
         dotCls = "warn"; pillCls = "warn"; cardCls = " is-throttled";
         stTxt = r.quota_cycle === "daily" ? "限速待日刷" : (r.quota_cycle === "unlimited" ? "带宽受限" : "限速待月刷");
+      } else if (r.high_loss) {
+        dotCls = "warn"; pillCls = "warn"; cardCls = " is-throttled";
+        stTxt = "跨海高丢包退让";
       } else if (isAct) {
         dotCls = "ok"; pillCls = "ok"; stTxt = "主力承载中"; cardCls = " is-active";
       }
@@ -1571,9 +1574,12 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
         : "";
       const bwTip = "最近测速 " + checkedAt + thrTip + (r.bw_detail ? (" · " + r.bw_detail) : "");
 
-      const linkTxt = r.icmp_v6_ms != null
+      const baseLinkTxt = r.icmp_v6_ms != null
         ? ("v6 " + Number(r.icmp_v6_ms).toFixed(1) + "ms / v4 " + (r.icmp_v4_ms != null ? (Number(r.icmp_v4_ms).toFixed(1) + "ms") : "-"))
         : (r.icmp_v4_ms != null ? ("纯IPv4 " + Number(r.icmp_v4_ms).toFixed(1) + "ms") : ("TCP " + Number(r.rtt_ms || 0).toFixed(1) + "ms"));
+      const showLossPct = r.effective_loss_pct != null ? r.effective_loss_pct : r.loss_v4_pct;
+      const linkTxt = (r.high_loss && showLossPct != null) ? (baseLinkTxt + " (" + Number(showLossPct).toFixed(0) + "%丢包)") : baseLinkTxt;
+      const linkCls = r.high_loss ? " warn" : "";
       const linkTipParts = [];
       if (r.rtt_443_ms != null) linkTipParts.push("TCP :443 " + Number(r.rtt_443_ms).toFixed(1) + "ms");
       if (r.rtt_dir_ms != null) linkTipParts.push("直出 " + Number(r.rtt_dir_ms).toFixed(1) + "ms");
@@ -1608,7 +1614,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
         + '<div class="relay-metrics-grid">'
         + '<div class="relay-metric-cell"><div class="relay-metric-k">入口域名</div><div class="relay-metric-v mono" title="' + esc(r.host || r.ipv4 || "-") + '">' + esc(r.host || r.ipv4 || "-") + '</div></div>'
         + '<div class="relay-metric-cell"><div class="relay-metric-k">省流探针</div><div class="relay-metric-v mono' + bwCls + '" title="' + esc(bwTip) + '">' + esc(bwTxt) + '</div></div>'
-        + '<div class="relay-metric-cell"><div class="relay-metric-k">跨海链路</div><div class="relay-metric-v mono" title="' + esc(linkTip) + '">' + esc(linkTxt) + '</div></div>'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">跨海链路</div><div class="relay-metric-v mono' + linkCls + '" title="' + esc(linkTip) + '">' + esc(linkTxt) + '</div></div>'
         + '</div>'
         + '<div class="relay-mini-row">'
         + '<span class="relay-mini-spark" title="' + esc(bwTip) + '"><span>24h 探针趋势</span>' + miniSvg + '</span>'

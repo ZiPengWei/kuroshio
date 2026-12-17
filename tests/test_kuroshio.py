@@ -77,6 +77,8 @@ class TestTomlCompatAndSchema(unittest.TestCase):
             self.assertEqual(summary["mode"], "multi-relay")
             self.assertEqual(len(summary["relay_ids"]), 3)
             self.assertTrue((out / "landing/etc/systemd/system/relay-watchdog.timer").is_file())
+            console_unit = (out / "landing/etc/systemd/system/kuroshio-console.service").read_text(encoding="utf-8")
+            self.assertIn("/var/www/kuroshio-site", console_unit)
             for rid in summary["relay_ids"]:
                 self.assertTrue((out / "relays" / rid / "etc/kuroshio-relay/realm.json").is_file())
                 self.assertTrue((out / "relays" / rid / "etc/nginx/conf.d/relay-local.conf").is_file())
@@ -314,6 +316,61 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertTrue((out / "relays/relay1/etc/systemd/system/kuroshio-singbox.service").is_file())
             sb = json.loads((out / "landing/etc/sing-box/config.json").read_text(encoding="utf-8"))
             self.assertTrue(any(r.get("override_port") == 9450 for r in sb["route"]["rules"]))
+
+            # Verify h2mux persistent bridge rendering for ipv4_nat_bridge (relay3) vs dual_stack_dnat (relay1)
+            land_in = next(ib for ib in sb["inbounds"] if ib["tag"] == "vless-reality-in")
+            self.assertTrue(land_in.get("multiplex", {}).get("enabled"))
+            mux_user = next(u for u in land_in["users"] if u["name"] == "kuroshio-mux")
+            self.assertNotIn("flow", mux_user)
+
+            r1_realm = json.loads((out / "relays/relay1/etc/kuroshio-relay/realm.json").read_text(encoding="utf-8"))
+            self.assertTrue(len(r1_realm["endpoints"]) >= 1)
+            r1_ng = (out / "relays/relay1/etc/nginx/conf.d/relay-local.conf").read_text(encoding="utf-8")
+            self.assertNotIn("landing-fullchain.pem", r1_ng)
+
+            r3_realm = json.loads((out / "relays/relay3/etc/kuroshio-relay/realm.json").read_text(encoding="utf-8"))
+            self.assertEqual(r3_realm["endpoints"], [])
+            r3_ng = (out / "relays/relay3/etc/nginx/conf.d/relay-local.conf").read_text(encoding="utf-8")
+            self.assertIn(f"server_name {reparsed['domains']['landing_fqdn']};", r3_ng)
+            self.assertIn("landing-fullchain.pem", r3_ng)
+            r3_sb = json.loads((out / "relays/relay3/etc/sing-box/config.json").read_text(encoding="utf-8"))
+            r3_tags = {ib["tag"]: ib for ib in r3_sb["inbounds"]}
+            self.assertIn("relay-vless-bridge-in", r3_tags)
+            self.assertEqual(r3_tags["relay-vless-bridge-in"]["listen_port"], 443)
+            self.assertIn("relay-vless-backup-bridge-in", r3_tags)
+            self.assertEqual(r3_tags["relay-vless-backup-bridge-in"]["listen_port"], 11443)
+            r3_out = next(ob for ob in r3_sb["outbounds"] if ob["tag"] == "landing-reality-out")
+            self.assertEqual(r3_out["uuid"], mux_user["uuid"])
+            self.assertNotIn("flow", r3_out)
+            self.assertEqual(r3_out["multiplex"]["protocol"], "h2mux")
+            self.assertTrue(r3_out["multiplex"]["enabled"])
+
+            # Verify high-loss circuit breaker in relay-watchdog
+            self.assertTrue(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 30.0}, "relay"))
+            self.assertFalse(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 30.0}, "ai"))
+            self.assertTrue(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 50.0}, "ai"))
+
+    def test_update_cf_sub_prefers_client_verified_ips_over_origin_seeds(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "kuroshio_update_cf_sub_score",
+            REPO_ROOT / "server/landing/update-cf-sub.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        candidates = ["172.64.229.156", "104.17.213.216", "172.66.44.10"]
+        probe_cache = {
+            "172.64.229.156": (True, 1.8),
+            "104.17.213.216": (True, 2.4),
+            "172.66.44.10": (True, 1.5),
+        }
+        client_rtt = {"104.17.213.216": 60.0}
+        scored = mod.score_cf_candidates(candidates, probe_cache, client_rtt)
+        ranked = [ip for ip, _ in sorted(scored, key=lambda x: x[1])]
+        self.assertEqual(ranked[0], "104.17.213.216")
+
 
 
 if __name__ == "__main__":

@@ -81,16 +81,16 @@ def tcp_rtt_ms(host: str, port: int, timeout: float = 3.0) -> Tuple[bool, float]
         return False, -1.0
 
 
-def icmp_probe(host: str, ipv6: bool = False) -> Tuple[Optional[float], Optional[float]]:
+def icmp_probe(host: str, ipv6: bool = False, count: int = 8) -> Tuple[Optional[float], Optional[float]]:
     if not host:
         return None, None
     flag = "-6" if ipv6 else "-4"
     try:
         res = subprocess.run(
-            ["ping", flag, "-n", "-c", "2", "-i", "0.2", "-W", "1", host],
+            ["ping", flag, "-n", "-c", str(max(1, count)), "-i", "0.1", "-W", "1", host],
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=max(5, int(count * 0.25) + 3),
         )
         txt = res.stdout + "\n" + res.stderr
         loss_pct: Optional[float] = None
@@ -359,6 +359,12 @@ def _relay_kind_blocked(relay: Dict[str, Any], st: Dict[str, Any], kind: str) ->
         return True
     if kind == "relay" and bool(relay.get("ai_exclusive", False)):
         return True
+    if bool(st.get("high_loss", False)):
+        if kind == "relay":
+            return True
+        eff = st.get("effective_loss_pct")
+        if kind == "ai" and eff is not None and float(eff) >= 45.0:
+            return True
     return False
 
 
@@ -513,8 +519,33 @@ def main() -> int:
             except Exception:
                 netstat = {}
 
-        icmp_v4_ms, loss_v4_pct = icmp_probe(r.get("ipv4") or "", ipv6=False)
-        icmp_v6_ms, loss_v6_pct = icmp_probe(r.get("ipv6") or "", ipv6=True)
+        icmp_v4_ms, loss_v4_pct = icmp_probe(r.get("ipv4") or "", ipv6=False, count=8)
+        icmp_v6_ms, loss_v6_pct = icmp_probe(r.get("ipv6") or "", ipv6=True, count=8)
+
+        loss_enter = float(r.get("loss_enter_pct", 25.0))
+        loss_exit = float(r.get("loss_exit_pct", 12.0))
+        prev_high_loss = bool(prev_r.get("high_loss", False))
+        use_v6_for_loss = bool(r.get("ipv6")) and icmp_v6_ms is not None and loss_v6_pct is not None
+        if use_v6_for_loss:
+            eff_loss = min(float(loss_v6_pct), float(loss_v4_pct) if loss_v4_pct is not None else 100.0)
+        else:
+            eff_loss = float(loss_v4_pct) if loss_v4_pct is not None else None
+        high_loss = prev_high_loss
+        if eff_loss is not None:
+            if not prev_high_loss and eff_loss >= loss_enter:
+                if egress_ok():
+                    c_host = (r.get("ipv6") if use_v6_for_loss else r.get("ipv4")) or ""
+                    _, c_loss = icmp_probe(c_host, ipv6=use_v6_for_loss, count=8)
+                    if c_loss is not None:
+                        eff_loss = round((eff_loss + float(c_loss)) / 2.0, 1)
+                        if float(c_loss) >= loss_enter:
+                            high_loss = True
+            elif prev_high_loss and eff_loss <= loss_exit:
+                c_host = (r.get("ipv6") if use_v6_for_loss else r.get("ipv4")) or ""
+                _, c_loss = icmp_probe(c_host, ipv6=use_v6_for_loss, count=8)
+                if c_loss is not None and max(eff_loss, float(c_loss)) <= loss_exit:
+                    eff_loss = round((eff_loss + float(c_loss)) / 2.0, 1)
+                    high_loss = False
 
         ok = tcp443_ok and tcp_dir_ok
 
@@ -594,6 +625,8 @@ def main() -> int:
             "quic_ok": quic_ok,
             "quic_rtt_ms": quic_rtt_ms,
             "throttled": throttled,
+            "high_loss": high_loss,
+            "effective_loss_pct": eff_loss,
             "bw_mbps": bw_mbps if bw_mbps is not None else 0.0,
             "bw_checked_at": bw_checked_at,
             "bw_detail": bw_detail,
@@ -615,8 +648,14 @@ def main() -> int:
             "netstat_ts": int(netstat.get("ts", prev_r.get("netstat_ts", 0))),
         }
 
-    # Pick highest-priority healthy & unthrottled relay
-    healthy_fast = [r for r in relays if new_relays[r["id"]]["ok"] and not new_relays[r["id"]]["throttled"]]
+    # Pick highest-priority healthy, unthrottled & low-loss relay
+    healthy_clean = [
+        r for r in relays
+        if new_relays[r["id"]]["ok"] and not new_relays[r["id"]]["throttled"] and not new_relays[r["id"]]["high_loss"]
+    ]
+    healthy_fast = healthy_clean or [
+        r for r in relays if new_relays[r["id"]]["ok"] and not new_relays[r["id"]]["throttled"]
+    ]
     healthy_any = [r for r in relays if new_relays[r["id"]]["ok"]]
     chosen = (healthy_fast or healthy_any or relays)[0]
     active_id = chosen["id"]
@@ -660,6 +699,7 @@ def main() -> int:
         "bw_mbps": active_st.get("bw_mbps"),
         "bw_checked_at": active_st.get("bw_checked_at", ""),
         "throttled": bool(active_st.get("throttled", False)),
+        "high_loss": bool(active_st.get("high_loss", False)),
         "relays": new_relays,
         "relay_order": [r["id"] for r in relays],
         "cn_isp_rtt": cn_isp_rtt,
@@ -680,7 +720,7 @@ def main() -> int:
         st = new_relays[r["id"]]
         relay_tokens.append(
             f"{r['id']}(ok={int(st['ok'])} bw={float(st['bw_mbps']):.2f} rtt={float(st['rtt_ms']):.1f} "
-            f"quic={int(st['quic_ok'])} thr={int(st['throttled'])})"
+            f"quic={int(st['quic_ok'])} thr={int(st['throttled'])} loss={st.get('effective_loss_pct') if st.get('effective_loss_pct') is not None else '-'} hl={int(st['high_loss'])})"
         )
     isp_tokens = [f"{k}={v['rtt_ms']:.1f}" for k, v in cn_isp_rtt.items() if v.get("ok")]
     log_line = (

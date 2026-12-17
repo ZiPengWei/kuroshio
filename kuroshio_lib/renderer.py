@@ -1,8 +1,14 @@
 """Declarative artifact renderer for Kuroshio (Landing + 0..N Relays + Console + Client)."""
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List
+
+
+def _derive_mux_uuid(vless_uuid: str) -> str:
+    """Derive a deterministic RFC 4122 UUIDv5 for persistent h2mux relay bridge sessions."""
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"kuroshio-mux:{vless_uuid}"))
 
 
 def _write_text(path: Path, content: str, executable: bool = False) -> None:
@@ -344,7 +350,9 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "users": [
                     {"name": "kuroshio", "uuid": sec["vless_uuid"], "flow": "xtls-rprx-vision"},
                     {"name": "kuroshio-warp", "uuid": sec["warp_uuid"], "flow": "xtls-rprx-vision"},
+                    {"name": "kuroshio-mux", "uuid": _derive_mux_uuid(sec["vless_uuid"])},
                 ],
+                "multiplex": {"enabled": True, "padding": False},
                 "tls": {
                     "enabled": True,
                     "server_name": dom["landing_fqdn"],
@@ -1307,10 +1315,14 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "tcp_keepalive": 15,
             "tcp_keepalive_probe": 3,
         },
-        "endpoints": [
-            {"listen": f"{listen_bind}:443", "remote": primary_remote},
-            {"listen": f"{listen_bind}:{relay['backup_v4_port']}", "remote": f"{land['public_ipv4']}:443"},
-        ],
+        "endpoints": (
+            []
+            if is_nat_bridge
+            else [
+                {"listen": f"{listen_bind}:443", "remote": primary_remote},
+                {"listen": f"{listen_bind}:{relay['backup_v4_port']}", "remote": f"{land['public_ipv4']}:443"},
+            ]
+        ),
     }
     _write_json(out_dir / "etc/kuroshio-relay/realm.json", realm_cfg)
 
@@ -1354,6 +1366,47 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
     rules: List[Dict[str, Any]] = [{"port": [25, 143, 585], "action": "reject"}]
 
     if is_nat_bridge:
+        bridge_users = [
+            {"name": "kuroshio", "uuid": sec["vless_uuid"], "flow": "xtls-rprx-vision"},
+            {"name": "kuroshio-warp", "uuid": sec["warp_uuid"], "flow": "xtls-rprx-vision"},
+        ]
+        bridge_tls = {
+            "enabled": True,
+            "server_name": dom["landing_fqdn"],
+            "reality": {
+                "enabled": True,
+                "handshake": {"server": "127.0.0.1", "server_port": 9443},
+                "private_key": sec["landing_reality_private_key"],
+                "short_id": [sec["landing_reality_short_id"]],
+                "max_time_difference": "3m",
+            },
+        }
+        bridge_inbounds = ["relay-vless-bridge-in", "relay-hy2-bridge-in"]
+        inbounds.append({
+            "type": "vless",
+            "tag": "relay-vless-bridge-in",
+            "listen": "0.0.0.0",
+            "listen_port": 443,
+            "tcp_fast_open": True,
+            "tcp_keep_alive": "15s",
+            "tcp_keep_alive_interval": "10s",
+            "users": bridge_users,
+            "tls": bridge_tls,
+        })
+        backup_port = int(relay["backup_v4_port"])
+        if backup_port != 443:
+            bridge_inbounds.append("relay-vless-backup-bridge-in")
+            inbounds.append({
+                "type": "vless",
+                "tag": "relay-vless-backup-bridge-in",
+                "listen": "0.0.0.0",
+                "listen_port": backup_port,
+                "tcp_fast_open": True,
+                "tcp_keep_alive": "15s",
+                "tcp_keep_alive_interval": "10s",
+                "users": bridge_users,
+                "tls": bridge_tls,
+            })
         inbounds.append({
             "type": "hysteria2",
             "tag": "relay-hy2-bridge-in",
@@ -1373,8 +1426,17 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "tag": "landing-reality-out",
             "server": land["public_ipv4"],
             "server_port": 443,
-            "uuid": sec["vless_uuid"],
-            "flow": "xtls-rprx-vision",
+            "uuid": _derive_mux_uuid(sec["vless_uuid"]),
+            "tcp_fast_open": True,
+            "tcp_keep_alive": "15s",
+            "tcp_keep_alive_interval": "10s",
+            "multiplex": {
+                "enabled": True,
+                "protocol": "h2mux",
+                "max_connections": 8,
+                "min_streams": 2,
+                "padding": False,
+            },
             "tls": {
                 "enabled": True,
                 "server_name": dom["landing_fqdn"],
@@ -1386,7 +1448,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
                 },
             },
         })
-        rules.insert(0, {"inbound": ["relay-hy2-bridge-in"], "outbound": "landing-reality-out"})
+        rules.insert(0, {"inbound": bridge_inbounds, "outbound": "landing-reality-out"})
 
     _write_json(out_dir / "etc/sing-box/config.json", {
         "log": {"level": "warn", "timestamp": True},
@@ -1396,6 +1458,24 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
     })
 
     # 3. loopback nginx (9443) for REALITY self-steal + /bw-probe.bin + /__kuroshio_netstat
+    relay_server_names = {dom["relay_floating_fqdn"], relay["fqdn"], dom["relay_floating_v6_fqdn"]}
+    landing_sni_block = ""
+    if is_nat_bridge and dom["landing_fqdn"] not in relay_server_names:
+        landing_sni_block = f"""
+server {{
+    listen 127.0.0.1:9443 ssl http2;
+    server_name {dom['landing_fqdn']};
+    ssl_certificate /etc/sing-box/cert/landing-fullchain.pem;
+    ssl_certificate_key /etc/sing-box/cert/landing-privkey.pem;
+    ssl_protocols TLSv1.3;
+    access_log off;
+
+    root /var/www/kuroshio-relay;
+    index index.html;
+
+    location / {{ try_files $uri $uri/ /index.html; }}
+}}
+"""
     _write_text(out_dir / "etc/nginx/conf.d/relay-local.conf", f"""server {{
     listen 127.0.0.1:9443 ssl http2 default_server;
     server_name _;
@@ -1435,7 +1515,7 @@ server {{
 
     location / {{ try_files $uri $uri/ /index.html; }}
 }}
-""")
+{landing_sni_block}""")
 
     # 4. relay nftables (UDP 443 DNAT to landing for dual-stack relays, pure accept for NAT bridge)
     nat_block = ""
@@ -1681,7 +1761,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/kuroshio /root/.acme.sh /run /run/lock /var/log
+ReadWritePaths=/var/lib/kuroshio /root/.acme.sh /run /run/lock /var/log /var/www/kuroshio-site
 
 [Install]
 WantedBy=multi-user.target

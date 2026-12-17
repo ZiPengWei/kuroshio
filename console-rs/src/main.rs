@@ -511,7 +511,19 @@ async fn api_cf_telemetry(
         return json_err(StatusCode::UNAUTHORIZED, "Bearer Token 无效");
     }
     match ingest_telemetry(&state.cfg, &headers, &req) {
-        Ok(n) => Json(json!({ "ok": true, "accepted": n })).into_response(),
+        Ok(n) => {
+            let rebuilt = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    Command::new("python3")
+                        .arg("/usr/local/bin/update-cf-sub.py")
+                        .output(),
+                )
+                .await,
+                Ok(Ok(out)) if out.status.success()
+            );
+            Json(json!({ "ok": true, "accepted": n, "rebuilt": rebuilt })).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
     }
 }
