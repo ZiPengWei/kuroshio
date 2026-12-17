@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -146,21 +147,136 @@ def https_get_relay(
             pass
 
 
-def probe_steady_bandwidth_mbps(relay_ip: str, sni_host: str, port: int, token: str) -> Optional[float]:
-    """4x384KB sequential probe; discards first warm-up sample and averages steady tail."""
-    samples: List[float] = []
-    for _ in range(4):
+def local_egress_ok() -> bool:
+    for host in ("one.one.one.one", "dns.google"):
         try:
-            code, body, elapsed = https_get_relay(relay_ip, sni_host, port, "/bw-probe.bin", token, timeout=8.0)
-            if code == 200 and len(body) >= 65536:
-                mbps = (len(body) * 8.0) / (elapsed * 1_000_000.0)
-                samples.append(mbps)
-        except Exception:
+            with socket.create_connection((host, 443), timeout=2.5):
+                return True
+        except OSError:
             continue
-    if not samples:
-        return None
-    tail = samples[1:] if len(samples) >= 2 else samples
-    return round(sum(tail) / len(tail), 2)
+    return False
+
+
+def _probe_bw_socket_keepalive(
+    relay_ip: str, sni_host: str, port: int, token: str, chunks: int
+) -> Tuple[Optional[float], str]:
+    """Fallback single-connection TLS keep-alive steady-state probe when curl is absent."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    try:
+        raw_sock = socket.create_connection((relay_ip, port), timeout=5.0)
+    except Exception as exc:
+        return None, f"sock_err({type(exc).__name__})"
+    samples: List[float] = []
+    buf = bytearray()
+    hdr_tok = f"X-Kuroshio-Probe-Token: {token}\r\n" if token else ""
+    try:
+        with ctx.wrap_socket(raw_sock, server_hostname=sni_host) as ssock:
+            ssock.settimeout(10.0)
+            for idx in range(1, chunks + 1):
+                req = (
+                    f"GET /bw-probe.bin?c={idx} HTTP/1.1\r\n"
+                    f"Host: {sni_host}\r\n"
+                    f"{hdr_tok}"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                t0 = time.monotonic()
+                ssock.sendall(req)
+                while b"\r\n\r\n" not in buf:
+                    data = ssock.recv(65536)
+                    if not data:
+                        raise EOFError("header_eof")
+                    buf.extend(data)
+                sep = buf.index(b"\r\n\r\n")
+                head = bytes(buf[:sep]).decode("ascii", errors="ignore")
+                del buf[: sep + 4]
+                lines = head.split("\r\n")
+                parts = lines[0].split()
+                code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+                cl = 0
+                for ln in lines[1:]:
+                    if ln.lower().startswith("content-length:"):
+                        cl = int(ln.split(":", 1)[1].strip())
+                        break
+                if code != 200 or cl < 65536:
+                    return None, f"sock_bad(code={code} cl={cl})"
+                while len(buf) < cl:
+                    data = ssock.recv(65536)
+                    if not data:
+                        raise EOFError("body_eof")
+                    buf.extend(data)
+                del buf[:cl]
+                elapsed = max(0.02, time.monotonic() - t0)
+                samples.append((cl * 8.0 / 1_000_000.0) / elapsed)
+        if len(samples) == chunks:
+            mbps = round(samples[-1], 2)
+            return mbps, f"{chunks}x384K-sock ({mbps}Mbps)"
+        return None, f"sock_short(rows={len(samples)})"
+    except socket.timeout:
+        if samples:
+            return 0.60, f"{chunks}x384K-sock timeout"
+        return None, "sock_timeout"
+    except Exception as exc:
+        return None, f"sock_exc({type(exc).__name__})"
+    finally:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+
+
+def probe_steady_bandwidth_mbps(
+    relay_ip: str, sni_host: str, port: int, token: str, chunks: int = 4
+) -> Tuple[Optional[float], str]:
+    """4x384KB steady-state tail probe over one reused HTTP/2 or TLS keep-alive connection.
+
+    Chunks #1..#3 warm TCP cwnd past slow-start and drain any ~1MB burst token bucket;
+    chunk #4 measures pure steady-state shaper throughput without handshake overhead.
+    """
+    curl_bin = "/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else shutil.which("curl")
+    if not curl_bin:
+        return _probe_bw_socket_keepalive(relay_ip, sni_host, port, token, chunks)
+
+    addr = f"[{relay_ip}]" if ":" in relay_ip and not relay_ip.startswith("[") else relay_ip
+    max_time = "16" if chunks >= 4 else "10"
+    sub_timeout = 20 if chunks >= 4 else 14
+    cmd = [
+        curl_bin,
+        "-sS",
+        "--max-time",
+        max_time,
+        "--connect-timeout",
+        "4",
+        "--resolve",
+        f"{sni_host}:{port}:{addr}",
+        "-w",
+        "%{http_code} %{size_download} %{time_appconnect} %{time_total}\n",
+    ]
+    if token:
+        cmd.extend(["-H", f"X-Kuroshio-Probe-Token: {token}"])
+    for idx in range(1, chunks + 1):
+        cmd.extend(["-o", "/dev/null", f"https://{sni_host}:{port}/bw-probe.bin?c={idx}"])
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=sub_timeout)
+        rows: List[Tuple[int, int, float, float]] = []
+        for ln in res.stdout.strip().splitlines():
+            parts = ln.strip().split()
+            if len(parts) == 4:
+                rows.append((int(parts[0]), int(float(parts[1])), float(parts[2]), float(parts[3])))
+
+        if res.returncode == 0 and len(rows) == chunks and all(c == 200 and sz >= 65536 for c, sz, _, _ in rows):
+            _, size, appconnect, tot = rows[-1]
+            http_s = max(0.02, tot - min(appconnect, 0.25))
+            mbps = round((size * 8.0 / 1_000_000.0) / http_s, 2)
+            return mbps, f"{chunks}x384K tail={tot:.2f}s http={http_s:.2f}s ({mbps}Mbps)"
+
+        if res.returncode == 28 and rows and rows[0][0] == 200:
+            return 0.60, f"{chunks}x384K timeout(rc=28)"
+
+        return None, f"err(rc={res.returncode} rows={len(rows)})"
+    except Exception as exc:
+        return None, f"exc({type(exc).__name__})"
 
 
 def probe_cn_isp_targets(targets: Any) -> Dict[str, Dict[str, Any]]:
@@ -352,6 +468,14 @@ def main() -> int:
     probe_token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else ""
 
     now = int(time.time())
+    force_bw = ("--force-bw" in sys.argv) or (os.environ.get("FORCE_BW_PROBE") == "1")
+    egress_cache: Dict[str, Optional[bool]] = {"val": None}
+
+    def egress_ok() -> bool:
+        if egress_cache["val"] is None:
+            egress_cache["val"] = local_egress_ok()
+        return bool(egress_cache["val"])
+
     new_relays: Dict[str, Dict[str, Any]] = {}
 
     for r in relays:
@@ -394,38 +518,48 @@ def main() -> int:
 
         ok = tcp443_ok and tcp_dir_ok
 
-        # Bandwidth hysteresis & interval gating
+        # Bandwidth hysteresis & interval gating (in-run double 4x384KB confirmation on transitions)
         prev_thr = bool(prev_r.get("throttled", False))
         last_bw_ts = int(prev_r.get("last_bw_ts", 0))
         bw_mbps = prev_r.get("bw_mbps")
+        bw_checked_at = str(prev_r.get("bw_checked_at", ""))
+        bw_detail = str(prev_r.get("bw_detail", ""))
+        t_enter = float(r.get("throttle_enter_mbps", 2.0))
+        t_exit = float(r.get("throttle_exit_mbps", 6.0))
         bw_interval = int(r.get("throttled_bw_sec", 300)) if prev_thr else HEALTHY_BW_INTERVAL_SEC
         enter_hits = int(prev_r.get("throttle_enter_hits", 0))
         exit_hits = int(prev_r.get("throttle_exit_hits", 0))
         throttled = prev_thr
 
-        if ok and (now - last_bw_ts >= bw_interval or bw_mbps is None):
-            measured = probe_steady_bandwidth_mbps(ip4, probe_sni, dport, probe_token)
+        if ok and (force_bw or now - last_bw_ts >= bw_interval or bw_mbps is None):
+            measured, bw_note = probe_steady_bandwidth_mbps(ip4, probe_sni, dport, probe_token, chunks=4)
             if measured is not None:
-                bw_mbps = measured
                 last_bw_ts = now
-                t_enter = float(r.get("throttle_enter_mbps", 2.0))
-                t_exit = float(r.get("throttle_exit_mbps", 6.0))
-                if not throttled:
-                    if measured < t_enter:
-                        enter_hits += 1
-                        if enter_hits >= CONFIRM_ENTER:
-                            throttled = True
-                            enter_hits = 0
+                bw_checked_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+                if not throttled and measured < t_enter:
+                    if egress_ok():
+                        time.sleep(1.0)
+                        measured2, bw_note2 = probe_steady_bandwidth_mbps(ip4, probe_sni, dport, probe_token, chunks=4)
+                        bw_mbps = measured2 if measured2 is not None else measured
+                        throttled = bw_mbps < t_enter
+                        bw_detail = f"confirm_enter({bw_note}; {bw_note2})"
                     else:
-                        enter_hits = 0
+                        bw_mbps = measured
+                        bw_detail = f"skip_local_jitter({bw_note})"
+                elif throttled and measured >= t_exit:
+                    time.sleep(1.0)
+                    measured2, bw_note2 = probe_steady_bandwidth_mbps(ip4, probe_sni, dport, probe_token, chunks=4)
+                    bw_mbps = min(measured, measured2) if measured2 is not None else measured
+                    throttled = not (bw_mbps >= t_exit)
+                    bw_detail = f"confirm_exit({bw_note}; {bw_note2})"
                 else:
-                    if measured >= t_exit:
-                        exit_hits += 1
-                        if exit_hits >= CONFIRM_EXIT:
-                            throttled = False
-                            exit_hits = 0
-                    else:
-                        exit_hits = 0
+                    bw_mbps = measured
+                    bw_detail = bw_note
+                enter_hits = 0
+                exit_hits = 0
+
+        if not bw_checked_at and last_bw_ts:
+            bw_checked_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_bw_ts))
 
         det_region = str(
             netstat.get("region") or prev_r.get("region") or r.get("region_code") or ""
@@ -461,6 +595,10 @@ def main() -> int:
             "quic_rtt_ms": quic_rtt_ms,
             "throttled": throttled,
             "bw_mbps": bw_mbps if bw_mbps is not None else 0.0,
+            "bw_checked_at": bw_checked_at,
+            "bw_detail": bw_detail,
+            "throttle_enter_mbps": t_enter,
+            "throttle_exit_mbps": t_exit,
             "rtt_ms": rtt_ms,
             "rtt_443_ms": rtt_443 if tcp443_ok else None,
             "rtt_dir_ms": rtt_dir if tcp_dir_ok else None,
@@ -520,6 +658,7 @@ def main() -> int:
         "icmp_v6_ms": active_st.get("icmp_v6_ms"),
         "loss_v6_pct": active_st.get("loss_v6_pct"),
         "bw_mbps": active_st.get("bw_mbps"),
+        "bw_checked_at": active_st.get("bw_checked_at", ""),
         "throttled": bool(active_st.get("throttled", False)),
         "relays": new_relays,
         "relay_order": [r["id"] for r in relays],

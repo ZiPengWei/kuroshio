@@ -350,7 +350,7 @@ async fn run_script_action(
     if let Err(r) = require_auth(&state, &headers, true) {
         return r;
     }
-    match Command::new("python3").arg(script_path).output().await {
+    match Command::new("python3").arg(script_path).env("FORCE_BW_PROBE", "1").output().await {
         Ok(o) if o.status.success() => Json(json!({ "ok": true, "message": format!("{} 已完成", label) })).into_response(),
         Ok(o) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
