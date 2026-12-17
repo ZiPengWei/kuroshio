@@ -125,12 +125,27 @@ struct SmartProxyStats: Codable, Sendable {
     let directBypass: Int
     let fallbackDirect: Int
     let failed: Int
+    let aiProxied: Int
+    let aiActive: Int
 
     enum CodingKeys: String, CodingKey {
         case proxied, failed
         case hedgedWins = "hedged_wins"
         case directBypass = "direct_bypass"
         case fallbackDirect = "fallback_direct"
+        case aiProxied = "ai_proxied"
+        case aiActive = "ai_active"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        proxied = try c.decode(Int.self, forKey: .proxied)
+        hedgedWins = try c.decode(Int.self, forKey: .hedgedWins)
+        directBypass = try c.decode(Int.self, forKey: .directBypass)
+        fallbackDirect = try c.decode(Int.self, forKey: .fallbackDirect)
+        failed = try c.decode(Int.self, forKey: .failed)
+        aiProxied = try c.decodeIfPresent(Int.self, forKey: .aiProxied) ?? 0
+        aiActive = try c.decodeIfPresent(Int.self, forKey: .aiActive) ?? 0
     }
 }
 
@@ -218,6 +233,7 @@ struct MihomoInfo: Codable, Sendable {
     let tunEnable: Bool
     let mixedPort: Int
     let activeConnections: Int
+    let aiActiveConnections: Int
     let groups: [MihomoGroup]
 
     enum CodingKeys: String, CodingKey {
@@ -225,6 +241,17 @@ struct MihomoInfo: Codable, Sendable {
         case tunEnable = "tun_enable"
         case mixedPort = "mixed_port"
         case activeConnections = "active_connections"
+        case aiActiveConnections = "ai_active_connections"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        online = try c.decode(Bool.self, forKey: .online)
+        tunEnable = try c.decode(Bool.self, forKey: .tunEnable)
+        mixedPort = try c.decode(Int.self, forKey: .mixedPort)
+        activeConnections = try c.decode(Int.self, forKey: .activeConnections)
+        aiActiveConnections = try c.decodeIfPresent(Int.self, forKey: .aiActiveConnections) ?? 0
+        groups = try c.decode([MihomoGroup].self, forKey: .groups)
     }
 }
 

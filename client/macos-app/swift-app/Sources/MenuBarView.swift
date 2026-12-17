@@ -174,18 +174,33 @@ struct MenuBarView: View {
                             .frame(width: 6.5, height: 6.5)
                     }
 
+                    let liveAi = max(ov.mihomo.aiActiveConnections, ov.smartProxy.stats.aiActive)
+                    let aiTunnels = ov.smartProxy.stats.aiProxied
+
                     HStack(spacing: 5) {
-                        Text("热池 \(ac.poolIdleConns)")
+                        Text("活跃 \(liveAi) 连接")
                             .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(liveAi > 0 ? .green : .primary)
                             .monospacedDigit()
-                        Text("省 \(GatewayFormatters.bytes(ac.stats.totalBytesSaved))")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .lineLimit(1)
+                        if ac.stats.totalBytesSaved > 0 {
+                            Text("省 \(GatewayFormatters.bytes(ac.stats.totalBytesSaved))")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        } else {
+                            Text("热池 \(ac.poolIdleConns)")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(ac.poolIdleConns > 0 ? .teal : .secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background((ac.poolIdleConns > 0 ? Color.teal : Color.secondary).opacity(0.12), in: Capsule())
+                        }
                     }
 
-                    Text("复用 \(ac.stats.reusedConnections)/\(ac.stats.requests) · 心跳 \(ac.stats.ssePings)")
+                    Text(ac.stats.requests > 0
+                         ? "隧道 \(aiTunnels) · 复用 \(ac.stats.reusedConnections)/\(ac.stats.requests) · 心跳 \(ac.stats.ssePings)"
+                         : "AI 隧道 \(aiTunnels) · \(ac.portSuffix.dropFirst()) 复用 0/0")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()

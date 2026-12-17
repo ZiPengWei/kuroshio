@@ -63,11 +63,12 @@ else
   SWIFT_TARGET="x86_64-apple-macosx14.0"
 fi
 
-log "渲染 AppIcon.icns..."
+log "渲染 AppIcon.icns 与菜单栏图标..."
 ICONSET_DIR="${BUILD_DIR}/AppIcon.iconset"
 ICNS_FILE="${BUILD_DIR}/AppIcon.icns"
-rm -rf "$ICONSET_DIR" "$ICNS_FILE"
-xcrun swift "${SWIFT_DIR}/render-icon.swift" "$ICONSET_DIR"
+LOGO_FILE="${REPO_ROOT}/assets/logo.png"
+rm -rf "$ICONSET_DIR" "$ICNS_FILE" "${BUILD_DIR}/StatusBarIcon.png" "${BUILD_DIR}/StatusBarIcon@2x.png"
+xcrun swift "${SWIFT_DIR}/render-icon.swift" "$ICONSET_DIR" "$LOGO_FILE" "$BUILD_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$ICNS_FILE"
 rm -rf "$ICONSET_DIR"
 
@@ -88,7 +89,9 @@ mkdir -p "${STAGE_APP}/Contents/MacOS" "${STAGE_APP}/Contents/Resources"
 install -m 755 "$SWIFT_BIN" "${STAGE_APP}/Contents/MacOS/KuroshioGateway"
 install -m 755 "$RUST_BIN" "${STAGE_APP}/Contents/MacOS/kuroshio-gatewayd"
 install -m 644 "$ICNS_FILE" "${STAGE_APP}/Contents/Resources/AppIcon.icns"
-rm -f "$SWIFT_BIN" "$ICNS_FILE"
+install -m 644 "${BUILD_DIR}/StatusBarIcon.png" "${STAGE_APP}/Contents/Resources/StatusBarIcon.png"
+install -m 644 "${BUILD_DIR}/StatusBarIcon@2x.png" "${STAGE_APP}/Contents/Resources/StatusBarIcon@2x.png"
+rm -f "$SWIFT_BIN" "$ICNS_FILE" "${BUILD_DIR}/StatusBarIcon.png" "${BUILD_DIR}/StatusBarIcon@2x.png"
 
 cat > "${STAGE_APP}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

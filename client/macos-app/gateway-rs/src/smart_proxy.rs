@@ -139,6 +139,29 @@ struct ProxyStats {
     direct_bypass: AtomicU64,
     fallback_direct: AtomicU64,
     failed: AtomicU64,
+    ai_proxied: AtomicU64,
+    ai_active: AtomicU64,
+}
+
+struct AiActiveGuard<'a>(Option<&'a AtomicU64>);
+
+impl<'a> AiActiveGuard<'a> {
+    fn new(counter: &'a AtomicU64, is_ai: bool) -> Self {
+        if is_ai {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Self(Some(counter))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for AiActiveGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.0 {
+            c.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -633,6 +656,8 @@ impl UpstreamManager {
                 "direct_bypass": self.stats.direct_bypass.load(Ordering::Relaxed),
                 "fallback_direct": self.stats.fallback_direct.load(Ordering::Relaxed),
                 "failed": self.stats.failed.load(Ordering::Relaxed),
+                "ai_proxied": self.stats.ai_proxied.load(Ordering::Relaxed),
+                "ai_active": self.stats.ai_active.load(Ordering::Relaxed),
             },
             "direct_cached_hosts": direct_hosts,
         })
@@ -1383,6 +1408,11 @@ async fn handle_tunnel(
                                     Some(v) if v.is_empty() => {
                                         mgr.record_upstream_success();
                                         mgr.stats.proxied.fetch_add(1, Ordering::Relaxed);
+                                        let is_ai = mgr.is_hedged_ai_host(&host);
+                                        if is_ai {
+                                            mgr.stats.ai_proxied.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        let _ai_guard = AiActiveGuard::new(&mgr.stats.ai_active, is_ai);
                                         pipe_bidirectional(c_r, c_w, u_r, u_w).await;
                                         return;
                                     }
@@ -1398,6 +1428,11 @@ async fn handle_tunnel(
                                     Err(_) => {
                                         mgr.record_upstream_success();
                                         mgr.stats.proxied.fetch_add(1, Ordering::Relaxed);
+                                        let is_ai = mgr.is_hedged_ai_host(&host);
+                                        if is_ai {
+                                            mgr.stats.ai_proxied.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        let _ai_guard = AiActiveGuard::new(&mgr.stats.ai_active, is_ai);
                                         pipe_bidirectional(c_r, c_w, u_r, u_w).await;
                                         return;
                                     }
@@ -1521,6 +1556,11 @@ async fn handle_tunnel(
                             Ok((win_r, win_w, first_up)) => {
                                 mgr.record_upstream_success();
                                 mgr.stats.proxied.fetch_add(1, Ordering::Relaxed);
+                                let is_ai = mgr.is_hedged_ai_host(&host);
+                                if is_ai {
+                                    mgr.stats.ai_proxied.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ai_guard = AiActiveGuard::new(&mgr.stats.ai_active, is_ai);
                                 if c_w.write_all(&first_up).await.is_ok() {
                                     pipe_bidirectional(c_r, c_w, win_r, win_w).await;
                                 }
@@ -1740,6 +1780,11 @@ async fn handle_plain_http(
                     if write_ok {
                         if !can_buffer {
                             mgr.stats.proxied.fetch_add(1, Ordering::Relaxed);
+                            let is_ai = mgr.is_hedged_ai_host(&host);
+                            if is_ai {
+                                mgr.stats.ai_proxied.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ai_guard = AiActiveGuard::new(&mgr.stats.ai_active, is_ai);
                             pipe_bidirectional(c_r, c_w, u_r, u_w).await;
                             return;
                         }
@@ -1769,6 +1814,11 @@ async fn handle_plain_http(
                             if !is_bare_proxy_502(head_slice) {
                                 mgr.record_upstream_success();
                                 mgr.stats.proxied.fetch_add(1, Ordering::Relaxed);
+                                let is_ai = mgr.is_hedged_ai_host(&host);
+                                if is_ai {
+                                    mgr.stats.ai_proxied.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ai_guard = AiActiveGuard::new(&mgr.stats.ai_active, is_ai);
                                 if c_w.write_all(&rbuf).await.is_ok() {
                                     copy_one_way(u_r, c_w).await;
                                 }

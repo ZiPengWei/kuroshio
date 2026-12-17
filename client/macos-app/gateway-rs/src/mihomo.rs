@@ -183,6 +183,7 @@ pub async fn query_overview() -> Value {
             "tun_enable": false,
             "mixed_port": 0,
             "active_connections": 0,
+            "ai_active_connections": 0,
             "groups": []
         });
     }
@@ -198,13 +199,33 @@ pub async fn query_overview() -> Value {
         .and_then(|p| p.as_u64())
         .unwrap_or(0);
 
-    let active_connections = if conn_res.0 == 200 {
+    let (active_connections, ai_active_connections) = if conn_res.0 == 200 {
         serde_json::from_str::<Value>(&conn_res.1)
             .ok()
-            .and_then(|v| v.get("connections").and_then(|c| c.as_array()).map(|a| a.len()))
-            .unwrap_or(0)
+            .and_then(|v| {
+                v.get("connections").and_then(|c| c.as_array()).map(|arr| {
+                    let ai_cnt = arr
+                        .iter()
+                        .filter(|item| {
+                            item.get("chains")
+                                .and_then(|ch| ch.as_array())
+                                .map(|chains| {
+                                    chains.iter().filter_map(|s| s.as_str()).any(|s| {
+                                        s.contains("AI 服务")
+                                            || s.contains("AI 零丢包")
+                                            || s.starts_with("🤖 AI")
+                                            || s.starts_with("🛡️ AI")
+                                    })
+                                })
+                                .unwrap_or(false)
+                        })
+                        .count();
+                    (arr.len(), ai_cnt)
+                })
+            })
+            .unwrap_or((0, 0))
     } else {
-        0
+        (0, 0)
     };
 
     let target_groups = [
@@ -237,6 +258,7 @@ pub async fn query_overview() -> Value {
         "tun_enable": tun_enable,
         "mixed_port": mixed_port,
         "active_connections": active_connections,
+        "ai_active_connections": ai_active_connections,
         "groups": groups_out,
     })
 }

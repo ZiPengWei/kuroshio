@@ -112,6 +112,136 @@ final class GatewayStore {
         }
     }
 
+    private static var cachedBaseMenuBarIcon: NSImage?
+    private static var cachedBadgedMenuBarIcons: [String: NSImage] = [:]
+
+    private static func makeBitmapRep(px: Int, ptSize: CGFloat, draw: (CGContext, CGFloat) -> Void) -> NSBitmapImageRep? {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: ptSize, height: ptSize)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let gctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.current = gctx
+        gctx.imageInterpolation = .high
+        let ctx = gctx.cgContext
+        let scale = CGFloat(px) / ptSize
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.interpolationQuality = .high
+        ctx.clear(CGRect(x: 0, y: 0, width: ptSize, height: ptSize))
+        draw(ctx, ptSize)
+        return rep
+    }
+
+    private static var baseMenuBarImage: NSImage {
+        if let existing = cachedBaseMenuBarIcon {
+            return existing
+        }
+        let ptSize: CGFloat = 18
+        let img = NSImage(size: NSSize(width: ptSize, height: ptSize))
+        var loaded = 0
+        if let url1 = Bundle.main.url(forResource: "StatusBarIcon", withExtension: "png"),
+           let data1 = try? Data(contentsOf: url1),
+           let rep1 = NSBitmapImageRep(data: data1) {
+            rep1.size = NSSize(width: ptSize, height: ptSize)
+            img.addRepresentation(rep1)
+            loaded += 1
+        }
+        if let url2 = Bundle.main.url(forResource: "StatusBarIcon@2x", withExtension: "png"),
+           let data2 = try? Data(contentsOf: url2),
+           let rep2 = NSBitmapImageRep(data: data2) {
+            rep2.size = NSSize(width: ptSize, height: ptSize)
+            img.addRepresentation(rep2)
+            loaded += 1
+        }
+        if loaded == 0 {
+            let src = NSApp.applicationIconImage ?? NSImage(size: NSSize(width: 64, height: 64))
+            let inset = min(src.size.width, src.size.height) * (41.0 / 512.0)
+            let cropRect = NSRect(
+                x: inset,
+                y: inset,
+                width: max(1, src.size.width - inset * 2.0),
+                height: max(1, src.size.height - inset * 2.0)
+            )
+            for px in [18, 36] {
+                if let rep = makeBitmapRep(px: px, ptSize: ptSize, draw: { _, s in
+                    src.draw(
+                        in: NSRect(x: 0, y: 0, width: s, height: s),
+                        from: cropRect,
+                        operation: .sourceOver,
+                        fraction: 1.0,
+                        respectFlipped: true,
+                        hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
+                    )
+                }) {
+                    img.addRepresentation(rep)
+                }
+            }
+        }
+        img.isTemplate = false
+        cachedBaseMenuBarIcon = img
+        return img
+    }
+
+    var menuBarIcon: NSImage {
+        let badge: (String, NSColor)?
+        if let ov = overview, ov.mihomo.online && ov.mihomo.tunEnable {
+            badge = ("orange", .systemOrange)
+        } else {
+            switch status {
+            case .running, .starting, .restarting:
+                badge = nil
+            case .degraded:
+                badge = ("orange", .systemOrange)
+            case .stopped, .error:
+                badge = ("red", .systemRed)
+            }
+        }
+        let base = Self.baseMenuBarImage
+        guard let (key, color) = badge else {
+            return base
+        }
+        if let cached = Self.cachedBadgedMenuBarIcons[key] {
+            return cached
+        }
+        let ptSize: CGFloat = 18
+        let out = NSImage(size: NSSize(width: ptSize, height: ptSize))
+        for px in [18, 36] {
+            if let rep = Self.makeBitmapRep(px: px, ptSize: ptSize, draw: { ctx, s in
+                base.draw(
+                    in: NSRect(x: 0, y: 0, width: s, height: s),
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1.0,
+                    respectFlipped: false,
+                    hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
+                )
+                let dotRect = CGRect(x: 12.0, y: 0.5, width: 5.5, height: 5.5)
+                ctx.setFillColor(NSColor(white: 0.08, alpha: 0.9).cgColor)
+                ctx.fillEllipse(in: dotRect.insetBy(dx: -1.2, dy: -1.2))
+                ctx.setFillColor(color.cgColor)
+                ctx.fillEllipse(in: dotRect)
+            }) {
+                out.addRepresentation(rep)
+            }
+        }
+        out.isTemplate = false
+        Self.cachedBadgedMenuBarIcons[key] = out
+        return out
+    }
+
     var menuBarSymbol: String {
         if let ov = overview, ov.mihomo.online && ov.mihomo.tunEnable {
             return "exclamationmark.triangle.fill"

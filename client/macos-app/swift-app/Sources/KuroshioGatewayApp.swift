@@ -39,8 +39,11 @@ struct KuroshioGatewayApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("\(store.overview?.brandName ?? store.configuredBrandName) 网关", systemImage: store.menuBarSymbol) {
+        MenuBarExtra {
             MenuBarView(store: store)
+        } label: {
+            Image(nsImage: store.menuBarIcon)
+                .renderingMode(.original)
         }
         .menuBarExtraStyle(.window)
     }
