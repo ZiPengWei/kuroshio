@@ -731,18 +731,38 @@ fn probe_ports_cached(cfg: &ConsoleRuntimeConfig, relay_state: &Option<Value>, c
 }
 
 pub fn parse_live_nodes(cfg: &ConsoleRuntimeConfig) -> Vec<Value> {
-    if cfg.sub_token.is_empty() {
+    let base = cfg.sub_dir.trim_end_matches('/');
+    if base.is_empty() {
         return Vec::new();
     }
-    let path = format!("{}/{}/nodes.txt", cfg.sub_dir.trim_end_matches('/'), cfg.sub_token);
-    let Ok(raw_b64) = fs::read_to_string(&path) else {
-        return Vec::new();
+    let direct_path = format!("{base}/nodes.txt");
+    let raw_b64 = match fs::read_to_string(&direct_path) {
+        Ok(s) => s,
+        Err(_) if !cfg.sub_token.is_empty() && !base.ends_with(&format!("/{}", cfg.sub_token)) => {
+            let fallback = format!("{base}/{}/nodes.txt", cfg.sub_token);
+            match fs::read_to_string(&fallback) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            }
+        }
+        Err(_) => return Vec::new(),
     };
-    let cleaned: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let Ok(bytes) = STANDARD.decode(cleaned.as_bytes()).or_else(|_| STANDARD_NO_PAD.decode(cleaned.as_bytes())) else {
+    let trimmed = raw_b64.trim();
+    if trimmed.is_empty() {
         return Vec::new();
+    }
+    let decoded = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        let cleaned: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let Ok(bytes) = STANDARD
+            .decode(cleaned.as_bytes())
+            .or_else(|_| STANDARD_NO_PAD.decode(cleaned.as_bytes()))
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&bytes).into_owned()
     };
-    let decoded = String::from_utf8_lossy(&bytes);
     let mut nodes = Vec::new();
     for (idx_z, line) in decoded.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
         let name = match line.split_once('#') {
@@ -775,7 +795,9 @@ pub fn parse_live_nodes(cfg: &ConsoleRuntimeConfig) -> Vec<Value> {
             .next()
             .unwrap_or("");
         let category = if (!cfg.relay_floating_host.is_empty() && host == cfg.relay_floating_host) || name.contains("中转") {
-            if name.contains("直出") { "relay_direct" } else { "relay" }
+            let relay_sni = !cfg.relay_floating_host.is_empty()
+                && low.contains(&format!("sni={}", cfg.relay_floating_host.to_ascii_lowercase()));
+            if name.contains("直出") || relay_sni { "relay_direct" } else { "relay" }
         } else if name.contains("直出") {
             "relay_direct"
         } else if proto == "VLESS-WS" || name.contains("CF") || name.contains("优选") {
@@ -973,5 +995,62 @@ mod tests {
     fn formats_uptime_human() {
         assert_eq!(format_uptime(300), "5分");
         assert_eq!(format_uptime(90060), "1天 1小时 1分");
+    }
+
+    #[test]
+    fn parses_live_nodes_with_direct_and_parent_sub_dir() {
+        let root = std::env::temp_dir().join(format!("kuroshio-nodes-test-{}", std::process::id()));
+        let parent_dir = root.join("sub");
+        let tok_dir = parent_dir.join("tok123");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&tok_dir).unwrap();
+
+        let lines = [
+            format!(
+                "vless://sample-id@relay.example.com:443?security=reality&sni=node.example.com&type=tcp#{}",
+                urlencoding::encode("落地·中转GIA主力")
+            ),
+            "hysteria2://sample-auth@relay.example.com:10443?sni=relay.example.com&alpn=h3#Relay-Exit".to_string(),
+            format!(
+                "vless://sample-id@edge.example.com:443?security=tls&type=ws&sni=edge.example.com#{}",
+                urlencoding::encode("落地·CF优选1")
+            ),
+            format!(
+                "vless://sample-id@node.example.com:443?security=reality&sni=node.example.com&type=tcp#{}",
+                urlencoding::encode("落地·Reality直连")
+            ),
+        ];
+        let payload = STANDARD.encode(format!("{}\n", lines.join("\n")).as_bytes());
+        fs::write(tok_dir.join("nodes.txt"), payload).unwrap();
+
+        let assert_nodes = |nodes: Vec<Value>| {
+            assert_eq!(nodes.len(), 4);
+            assert_eq!(nodes[0]["name"], "落地·中转GIA主力");
+            assert_eq!(nodes[0]["proto"], "VLESS-Reality");
+            assert_eq!(nodes[0]["category"], "relay");
+            assert_eq!(nodes[1]["name"], "Relay-Exit");
+            assert_eq!(nodes[1]["proto"], "Hysteria2");
+            assert_eq!(nodes[1]["category"], "relay_direct");
+            assert_eq!(nodes[2]["name"], "落地·CF优选1");
+            assert_eq!(nodes[2]["proto"], "VLESS-WS");
+            assert_eq!(nodes[2]["category"], "cf");
+            assert_eq!(nodes[3]["name"], "落地·Reality直连");
+            assert_eq!(nodes[3]["proto"], "VLESS-Reality");
+            assert_eq!(nodes[3]["category"], "landing_direct");
+        };
+
+        // Case 1: rendered runtime config where sub_dir already includes /<sub_token>
+        let mut cfg_direct = ConsoleRuntimeConfig::default();
+        cfg_direct.relay_floating_host = "relay.example.com".to_string();
+        cfg_direct.sub_token = "tok123".to_string();
+        cfg_direct.sub_dir = tok_dir.to_string_lossy().into_owned();
+        assert_nodes(parse_live_nodes(&cfg_direct));
+
+        // Case 2: parent sub_dir where /<sub_token> must be appended as fallback
+        let mut cfg_parent = cfg_direct.clone();
+        cfg_parent.sub_dir = parent_dir.to_string_lossy().into_owned();
+        assert_nodes(parse_live_nodes(&cfg_parent));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

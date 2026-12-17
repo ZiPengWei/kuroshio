@@ -132,6 +132,7 @@ impl AuthManager {
             .unwrap_or_else(default_username)
     }
 
+    #[allow(dead_code)]
     pub fn set_password(&self, password: &str) -> Result<(), String> {
         let cur_user = self.get_username();
         self.update_credentials(Some(&cur_user), password, None)?;
