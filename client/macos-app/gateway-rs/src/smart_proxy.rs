@@ -102,8 +102,8 @@ const NEVER_DIRECT_SUFFIXES: &[&str] = &[
 ];
 
 const LEARNED_AI_RULESET_REL: &[&str] = &[
-    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset/kuroshio-ai-jp.yaml",
-    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset/kuroshio-ai-hk.yaml",
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset/kuroshio-ai-landing.yaml",
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset/kuroshio-ai-relay.yaml",
 ];
 
 const PROBE_TARGETS: &[(&str, u16)] = &[("cp.cloudflare.com", 443), ("www.gstatic.com", 443)];
@@ -1132,6 +1132,16 @@ async fn handle_http(
             ("POST", "/__kuroshio_gateway/action/fix-zero-tun") => {
                 let res = crate::net_guard::fix_zero_tun_now(&state).await;
                 send_json_response(&mut c_w, 200, "OK", &res).await;
+                return;
+            }
+            ("GET", "/__kuroshio_gateway/rules/learned-bulk.yaml") => {
+                let yaml = state.guard.render_learned_bulk_yaml();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                    yaml.len(),
+                    yaml
+                );
+                let _ = c_w.write_all(resp.as_bytes()).await;
                 return;
             }
             _ => {}

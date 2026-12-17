@@ -76,7 +76,7 @@ def report_route(cfg: Dict[str, Any], domain: str, route: str, rtt_ms: float) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kuroshio AI API route learner")
     parser.add_argument("domain", help="Third-party AI API domain to benchmark and register (e.g. api.example.org)")
-    parser.add_argument("--route", choices=("auto", "jp_gia", "hk_gia", "cf_opt", "direct"), default="auto")
+    parser.add_argument("--route", choices=("auto", "landing_first", "relay_direct", "cf_opt", "direct"), default="auto")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -98,7 +98,7 @@ def main() -> int:
     if d_ok and (not p_ok or d_rtt <= p_rtt * 0.85):
         chosen, rtt = "direct", d_rtt
     elif p_ok:
-        chosen, rtt = "jp_gia", p_rtt
+        chosen, rtt = "landing_first", p_rtt
     else:
         print(f"ERROR: unable to reach {dom} via direct or proxy", file=sys.stderr)
         return 1

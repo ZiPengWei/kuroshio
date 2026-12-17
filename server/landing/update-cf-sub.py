@@ -18,6 +18,7 @@ import ssl
 import sys
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -195,22 +196,91 @@ def resolve_active_relay(rt: Dict[str, Any], state_dir: Path) -> Tuple[Optional[
     return active, mode
 
 
+def _country_to_flag(code: str, fallback: str) -> str:
+    cc = str(code or "").strip().upper()
+    if len(cc) == 2 and cc.isalpha() and cc not in ("XX", "T1"):
+        return chr(0x1F1E6 + ord(cc[0]) - ord("A")) + chr(0x1F1E6 + ord(cc[1]) - ord("A"))
+    return fallback
+
+
+def _resolve_runtime_geo(state_dir: Path, rt: Dict[str, Any], active_relay: Optional[Dict[str, Any]]) -> Tuple[str, str, str]:
+    """Return (landing_flag, relay_flag, target_colo) combining static config & runtime geo detection."""
+    land = rt.get("landing") or {}
+    cf = rt.get("cloudflare") or {}
+    anti = load_json(state_dir / "anti-cn-state.json", {})
+    rstate = load_json(state_dir / "relay-state.json", {})
+
+    det_reg = str(anti.get("detected_region") or "").strip().upper()
+    det_colo = str(anti.get("detected_colo") or "").strip().upper()
+    det_flag = str(anti.get("detected_flag") or "").strip()
+
+    cfg_colo = str(cf.get("target_colo") or "AUTO").strip().upper()
+    cfg_l_flag = str(land.get("flag_emoji") or "auto").strip()
+    if (cfg_colo in ("", "AUTO") and not det_colo) or (cfg_l_flag in ("", "auto", "AUTO", "🌐") and not det_reg):
+        try:
+            req = urllib.request.Request(
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                headers={"User-Agent": "Kuroshio-Sub/1.2"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                kv = dict(
+                    ln.split("=", 1)
+                    for ln in resp.read(2048).decode("utf-8", errors="ignore").splitlines()
+                    if "=" in ln
+                )
+            if not det_reg:
+                det_reg = kv.get("loc", "").strip().upper()
+            if not det_colo:
+                det_colo = kv.get("colo", "").strip().upper()
+            if not det_flag and det_reg:
+                det_flag = _country_to_flag(det_reg, "🌐")
+        except Exception:
+            pass
+
+    if cfg_l_flag in ("", "auto", "AUTO", "🌐"):
+        flag_l = det_flag if det_flag and det_flag != "🌐" else _country_to_flag(det_reg or land.get("region_code", ""), "🌐")
+    else:
+        flag_l = cfg_l_flag
+
+    target_colo = cfg_colo if cfg_colo not in ("", "AUTO") else (det_colo or "-")
+
+    r_flag = "🚅"
+    if active_relay:
+        cfg_rf = str(active_relay.get("flag_emoji") or "auto").strip()
+        rid = str(active_relay.get("id") or "")
+        st_r = (rstate.get("relays") or {}).get(rid) or {}
+        st_rf = str(st_r.get("flag_emoji") or "").strip()
+        st_reg = str(st_r.get("region") or active_relay.get("region_code") or "").strip().upper()
+        if cfg_rf in ("", "auto", "AUTO", "🌐", "🚅"):
+            r_flag = st_rf if st_rf and st_rf not in ("🌐", "🚅") else _country_to_flag(st_reg, "🚅")
+        else:
+            r_flag = cfg_rf
+
+    return flag_l, r_flag, target_colo
+
+
 def build_base64_nodes(
     rt: Dict[str, Any],
     cf_ips: List[str],
     active_relay: Optional[Dict[str, Any]] = None,
+    landing_flag: Optional[str] = None,
+    relay_flag: Optional[str] = None,
 ) -> str:
     dom = rt["domains"]
     sec = rt["secrets"]
     land = rt["landing"]
     relays = rt.get("relays") or []
-    flag_l = land.get("flag_emoji", "🇯🇵")
+    flag_l = landing_flag or land.get("flag_emoji", "🌐")
+    if flag_l in ("", "auto", "AUTO"):
+        flag_l = _country_to_flag(land.get("region_code", ""), "🌐")
     ws_q = urllib.parse.quote(sec["ws_path"], safe="")
     links: List[str] = []
 
     if relays:
         r0 = active_relay or relays[0]
-        r_flag = r0.get("flag_emoji", "🇭🇰")
+        r_flag = relay_flag or r0.get("flag_emoji", "🚅")
+        if r_flag in ("", "auto", "AUTO"):
+            r_flag = _country_to_flag(r0.get("region_code", ""), "🚅")
         r_up = int(r0.get("hy2_up_mbps", land.get("hy2_up_mbps", 40)))
         r_down = int(r0.get("hy2_down_mbps", land.get("hy2_down_mbps", 110)))
         links.append(
@@ -296,6 +366,11 @@ def main() -> int:
         probe_cache[ip] = probe_cf_edge_ip(ip, dom["edge_fqdn"], sec["ws_path"])
 
     active_relay, relay_mode = resolve_active_relay(rt, state_dir)
+    flag_l, r_flag, resolved_colo = _resolve_runtime_geo(state_dir, rt, active_relay)
+    if flag_l and flag_l != "🌐":
+        template_yaml = template_yaml.replace("🌐 落地", f"{flag_l} 落地")
+    if r_flag and r_flag != "🚅":
+        template_yaml = template_yaml.replace("🚅 中转", f"{r_flag} 中转")
     template_yaml = substitute_relay_tier_in_yaml(
         template_yaml,
         dom.get("relay_floating_fqdn", ""),
@@ -325,7 +400,13 @@ def main() -> int:
         ips = [s["ip"] for s in slots]
 
         yaml_body = substitute_cf_slots_in_yaml(template_yaml, ips)
-        b64_body = build_base64_nodes(rt, ips, active_relay=active_relay)
+        b64_body = build_base64_nodes(
+            rt,
+            ips,
+            active_relay=active_relay,
+            landing_flag=flag_l,
+            relay_flag=r_flag,
+        )
         if isp == "default":
             atomic_write_text(sub_dir / "clash.yaml", yaml_body)
             atomic_write_text(sub_dir / "nodes.txt", b64_body)
@@ -336,7 +417,7 @@ def main() -> int:
     state_out = {
         "ts": now,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-        "target_colo": cf.get("target_colo", "NRT"),
+        "target_colo": resolved_colo,
         "slots": by_isp_slots["default"],
         "by_isp": by_isp_slots,
     }

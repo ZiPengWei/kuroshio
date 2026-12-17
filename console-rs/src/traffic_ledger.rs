@@ -371,8 +371,8 @@ mod tests {
         cfg.state_dir = dir.clone();
         cfg.ledger_nodes = vec![
             LedgerNodeSeed {
-                id: "jp".into(),
-                label: "Tokyo".into(),
+                id: "landing".into(),
+                label: "Landing".into(),
                 mode: "monthly".into(),
                 quota_gb: 1000.0,
                 accounting: "both".into(),

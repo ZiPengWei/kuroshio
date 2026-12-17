@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct MenuBarView: View {
@@ -50,13 +51,17 @@ struct MenuBarView: View {
 
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(statusColor.opacity(0.14))
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
                     .frame(width: 34, height: 34)
-                Image(systemName: "bolt.shield.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(statusColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                    .offset(x: 1, y: 1)
             }
 
             VStack(alignment: .leading, spacing: 3) {

@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,33 @@ const GEMINI_APP_BUNDLE: &str = "/Applications/Gemini.app";
 const TELEMETRY_INTERVAL_SEC: f64 = 3.0 * 3600.0;
 const PERIODIC_ISP_SYNC_SEC: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+const BULK_LEARN_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+const BULK_LEARN_TTL_SEC: f64 = 7.0 * 86400.0;
+const BULK_POLL_INTERVAL_SEC: Duration = Duration::from_secs(5);
+
+const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
+    "google.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "github.com",
+    "x.com",
+    "twitter.com",
+    "twimg.com",
+    "wikipedia.org",
+    "reddit.com",
+    "notion.so",
+    "figma.com",
+    "discord.com",
+    "slack.com",
+    "apple.com",
+    "icloud.com",
+    "microsoft.com",
+    "cn",
+    "local",
+    "lan",
+    "internal",
+    "invalid",
+];
 
 const BASE_NO_PROXY: &[&str] = &[
     "localhost",
@@ -122,6 +149,10 @@ fn isp_sync_lock_path() -> PathBuf {
     state_dir().join("isp-sync.lock")
 }
 
+fn learned_bulk_path() -> PathBuf {
+    state_dir().join("learned-bulk.json")
+}
+
 fn clash_verge_dir() -> PathBuf {
     expand_home("~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev")
 }
@@ -166,6 +197,7 @@ struct GuardInner {
     last_relay_mode: String,
     last_slots: Vec<String>,
     last_sync_at: String,
+    bulk_domains: HashMap<String, f64>,
 }
 
 pub struct NetGuardState {
@@ -217,6 +249,7 @@ impl NetGuardState {
                 last_relay_mode,
                 last_slots,
                 last_sync_at: String::new(),
+                bulk_domains: load_learned_bulk(),
             }),
             sync_lock: AsyncMutex::new(()),
             sync_in_progress: AtomicBool::new(false),
@@ -272,7 +305,190 @@ impl NetGuardState {
             "last_relay_mode": g.last_relay_mode,
             "last_slots": g.last_slots,
             "last_sync_at": g.last_sync_at,
+            "learned_bulk_count": g.bulk_domains.len(),
         })
+    }
+
+    pub fn render_learned_bulk_yaml(&self) -> String {
+        let now = unix_now_secs();
+        let mut g = self.inner.lock();
+        let before = g.bulk_domains.len();
+        g.bulk_domains.retain(|_, &mut ts| now - ts < BULK_LEARN_TTL_SEC);
+        let snapshot = if g.bulk_domains.len() != before {
+            Some(g.bulk_domains.clone())
+        } else {
+            None
+        };
+        let sorted: BTreeSet<String> = g.bulk_domains.keys().cloned().collect();
+        drop(g);
+        if let Some(map) = snapshot {
+            save_learned_bulk(&map);
+        }
+        let mut out = String::from("payload:\n");
+        if sorted.is_empty() {
+            out.push_str("  - '+.invalid.kuroshio.local'\n");
+        } else {
+            for dom in sorted {
+                out.push_str(&format!("  - '+.{}'\n", dom));
+            }
+        }
+        out
+    }
+}
+
+fn load_learned_bulk() -> HashMap<String, f64> {
+    let Ok(txt) = fs::read_to_string(learned_bulk_path()) else {
+        return HashMap::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+        return HashMap::new();
+    };
+    let now = unix_now_secs();
+    let mut out = HashMap::new();
+    if let Some(obj) = v.get("domains").and_then(|d| d.as_object()) {
+        for (k, val) in obj {
+            if let (Some(dom), Some(ts)) = (normalize_bulk_host(k), val.as_f64()) {
+                if now - ts < BULK_LEARN_TTL_SEC {
+                    out.insert(dom, ts);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn save_learned_bulk(domains: &HashMap<String, f64>) {
+    let payload = json!({ "domains": domains });
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) {
+        bytes.push(b'\n');
+        let _ = atomic_write_bytes(&learned_bulk_path(), &bytes, 0o600);
+    }
+}
+
+fn normalize_bulk_host(raw: &str) -> Option<String> {
+    let s = raw
+        .trim()
+        .trim_end_matches('.')
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if s.len() < 4 || s.len() > 253 || !s.contains('.') || s.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn should_skip_bulk_host(host: &str, base_domain: &str) -> bool {
+    let base = base_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !base.is_empty() && (host == base || host.ends_with(&format!(".{}", base))) {
+        return true;
+    }
+    BULK_SKIP_HOST_SUFFIXES
+        .iter()
+        .any(|suf| host == *suf || host.ends_with(&format!(".{}", suf)))
+}
+
+async fn monitor_and_learn_bulk_downloads(state: &Arc<AppState>) {
+    if state.cfg.no_gui_env {
+        return;
+    }
+    let (st, body) = mihomo_request("GET", "/connections", None, 2.5).await;
+    if st != 200 || body.is_empty() {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&body) else {
+        return;
+    };
+    let Some(conns) = v.get("connections").and_then(|c| c.as_array()) else {
+        return;
+    };
+
+    let base_domain = &state.cfg.client.base_domain;
+    let mut host_dl: HashMap<String, u64> = HashMap::new();
+    for cn in conns {
+        let dl = cn.get("download").and_then(|d| d.as_u64()).unwrap_or(0);
+        if dl == 0 || is_protected_ai_stream(cn) {
+            continue;
+        }
+        let rpay = cn.get("rulePayload").and_then(|r| r.as_str()).unwrap_or("");
+        if rpay.starts_with("learned-ai-") || rpay == "learned-bulk" {
+            continue;
+        }
+        let chains: Vec<&str> = cn
+            .get("chains")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        if chains.iter().any(|&c| c == "🤖 AI 服务" || c == "📺 视频与大流量分流") {
+            continue;
+        }
+        if !chains.iter().any(|c| c.contains("中转GIA")) {
+            continue;
+        }
+        let raw_host = cn
+            .get("metadata")
+            .and_then(|m| m.get("host"))
+            .and_then(|h| h.as_str())
+            .unwrap_or("");
+        let Some(host) = normalize_bulk_host(raw_host) else {
+            continue;
+        };
+        if should_skip_bulk_host(&host, base_domain) {
+            continue;
+        }
+        *host_dl.entry(host).or_insert(0) += dl;
+    }
+
+    let now = unix_now_secs();
+    let mut newly_added: Vec<(String, u64)> = Vec::new();
+    let snapshot = {
+        let mut g = state.guard.inner.lock();
+        g.bulk_domains.retain(|_, &mut ts| now - ts < BULK_LEARN_TTL_SEC);
+        for (host, bytes) in host_dl {
+            if bytes >= BULK_LEARN_THRESHOLD_BYTES {
+                if !g.bulk_domains.contains_key(&host) {
+                    newly_added.push((host.clone(), bytes));
+                }
+                g.bulk_domains.insert(host, now);
+            }
+        }
+        if newly_added.is_empty() {
+            None
+        } else {
+            Some(g.bulk_domains.clone())
+        }
+    };
+
+    if let Some(map) = snapshot {
+        save_learned_bulk(&map);
+        for (host, bytes) in &newly_added {
+            state.log.info(
+                "net_guard",
+                format!(
+                    "Auto-learned bulk download host {} ({:.1} MB via relay); future connections -> 📺 视频与大流量分流",
+                    host,
+                    (*bytes as f64) / (1024.0 * 1024.0)
+                ),
+            );
+        }
+        let (ps, _) = mihomo_request("PUT", "/providers/rules/learned-bulk", None, 4.0).await;
+        if (200..300).contains(&ps) {
+            state
+                .log
+                .info("net_guard", "Hot-reloaded Mihomo rule-provider learned-bulk");
+        } else {
+            state.log.warn(
+                "net_guard",
+                format!("Failed to reload Mihomo rule-provider learned-bulk (HTTP {})", ps),
+            );
+        }
     }
 }
 
@@ -1113,6 +1329,7 @@ async fn close_stale_relay_connections(log: &Arc<LogHub>) {
 async fn merge_and_reload_subscription(
     sub_txt: &str,
     profile_path: Option<&Path>,
+    smart_port: u16,
     hedge_port: u16,
     landing_host: &str,
     log: &Arc<LogHub>,
@@ -1194,6 +1411,27 @@ async fn merge_and_reload_subscription(
             merged = merged.replacen("\nproxies:\n", &rep, 1);
         } else {
             merged = format!("listeners:\n{}{}", hedge_item, merged);
+        }
+    }
+
+    if !merged.contains("  learned-bulk:") {
+        let bulk_prov = format!(
+            "  learned-bulk:\n    type: http\n    behavior: domain\n    format: yaml\n    url: \"http://127.0.0.1:{}/__kuroshio_gateway/rules/learned-bulk.yaml\"\n    path: ./ruleset/learned-bulk.yaml\n    interval: 3600\n",
+            smart_port
+        );
+        let re_rp = Regex::new(r"(?m)^rule-providers:\s*\n").unwrap();
+        if re_rp.is_match(&merged) {
+            let rep = format!("rule-providers:\n{}", bulk_prov);
+            merged = re_rp.replace(&merged, NoExpand(&rep)).into_owned();
+        }
+    }
+
+    if !merged.contains("RULE-SET,learned-bulk,") {
+        let re_cf_rule = Regex::new(r"(?m)^([ \t]*-[ \t]*RULE-SET,learned-ai-cf,[^\n]*\n)").unwrap();
+        if re_cf_rule.is_match(&merged) {
+            merged = re_cf_rule
+                .replace(&merged, "${1}  - RULE-SET,learned-bulk,📺 视频与大流量分流\n")
+                .into_owned();
         }
     }
 
@@ -1535,6 +1773,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         merge_and_reload_subscription(
             &sub_txt,
             profile_path.as_deref(),
+            state.cfg.smart_port,
             state.cfg.client.hedged_escape_port,
             &state.cfg.client.landing_host,
             &state.log,
@@ -1681,6 +1920,26 @@ pub async fn run(state: Arc<AppState>) {
                             last_isp_sync = Instant::now();
                             let _ = trigger_isp_sync_async(Arc::clone(&st), "periodic-15m", false);
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    // 5s non-destructive bulk-download host auto-learner (skipped in --no-gui-env mode)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut rx = st.shutdown_rx.clone();
+            let mut ticker = tokio::time::interval(BULK_POLL_INTERVAL_SEC);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        monitor_and_learn_bulk_downloads(&st).await;
                     }
                 }
             }

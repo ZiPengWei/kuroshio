@@ -3,12 +3,24 @@ import CoreGraphics
 import Foundation
 
 guard CommandLine.arguments.count >= 2 else {
-    fputs("Usage: render-icon.swift <output.iconset>\n", stderr)
+    fputs("Usage: render-icon.swift <output.iconset> [logo.png]\n", stderr)
     exit(2)
 }
 
 let outDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+let scriptDir = URL(fileURLWithPath: CommandLine.arguments[0])
+    .standardizedFileURL
+    .deletingLastPathComponent()
+let defaultLogoURL = URL(fileURLWithPath: "../../../assets/logo.png", relativeTo: scriptDir)
+    .standardizedFileURL
+let logoURL: URL = CommandLine.arguments.count >= 3
+    ? URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL
+    : defaultLogoURL
+let sourceImage: NSImage? = FileManager.default.fileExists(atPath: logoURL.path)
+    ? NSImage(contentsOf: logoURL)
+    : nil
 
 let specs: [(String, Int)] = [
     ("icon_16x16.png", 16),
@@ -43,19 +55,34 @@ func renderIcon(px: Int) -> Data? {
     defer { NSGraphicsContext.restoreGraphicsState() }
     guard let gctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
     NSGraphicsContext.current = gctx
+    gctx.imageInterpolation = .high
     let ctx = gctx.cgContext
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
+    ctx.interpolationQuality = .high
+    ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
 
+    if let img = sourceImage {
+        let dest = NSRect(x: 0, y: 0, width: size, height: size)
+        img.draw(
+            in: dest,
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0,
+            respectFlipped: true,
+            hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
+        )
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    // Fallback vector shield icon when assets/logo.png is absent
     let inset = size * 0.08
     let rect = CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
     let radius = rect.width * 0.225
     let squircle = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.clip()
-
     let cs = CGColorSpaceCreateDeviceRGB()
     let colors = [
         CGColor(red: 0.05, green: 0.10, blue: 0.22, alpha: 1.0),
@@ -70,58 +97,14 @@ func renderIcon(px: Int) -> Data? {
             options: []
         )
     }
-
-    let glowColors = [
-        CGColor(red: 0.45, green: 0.84, blue: 1.0, alpha: 0.30),
-        CGColor(red: 0.45, green: 0.84, blue: 1.0, alpha: 0.0),
-    ] as CFArray
-    if let glow = CGGradient(colorsSpace: cs, colors: glowColors, locations: [0.0, 1.0]) {
-        let center = CGPoint(x: rect.midX, y: rect.maxY - rect.height * 0.18)
-        ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: rect.width * 0.65, options: [])
-    }
     ctx.restoreGState()
-
-    ctx.addPath(squircle)
-    ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.20))
-    ctx.setLineWidth(max(1.0, size * 0.012))
-    ctx.strokePath()
-
-    let cx = size * 0.50
-    let topY = size * 0.78
-    let shoulderY = size * 0.69
-    let midY = size * 0.47
-    let botY = size * 0.22
-    let halfW = size * 0.23
-
-    let shield = CGMutablePath()
-    shield.move(to: CGPoint(x: cx, y: topY))
-    shield.addLine(to: CGPoint(x: cx + halfW, y: shoulderY))
-    shield.addLine(to: CGPoint(x: cx + halfW, y: midY))
-    shield.addQuadCurve(to: CGPoint(x: cx, y: botY), control: CGPoint(x: cx + halfW * 0.86, y: size * 0.30))
-    shield.addQuadCurve(to: CGPoint(x: cx - halfW, y: midY), control: CGPoint(x: cx - halfW * 0.86, y: size * 0.30))
-    shield.addLine(to: CGPoint(x: cx - halfW, y: shoulderY))
-    shield.closeSubpath()
-
-    ctx.saveGState()
-    ctx.addPath(shield)
-    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.94))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    let bolt = CGMutablePath()
-    bolt.move(to: CGPoint(x: cx + size * 0.025, y: size * 0.65))
-    bolt.addLine(to: CGPoint(x: cx - size * 0.085, y: size * 0.49))
-    bolt.addLine(to: CGPoint(x: cx - size * 0.005, y: size * 0.49))
-    bolt.addLine(to: CGPoint(x: cx - size * 0.035, y: size * 0.34))
-    bolt.addLine(to: CGPoint(x: cx + size * 0.088, y: size * 0.515))
-    bolt.addLine(to: CGPoint(x: cx + size * 0.008, y: size * 0.515))
-    bolt.closeSubpath()
-
-    ctx.addPath(bolt)
-    ctx.setFillColor(CGColor(red: 0.07, green: 0.27, blue: 0.56, alpha: 1.0))
-    ctx.fillPath()
-
     return rep.representation(using: .png, properties: [:])
+}
+
+if sourceImage != nil {
+    fputs("[render-icon] Rendering iconset from \(logoURL.path)\n", stderr)
+} else {
+    fputs("[render-icon] WARNING: logo.png not found at \(logoURL.path), using fallback vector icon\n", stderr)
 }
 
 for (name, px) in specs {

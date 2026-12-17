@@ -31,17 +31,17 @@
 
 ## 核心特性
 
-- **单文件声明式编排，零硬编码**：一份 `cluster.toml` 统一描述域名、落地节点、`0..N` 台阶梯中转、Cloudflare DNS/mTLS、路由策略、多渠道通知与客户端配置；本地可先 `render` 完整审计全部渲染产物，再 `apply` 幂等下发。
+- **单文件声明式编排，全链路自动地域识别**：一份 `cluster.toml` 统一描述域名、任意海外地区落地节点（美/新/德/日/港/韩/欧等）、`0..N` 台阶梯中转、Cloudflare DNS/mTLS、路由策略、多渠道通知与客户端配置；零硬编码地域名称，`AUTO` / `auto` 字段会在 `./deploy.py detect`、`apply` 与服务端运行期自动识别国家/地区、国旗 Emoji 与最近 Cloudflare 机房 `colo`。
 - **双拓扑无缝伸缩（单机 / 阶梯中转池）**：
   - **纯单机落地模式（`0` 中转）**：仅 1 台海外 VPS 即可跑通 `VLESS + Reality (Vision)`、`Hysteria2` 端口跳跃、Cloudflare 三网优选边缘出口、5 生态防送中检测与纯 Rust 管制台。
-  - **阶梯中转池模式（`1 落地 + N 中转`）**：同时支持双栈 DNAT 中转（`dual_stack_dnat`）与纯 IPv4 VPC/NAT 桥接中转（`ipv4_nat_bridge`）混编；内建 `4×384KB` 稳态尾部带宽探针与热滞回（`confirm_enter` / `confirm_exit`）、低带宽保底中转 **`ai_exclusive`** 专用模式（仅屏蔽普通流量探针 `/probe/relay-204`，保留 AI/逃生链路）以及按当前活跃中转**动态重写 Hysteria2 Brutal 速率**。
+  - **阶梯中转池模式（`1 落地 + N 中转`）**：同时支持双栈 DNAT 中转（`dual_stack_dnat`）与纯 IPv4 VPC/NAT 桥接中转（`ipv4_nat_bridge`）混编；内建 `4×384KB` 稳态尾部带宽探针与热滞回（`confirm_enter` / `confirm_exit`）、可选 **`ai_exclusive`** 专用模式（默认 `false`，30M 不限流量保底中转亦可正常承载低延迟网页浏览；显式设为 `true` 时仅屏蔽 `/probe/relay-204`）以及按当前活跃中转**动态重写 Hysteria2 Brutal 速率**。`⚡ 自动最优` 与 `🛡️ AI 零丢包自动容灾` 采用严格 `fallback` 优先级（**中转专线 → 落地原生直连 Hy2/Reality → CF优选最后灾备**），防止 CF 免费节点空载 ping 较低时劫持日常网页与 AI 流量。
 - **超轻量纯 Rust 静态管制台（`kuroshio-console`）**：
   - 静态 musl 链接仅约 **`1.4 MB`**，运行内存 **`< 2 MB`**，零外部数据库，纯原生前端单页 + 内联 SVG（浅色和纸 / 深色墨韵双主题）。
   - **动态 `1+N` 流量账本**：支持按月重置、每日定时刷新、不限流量三种周期及双向/单向计费，并支持网页端实时手动校准已用流量。
   - **两级时序遥测库（`24h @ 2m` + `7d @ 30m P95`）**：持续采集各中转实测带宽、中国电信/联通/移动三网回程 RTT 与丢包率、落地机实时吞吐，支持重启后从巡检日志自动回填历史曲线。
   - **6 渠道告警推送（内建 SSRF 拦截）**：原生支持企业微信、Telegram Bot、Bark、钉钉、飞书/Lark 与自定义公网 HTTPS Webhook，网页端配置密钥自动脱敏与一键测试。
 - **专为 AI / Coding Agent 优化的传输与客户端套件**：
-  - 服务端启用本地 Unbound `serve-expired` 0ms 乐观 DoT 缓存、TCP BBR + FQ + 薄流优化、AI API TLS 1.3 会话预热，以及前置大体积二进制与 **AI 模型权重 CDN 分流**（`cdn.hf.co` / `xethub.hf.co` / `r2.cloudflarestorage.com` 等）+ `UDP:443 REJECT` 规则，避免大下载挤占中转配额。
+  - 服务端启用本地 Unbound `serve-expired` 0ms 乐观 DoT 缓存、TCP BBR + FQ + 薄流优化、AI API TLS 1.3 会话预热，以及前置大体积二进制、**AI 模型权重 CDN、云对象存储与下载器进程分流**（`cdn.hf.co` / `xethub.hf.co` / `r2.cloudflarestorage.com` / `s3.amazonaws.com` / `storage.googleapis.com` / `download.pytorch.org` / `aria2c` / `yt-dlp` 等）+ `UDP:443 REJECT` 规则；`📺 视频与大流量分流` 默认指向 **`🧭 落地直连极速容灾`（Hy2 → Reality → CF优选）**，避免大下载挤占中转配额或受 CF 抖动影响。
   - 可选客户端零依赖套件与 **原生 macOS 菜单栏网关 App（`Kuroshio Gateway.app`）**：内置单进程纯 Rust `kuroshio-gatewayd`（`:7898` 智能对冲代理 + `:7899` AI 热连接池加速网关 + `net_guard` 切网自愈 + `ai_learner` 旁路测速学习），并支持 `Gemini.app` 免 TUN 自动修复。
 - **零外部依赖 CLI**：`deploy.py` 仅使用 Python 3.9+ 标准库，内置纯 Python RFC 7748 X25519 Reality 公私钥派生与 TOML 回退解析器，开箱即可运行。
 
@@ -82,13 +82,15 @@ flowchart LR
 
 ```text
 kuroshio/
-├── deploy.py                    # 零依赖集群编排 CLI (init/validate/render/apply/doctor/backup)
+├── deploy.py                    # 零依赖集群编排 CLI (init/detect/validate/render/apply/doctor/backup)
+├── CHANGELOG.md                 # 中英双语版本更新日志（CI 自动发布为 GitHub Release Notes）
 ├── cluster.example.toml         # 完整带注释配置模板
 ├── examples/
 │   ├── single-node.toml         # 纯单机落地示例 (0 中转)
 │   └── multi-relay-pool.toml    # 1 落地 + 3 阶梯中转池示例
 ├── kuroshio_lib/
 │   ├── crypto.py                # 纯 Python RFC 7748 X25519 Reality 密钥与令牌生成
+│   ├── geo.py                   # 零依赖 VPS 出口国家/地区、国旗与 Cloudflare colo 自动识别
 │   ├── schema.py                # 12 段落声明式配置校验与默认值规范化
 │   ├── toml_compat.py           # Python 3.9+ TOML 兼容解析与带注释生成器
 │   └── renderer.py              # 落地 / 0..N 中转 / 管制台 / Clash / 客户端配置渲染器
@@ -136,6 +138,7 @@ cd kuroshio
 编辑 `cluster.toml` 填入你的 VPS IP、SSH 密钥路径、域名及 Cloudflare API Token（可选），然后校验并干跑渲染：
 
 ```bash
+./deploy.py detect -c cluster.toml --write   # 可选：自动探测各 VPS 地区、国旗与 CF colo 并写回配置
 ./deploy.py validate -c cluster.toml
 ./deploy.py render -c cluster.toml
 ```
@@ -209,14 +212,14 @@ python3 client/install_client.py status
 # 如需卸载：python3 client/install_client.py uninstall
 ```
 
-也可以直接打包 macOS 原生菜单栏应用（或从 GitHub Releases 下载 `Kuroshio-Gateway-macOS-arm64.zip`）：
+也可以直接打包 macOS 原生菜单栏应用（或从 [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases) 直接下载 `Kuroshio-Gateway-macOS-arm64.dmg` 拖拽安装 / `Kuroshio-Gateway-macOS-arm64.zip`）：
 
 ```bash
-./client/macos-app/build-app.sh --no-install   # 打包至 dist/macos-app/Kuroshio Gateway.app
+./client/macos-app/build-app.sh --no-install --package   # 产出 .app / .dmg / .zip 及 .sha256 至 dist/macos-app/
 ```
 
 套件核心能力：
-- **`client/macos-app/`（`Kuroshio Gateway.app`）**：原生 SwiftUI 菜单栏常驻 App（退出即停引擎并回退 GUI 代理环境变量，登录自启项 `KeepAlive=false`），内嵌单进程纯 Rust `kuroshio-gatewayd`，全量读取 `~/.config/kuroshio-client/config.json`（零硬编码），内置切网刷新、ISP 优选同步、一键免 TUN 修复、脱敏日志与动态管制台入口。
+- **`client/macos-app/`（`Kuroshio Gateway.app`）**：原生 SwiftUI 菜单栏常驻 App（采用仓库 `assets/logo.png` 黑潮徽标，退出即停引擎并回退 GUI 代理环境变量，登录自启项 `KeepAlive=false`），内嵌单进程纯 Rust `kuroshio-gatewayd`，全量读取 `~/.config/kuroshio-client/config.json`（零硬编码），内置切网刷新、ISP 优选同步、一键免 TUN 修复、脱敏日志、动态管制台入口，以及 **`≥ 20 MB` 无损大流量域名自动学习**（每 5 秒巡检 Mihomo 连接，发现陌生非 AI/非核心网页域名在中转专线上下载 ≥ 20 MB 时，不掐断当前连接，自动写入本地 `learned-bulk` 规则集并通过 `127.0.0.1:<port>/__kuroshio_gateway/rules/learned-bulk.yaml` 毫秒级热重载，让后续并发分块与续传自动切入 `📺 视频与大流量分流`）。
 - **`client/smart_proxy.py`（`:7898`）**：本地混合代理，代理关闭自动优雅回退直连（AI 核心域名受 `NEVER_DIRECT` 保护）；对 HTTPS CONNECT 隧道缓冲完整 TLS `ClientHello`，主路径超过 `1.35s` 未返回 `ServerHello` 即向 `:7895` 异构逃生端口并发对冲拨号。
 - **`client/ai_accel.py`（`:7899`）**：本地 AI 热连接池加速网关（ALPN `http/1.1` TLS 复用），支持 `route_aliases`（`/anthropic`、`/openai`）与 `/https/<host>/...`、Prompt Cache `tools` 键排序规范化、macOS `sips` 多模态图片自动瘦身、`>=32KB` 请求体 gzip（遇 `400/415/422` 自动回退）与 15s SSE `: kuroshio-keepalive` 防断流心跳。
 - **`client/net_guard.py`**：监听切网事件，通过 Mihomo Unix Socket / REST API 清理僵死连接，自动配置 macOS GUI 会话代理与 **`Gemini.app` 免 TUN 代理参数**（`EnableProxyResolver=true, DirectConnection=false`），并向管制台上报真实客户端侧 CF 优选延迟遥测。

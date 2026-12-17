@@ -13,6 +13,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from kuroshio_lib.crypto import generate_reality_keypair, x25519_scalar_mult
+from kuroshio_lib.geo import (
+    apply_detected_geo_to_config,
+    build_geo_record,
+    country_to_flag,
+    parse_cf_trace,
+)
 from kuroshio_lib.renderer import render_all
 from kuroshio_lib.schema import make_default_config, normalize_and_validate
 from kuroshio_lib.toml_compat import load_config_file, parse_toml_fallback, render_cluster_toml
@@ -42,8 +48,9 @@ class TestTomlCompatAndSchema(unittest.TestCase):
         parsed = parse_toml_fallback(toml_text)
         validated = normalize_and_validate(parsed)
         self.assertEqual(validated["domains"]["base_domain"], "example.org")
+        self.assertEqual(validated["domains"]["landing_fqdn"], "node.example.org")
         self.assertEqual(len(validated["relays"]), 3)
-        self.assertEqual([r["id"] for r in validated["relays"]], ["hk1", "hk2", "hk3"])
+        self.assertEqual([r["id"] for r in validated["relays"]], ["relay1", "relay2", "relay3"])
 
     def test_single_node_example_renders_cleanly(self) -> None:
         raw = load_config_file(REPO_ROOT / "examples/single-node.toml")
@@ -105,15 +112,27 @@ class TestDeployCli(unittest.TestCase):
 
 
 class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
-    def test_hk3_preset_and_client_config_defaults(self) -> None:
+    def test_relay3_preset_and_client_config_defaults(self) -> None:
         raw = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
         cfg = normalize_and_validate(raw)
         relays_by_id = {r["id"]: r for r in cfg["relays"]}
-        hk3 = relays_by_id["hk3"]
-        self.assertEqual(hk3["hy2_up_mbps"], 25)
-        self.assertEqual(hk3["hy2_down_mbps"], 28)
-        self.assertTrue(hk3["ai_exclusive"])
-        self.assertFalse(relays_by_id["hk1"]["ai_exclusive"])
+        relay3 = relays_by_id["relay3"]
+        self.assertEqual(relay3["hy2_up_mbps"], 25)
+        self.assertEqual(relay3["hy2_down_mbps"], 28)
+        self.assertFalse(relay3["ai_exclusive"])
+        self.assertFalse(relays_by_id["relay1"]["ai_exclusive"])
+
+        default_cfg = make_default_config(domain="example.org", relays_count=3)
+        self.assertFalse(default_cfg["relays"][2]["ai_exclusive"])
+
+        # Explicit ai_exclusive = True remains supported and validated
+        raw_explicit = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
+        for r in raw_explicit["relays"]:
+            if r["id"] == "relay3":
+                r["ai_exclusive"] = True
+        cfg_explicit = normalize_and_validate(raw_explicit)
+        relay3_explicit = next(r for r in cfg_explicit["relays"] if r["id"] == "relay3")
+        self.assertTrue(relay3_explicit["ai_exclusive"])
 
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
@@ -135,12 +154,41 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertIn("# Kuroshio-Relay-Mode: normal", yaml_txt)
             self.assertIn("/probe/relay-204", yaml_txt)
             self.assertIn("/probe/ai-204", yaml_txt)
+            self.assertEqual(cfg["domains"]["landing_fqdn"], "node.example.com")
+            self.assertIn("learned-ai-landing", yaml_txt)
+            self.assertIn("learned-ai-relay", yaml_txt)
+            self.assertNotIn("learned-ai-jp", yaml_txt)
+            self.assertNotIn("learned-ai-hk", yaml_txt)
             hf_ai_pos = yaml_txt.find("DOMAIN-SUFFIX,hf.co,🤖 AI 服务")
             self.assertNotEqual(hf_ai_pos, -1, "Missing hf.co AI service rule")
-            for cdn_dom in ("cdn.hf.co", "xethub.hf.co", "r2.cloudflarestorage.com"):
+            for cdn_dom in ("cdn.hf.co", "xethub.hf.co", "r2.cloudflarestorage.com", "storage.googleapis.com", "download.pytorch.org"):
                 cdn_pos = yaml_txt.find(cdn_dom)
                 self.assertNotEqual(cdn_pos, -1, f"Missing CDN offload rule for {cdn_dom}")
                 self.assertLess(cdn_pos, hf_ai_pos, f"{cdn_dom} must appear before hf.co AI rule")
+            self.assertIn("PROCESS-NAME,aria2c,📺 视频与大流量分流", yaml_txt)
+
+            def group_block(name: str) -> str:
+                marker = f'  - name: "{name}"\n'
+                start = yaml_txt.find(marker)
+                self.assertNotEqual(start, -1, f"Missing proxy-group {name}")
+                nxt = yaml_txt.find('\n  - name: "', start + len(marker))
+                end_sec = yaml_txt.find("\nrule-providers:", start)
+                end = min(x for x in (nxt, end_sec, len(yaml_txt)) if x != -1)
+                return yaml_txt[start:end]
+
+            auto_blk = group_block("⚡ 自动最优")
+            self.assertIn("    type: fallback", auto_blk)
+            self.assertLess(auto_blk.find("中转GIA主力"), auto_blk.find("中转GIA高速 (Hysteria2)"))
+            self.assertLess(auto_blk.find("中转GIA高速 (Hysteria2)"), auto_blk.find("Hysteria2 极速 (UDP直连)"))
+            self.assertLess(auto_blk.find("Hysteria2 极速 (UDP直连)"), auto_blk.find("Reality 极稳 (TCP直连)"))
+            self.assertLess(auto_blk.find("Reality 极稳 (TCP直连)"), auto_blk.find("CF优选1"))
+
+            direct_blk = group_block("🧭 落地直连极速容灾")
+            self.assertLess(direct_blk.find("Hysteria2 极速 (UDP直连)"), direct_blk.find("Reality 极稳 (TCP直连)"))
+            self.assertLess(direct_blk.find("Reality 极稳 (TCP直连)"), direct_blk.find("CF优选1"))
+
+            vid_blk = group_block("📺 视频与大流量分流")
+            self.assertLess(vid_blk.find("🧭 落地直连极速容灾"), vid_blk.find("📺 视频大流量自动选快"))
 
     def test_update_cf_sub_dynamic_brutal_rewrite_and_base64_nodes(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -159,22 +207,71 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             render_all(cfg, out)
             yaml_txt = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
             rt = json.loads((out / "landing/etc/kuroshio/cluster-runtime.json").read_text(encoding="utf-8"))
-            hk3 = next(r for r in rt["relays"] if r["id"] == "hk3")
+            relay3 = next(r for r in rt["relays"] if r["id"] == "relay3")
             relay_fqdn = rt["domains"]["relay_floating_fqdn"]
             land_up = int(rt["landing"]["hy2_up_mbps"])
             land_down = int(rt["landing"]["hy2_down_mbps"])
 
-            rewritten = mod.substitute_relay_tier_in_yaml(yaml_txt, relay_fqdn, hk3, "ai-exclusive")
+            rewritten = mod.substitute_relay_tier_in_yaml(yaml_txt, relay_fqdn, relay3, "ai-exclusive")
             self.assertIn("# Kuroshio-Relay-Mode: ai-exclusive", rewritten)
             self.assertIn('up: "25 Mbps"', rewritten)
             self.assertIn('down: "28 Mbps"', rewritten)
             self.assertIn(f'up: "{land_up} Mbps"', rewritten)
             self.assertIn(f'down: "{land_down} Mbps"', rewritten)
 
-            b64 = mod.build_base64_nodes(rt, ["104.16.1.1"], active_relay=hk3)
+            b64 = mod.build_base64_nodes(rt, ["104.16.1.1"], active_relay=relay3)
             decoded = base64.b64decode(b64).decode("utf-8")
             self.assertIn("upmbps=25&downmbps=28", decoded)
             self.assertIn(f"upmbps={land_up}&downmbps={land_down}", decoded)
+
+
+class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
+    def test_country_to_flag_and_cf_trace(self) -> None:
+        self.assertEqual(country_to_flag("SG"), "🇸🇬")
+        self.assertEqual(country_to_flag("us"), "🇺🇸")
+        self.assertEqual(country_to_flag("AUTO"), "🌐")
+        self.assertEqual(country_to_flag("AUTO", "🚅"), "🚅")
+
+        parsed = parse_cf_trace("ip=198.51.100.10\nloc=de\ncolo=fra\n")
+        self.assertEqual(parsed["loc"], "DE")
+        self.assertEqual(parsed["colo"], "FRA")
+        self.assertEqual(parsed["ip"], "198.51.100.10")
+
+    def test_apply_detected_geo_and_explicit_region_normalization(self) -> None:
+        cfg = make_default_config(domain="example.org", relays_count=2)
+        apply_detected_geo_to_config(
+            cfg,
+            build_geo_record(ip="198.51.100.20", region_code="SG", colo="SIN"),
+            {"relay1": build_geo_record(ip="198.51.100.21", region_code="HK", colo="HKG")},
+        )
+        self.assertEqual(cfg["landing"]["region_code"], "SG")
+        self.assertEqual(cfg["landing"]["flag_emoji"], "🇸🇬")
+        self.assertEqual(cfg["landing"]["label"], "新加坡原生主力")
+        self.assertEqual(cfg["cloudflare"]["target_colo"], "SIN")
+        self.assertEqual(cfg["project"]["region_badge"], "SG / SIN")
+        relay1 = next(r for r in cfg["relays"] if r["id"] == "relay1")
+        self.assertEqual(relay1["flag_emoji"], "🇭🇰")
+        self.assertTrue(relay1["label"].startswith("香港"))
+
+        raw = make_default_config(domain="example.org", relays_count=0)
+        raw["landing"]["region_code"] = "US"
+        raw["landing"]["flag_emoji"] = "auto"
+        validated = normalize_and_validate(raw)
+        self.assertEqual(validated["landing"]["flag_emoji"], "🇺🇸")
+        self.assertEqual(validated["project"]["region_badge"], "US")
+
+    def test_extract_release_notes_bilingual(self) -> None:
+        script = REPO_ROOT / "scripts/extract_release_notes.py"
+        for tag in ("v1.2.0", "v1.1.0", "v1.0.0"):
+            res = subprocess.run(
+                [sys.executable, str(script), tag],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
+            self.assertIn("English", res.stdout, f"{tag} missing English section")
+            if tag in ("v1.2.0", "v1.1.0"):
+                self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 # =============================================================================
 # Kuroshio (黑潮) 完整配置模板（请运行 ./deploy.py init 生成专属密钥版 cluster.toml）
+# 提示：支持全球任意地区 VPS（US/SG/DE/JP/HK/KR 等），AUTO/auto 字段会在 detect/apply 与运行期自动识别
 # 安全提醒：切勿将填入真实密钥的 cluster.toml 提交至任何 Git 仓库
 # =============================================================================
 
@@ -7,13 +8,13 @@
 brand_name = "Kuroshio"
 brand_emblem = "KS"
 sub_profile_name = "Kuroshio-Edge"
-region_badge = "TOKYO / NRT"
+region_badge = "AUTO"
 timezone = "Asia/Shanghai"
 utc_offset_hours = 8
 
 [domains]
 base_domain = "example.com"
-landing_sub = "jp"
+landing_sub = "node"
 edge_sub = "edge"
 ipv6_sub = "v6"
 relay_floating_sub = "relay"
@@ -27,7 +28,7 @@ api_key = ""
 zone_id = ""
 enable_authenticated_origin_pulls = true
 preferred_update_interval_hours = 4
-target_colo = "NRT"
+target_colo = "AUTO"
 preferred_seeds_ct = ["172.64.229.50", "172.64.229.88", "172.64.229.156", "104.18.42.150"]
 preferred_seeds_cmcc = ["104.17.213.216", "172.64.144.141", "104.18.38.98", "162.159.153.4"]
 preferred_seeds_cu = ["172.64.229.97", "104.17.24.10", "172.66.44.10", "198.41.200.53"]
@@ -52,9 +53,9 @@ console_initial_password = "CHANGE_ME_VIA_DEPLOY_INIT"
 
 [landing]
 id = "landing"
-label = "东京原生主力"
-flag_emoji = "🇯🇵"
-region_code = "JP"
+label = "海外原生主力"
+flag_emoji = "auto"
+region_code = "AUTO"
 ssh_host = "198.51.100.10"
 ssh_port = 22
 ssh_user = "root"
@@ -132,10 +133,11 @@ route_aliases = { anthropic = "api.anthropic.com:443", openai = "api.openai.com:
 
 # 阶梯中转专线池（0..N 台；设为 relays = [] 即为纯单机落地模式）
 [[relays]]
-id = "hk1"
-label = "HK1主力节点(1G·月流量包)"
-flag_emoji = "🇭🇰"
-subdomain = "hk1"
+id = "relay1"
+label = "中转主力节点(1G·月流量包)"
+flag_emoji = "auto"
+region_code = "AUTO"
+subdomain = "relay1"
 priority = 1
 ssh_host = "203.0.113.11"
 ssh_port = 22
@@ -159,10 +161,11 @@ throttle_exit_mbps = 15.0
 throttled_probe_interval_sec = 3600
 
 [[relays]]
-id = "hk2"
-label = "HK2次主力节点(200M·每日刷新)"
-flag_emoji = "🇭🇰"
-subdomain = "hk2"
+id = "relay2"
+label = "中转次主力节点(200M·每日刷新)"
+flag_emoji = "auto"
+region_code = "AUTO"
+subdomain = "relay2"
 priority = 2
 ssh_host = "203.0.113.12"
 ssh_port = 22

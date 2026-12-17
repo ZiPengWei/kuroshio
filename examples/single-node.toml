@@ -1,13 +1,13 @@
-# Kuroshio 示例 1：纯单机落地模式（仅 1 台 VPS，relays = []）
+# Kuroshio 示例 1：纯单机落地模式（仅 1 台海外 VPS，relays = []；AUTO 字段会在 detect/apply/运行期自动识别地区与国旗）
 [project]
 brand_name = "Kuroshio"
 brand_emblem = "KS"
 sub_profile_name = "Kuroshio-Solo"
-region_badge = "TOKYO / NRT"
+region_badge = "AUTO"
 
 [domains]
 base_domain = "example.com"
-landing_sub = "jp"
+landing_sub = "node"
 edge_sub = "edge"
 ipv6_sub = "v6"
 relay_floating_sub = "relay"
@@ -15,7 +15,7 @@ relay_floating_sub = "relay"
 [cloudflare]
 auth_mode = "token"
 api_token = ""
-target_colo = "NRT"
+target_colo = "AUTO"
 
 [secrets]
 vless_uuid = "00000000-0000-4000-8000-000000000001"
@@ -36,9 +36,9 @@ console_initial_password = "SOLO_EXAMPLE_ADMIN_PASS"
 
 [landing]
 id = "landing"
-label = "东京原生单机"
-flag_emoji = "🇯🇵"
-region_code = "JP"
+label = "海外原生单机"
+flag_emoji = "auto"
+region_code = "AUTO"
 ssh_host = "198.51.100.10"
 public_ipv4 = "198.51.100.10"
 public_ipv6 = "2001:db8::10"

@@ -11,6 +11,7 @@ from .crypto import (
     gen_uuid4,
     generate_reality_keypair,
 )
+from .geo import country_to_flag, format_region_badge, normalize_region_code
 
 DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
@@ -91,9 +92,9 @@ def make_default_config(
     emblem = "".join(ch for ch in brand_name.upper() if ch.isalnum())[:2] or "KS"
     relays: List[Dict[str, Any]] = []
     presets = [
-        ("hk1", "HK1主力节点(1G·月流量包)", "hk1", "203.0.113.11", "2001:db8:1::11", "dual_stack_dnat", "monthly", 500.0, 50, 300, 8.0, 15.0, 3600, False),
-        ("hk2", "HK2次主力节点(200M·每日刷新)", "hk2", "203.0.113.12", "2001:db8:2::12", "dual_stack_dnat", "daily", 20.0, 45, 200, 8.0, 15.0, 600, False),
-        ("hk3", "HK3保底节点(30M·不限流量)", "hk3", "203.0.113.13", "", "ipv4_nat_bridge", "unlimited", 0.0, 25, 28, 3.0, 6.0, 600, True),
+        ("relay1", "中转主力节点(1G·月流量包)", "relay1", "203.0.113.11", "2001:db8:1::11", "dual_stack_dnat", "monthly", 500.0, 50, 300, 8.0, 15.0, 3600, False),
+        ("relay2", "中转次主力节点(200M·每日刷新)", "relay2", "203.0.113.12", "2001:db8:2::12", "dual_stack_dnat", "daily", 20.0, 45, 200, 8.0, 15.0, 600, False),
+        ("relay3", "中转保底节点(30M·不限流量)", "relay3", "203.0.113.13", "", "ipv4_nat_bridge", "unlimited", 0.0, 25, 28, 3.0, 6.0, 600, False),
     ]
     for i in range(max(0, relays_count)):
         if i < len(presets):
@@ -101,7 +102,7 @@ def make_default_config(
         else:
             idx = i + 1
             rid = f"relay{idx}"
-            label = f"Relay{idx}专线节点"
+            label = f"中转专线节点#{idx}"
             sub = rid
             ip4 = f"203.0.113.{10 + idx}"
             ip6 = ""
@@ -114,7 +115,8 @@ def make_default_config(
         relays.append({
             "id": rid,
             "label": label,
-            "flag_emoji": "🇭🇰",
+            "flag_emoji": "auto",
+            "region_code": "AUTO",
             "subdomain": sub,
             "priority": i + 1,
             "ssh_host": ip4,
@@ -145,13 +147,13 @@ def make_default_config(
             "brand_name": brand_name,
             "brand_emblem": emblem,
             "sub_profile_name": f"{brand_name}-Edge",
-            "region_badge": "TOKYO / NRT",
+            "region_badge": "AUTO",
             "timezone": "Asia/Shanghai",
             "utc_offset_hours": 8,
         },
         "domains": {
             "base_domain": domain,
-            "landing_sub": "jp",
+            "landing_sub": "node",
             "edge_sub": "edge",
             "ipv6_sub": "v6",
             "relay_floating_sub": "relay",
@@ -164,7 +166,7 @@ def make_default_config(
             "zone_id": "",
             "enable_authenticated_origin_pulls": True,
             "preferred_update_interval_hours": 4,
-            "target_colo": "NRT",
+            "target_colo": "AUTO",
             "preferred_seeds_ct": list(DEFAULT_SEEDS_CT),
             "preferred_seeds_cmcc": list(DEFAULT_SEEDS_CMCC),
             "preferred_seeds_cu": list(DEFAULT_SEEDS_CU),
@@ -172,9 +174,9 @@ def make_default_config(
         "secrets": secrets_block,
         "landing": {
             "id": "landing",
-            "label": "东京原生主力",
-            "flag_emoji": "🇯🇵",
-            "region_code": "JP",
+            "label": "海外原生主力",
+            "flag_emoji": "auto",
+            "region_code": "AUTO",
             "ssh_host": "198.51.100.10",
             "ssh_port": 22,
             "ssh_user": "root",
@@ -302,6 +304,22 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     # Validate landing
     landing = cfg["landing"]
+    landing["region_code"] = normalize_region_code(landing.get("region_code"))
+    l_flag = str(landing.get("flag_emoji") or "").strip()
+    if l_flag.lower() in ("", "auto"):
+        landing["flag_emoji"] = (
+            country_to_flag(landing["region_code"], "🌐")
+            if landing["region_code"] != "AUTO"
+            else "🌐"
+        )
+    cf["target_colo"] = str(cf.get("target_colo") or "AUTO").strip().upper() or "AUTO"
+    proj = cfg["project"]
+    r_badge = str(proj.get("region_badge") or "").strip()
+    if r_badge.upper() in ("", "AUTO"):
+        if landing["region_code"] != "AUTO":
+            proj["region_badge"] = format_region_badge(landing["region_code"], cf["target_colo"])
+        else:
+            proj["region_badge"] = "AUTO"
     if landing.get("public_ipv4"):
         try:
             ipaddress.IPv4Address(str(landing["public_ipv4"]))
@@ -364,7 +382,8 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
         else:
             seen_ids = {"landing"}
             relay_defaults = {
-                "flag_emoji": "🇭🇰",
+                "flag_emoji": "auto",
+                "region_code": "AUTO",
                 "ssh_port": 22,
                 "ssh_user": "root",
                 "ssh_key": "~/.ssh/id_ed25519",
@@ -399,6 +418,14 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
                 seen_ids.add(rid)
                 r["id"] = rid
                 r.setdefault("label", rid.upper())
+                r["region_code"] = normalize_region_code(r.get("region_code"))
+                rf = str(r.get("flag_emoji") or "").strip()
+                if rf.lower() in ("", "auto"):
+                    r["flag_emoji"] = (
+                        country_to_flag(r["region_code"], "🚅")
+                        if r["region_code"] != "AUTO"
+                        else "🚅"
+                    )
                 r["priority"] = int(r.get("priority", idx + 1))
                 sub = str(r.get("subdomain", rid)).strip().lower()
                 if not SUBLABEL_RE.match(sub):

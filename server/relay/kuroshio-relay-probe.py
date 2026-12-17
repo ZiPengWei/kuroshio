@@ -15,12 +15,56 @@ import os
 import socketserver
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
-from typing import Tuple
+from typing import Dict, Tuple
 
 LISTEN_HOST = os.environ.get("KUROSHIO_PROBE_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("KUROSHIO_PROBE_PORT", "9449"))
+GEO_CACHE_TTL_SEC = 6 * 3600
+_GEO_LOCK = threading.Lock()
+_GEO_CACHE: Dict[str, object] = {"ts": 0.0, "region": "", "colo": ""}
+
+
+def _refresh_geo_cache() -> None:
+    try:
+        req = urllib.request.Request(
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            headers={"User-Agent": "Kuroshio-RelayProbe/1.2"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            body = resp.read(2048).decode("utf-8", errors="ignore")
+        kv = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+        loc = kv.get("loc", "").strip().upper()
+        if len(loc) != 2 or not loc.isalpha() or loc in ("XX", "T1"):
+            loc = ""
+        colo = kv.get("colo", "").strip().upper()
+        with _GEO_LOCK:
+            _GEO_CACHE["ts"] = time.time()
+            if loc:
+                _GEO_CACHE["region"] = loc
+            if colo:
+                _GEO_CACHE["colo"] = colo
+    except Exception:
+        with _GEO_LOCK:
+            _GEO_CACHE["ts"] = time.time() - GEO_CACHE_TTL_SEC + 300.0
+
+
+def get_cached_geo() -> Tuple[str, str]:
+    now = time.time()
+    need_refresh = False
+    with _GEO_LOCK:
+        ts = float(_GEO_CACHE.get("ts", 0.0))
+        region = str(_GEO_CACHE.get("region", ""))
+        colo = str(_GEO_CACHE.get("colo", ""))
+        if now - ts >= GEO_CACHE_TTL_SEC:
+            _GEO_CACHE["ts"] = now - GEO_CACHE_TTL_SEC + 60.0
+            need_refresh = True
+    if need_refresh:
+        threading.Thread(target=_refresh_geo_cache, daemon=True).start()
+    return region, colo
 
 
 def load_token() -> str:
@@ -108,7 +152,15 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "ts": int(time.time())})
         elif self.path == "/__kuroshio_netstat":
             iface, rx, tx = read_nic_counters()
-            self._send_json({"iface": iface, "rx_bytes": rx, "tx_bytes": tx, "ts": int(time.time())})
+            region, colo = get_cached_geo()
+            self._send_json({
+                "iface": iface,
+                "rx_bytes": rx,
+                "tx_bytes": tx,
+                "region": region,
+                "colo": colo,
+                "ts": int(time.time()),
+            })
         else:
             self._send_404()
 
@@ -122,6 +174,7 @@ def main() -> int:
     if not PROBE_TOKEN:
         print("ERROR: missing probe token", file=sys.stderr)
         return 1
+    threading.Thread(target=_refresh_geo_cache, daemon=True).start()
     srv = ThreadedHTTPServer((LISTEN_HOST, LISTEN_PORT), ProbeHandler)
     srv.serve_forever()
     return 0

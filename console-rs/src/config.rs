@@ -86,7 +86,7 @@ fn default_sub_profile_name() -> String {
     "Kuroshio".to_string()
 }
 fn default_region_badge() -> String {
-    "Tokyo Native · Dual-Stack".to_string()
+    "AUTO".to_string()
 }
 fn default_listen_addr() -> String {
     "127.0.0.1:19443".to_string()
@@ -98,7 +98,7 @@ fn default_base_domain() -> String {
     "example.com".to_string()
 }
 fn default_landing_host() -> String {
-    "jp.example.com".to_string()
+    "node.example.com".to_string()
 }
 fn default_edge_host() -> String {
     "edge.example.com".to_string()
@@ -112,7 +112,7 @@ fn default_relay_floating_host() -> String {
 fn default_allowed_hosts() -> Vec<String> {
     vec![
         "edge.example.com".to_string(),
-        "jp.example.com".to_string(),
+        "node.example.com".to_string(),
         "v6.example.com".to_string(),
     ]
 }

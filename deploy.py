@@ -3,6 +3,7 @@
 
 Commands:
   ./deploy.py init      Generate cluster.toml with fresh X25519 Reality keys, UUIDs & tokens
+  ./deploy.py detect    Auto-detect VPS country/region, flag emoji & Cloudflare colo over SSH
   ./deploy.py validate  Strictly validate cluster.toml / cluster.json
   ./deploy.py render    Render all Landing, Relay, Console, Clash & Client artifacts locally
   ./deploy.py apply     Idempotently deploy to Landing + 0..N Relay VPSs over SSH
@@ -25,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from kuroshio_lib import __version__
+from kuroshio_lib.geo import apply_detected_geo_to_config, detect_cluster_geo
 from kuroshio_lib.renderer import render_all
 from kuroshio_lib.schema import make_default_config, normalize_and_validate
 from kuroshio_lib.toml_compat import load_config_file, render_cluster_toml
@@ -347,8 +349,50 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
     print(f"✅ 中转节点 {rid} 部署完成")
 
 
+def cmd_detect(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+    raw = load_config_file(cfg_path)
+    cfg = normalize_and_validate(raw)
+    print(f"正在通过 SSH 探测节点出口地区与最近 Cloudflare 机房: {cfg_path}")
+    landing_geo, relay_geos = detect_cluster_geo(cfg, _ssh_base_args, only="all")
+    if args.write:
+        target = raw
+        lines = apply_detected_geo_to_config(target, landing_geo, relay_geos)
+        if lines:
+            for ln in lines:
+                print(f"  {ln}")
+            toml_txt = render_cluster_toml(target)
+            cfg_path.write_text(toml_txt, encoding="utf-8")
+            os.chmod(cfg_path, 0o600)
+            print(f"✅ 已将识别结果写回 {cfg_path} (权限 0600)")
+        else:
+            print("⚠️  未能探测到有效地域信息，未修改配置文件。")
+    else:
+        lines = apply_detected_geo_to_config(cfg, landing_geo, relay_geos)
+        if lines:
+            for ln in lines:
+                print(f"  {ln}")
+            print("提示：如需自动写回 cluster.toml，请追加 --write。")
+        else:
+            print("⚠️  未能探测到有效地域信息（请检查 SSH 连通性）。")
+    return 0
+
+
 def cmd_apply(args: argparse.Namespace) -> int:
-    cfg = normalize_and_validate(load_config_file(Path(args.config)))
+    cfg_path = Path(args.config)
+    raw = load_config_file(cfg_path)
+    cfg = normalize_and_validate(raw)
+    if not args.dry_run and args.only in ("all", "landing", "relays"):
+        try:
+            landing_geo, relay_geos = detect_cluster_geo(cfg, _ssh_base_args, only=args.only)
+            lines = apply_detected_geo_to_config(cfg, landing_geo, relay_geos)
+            if lines:
+                print("=== 自动识别节点地域信息 ===")
+                for ln in lines:
+                    print(f"  {ln}")
+                cfg = normalize_and_validate(cfg)
+        except Exception as exc:
+            print(f"[提示] 自动地域识别跳过（回退默认配置）: {exc}")
     out_dir = REPO_ROOT / "dist" / "rendered"
     render_all(cfg, out_dir)
     if args.only in ("all", "dns"):
@@ -460,6 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=cmd_init)
+
+    p_det = sub.add_parser("detect", help="通过 SSH 自动识别各 VPS 出口国家/地区、国旗与 Cloudflare 机房")
+    p_det.add_argument("-c", "--config", default="cluster.toml")
+    p_det.add_argument("--write", action="store_true", help="将识别结果写回配置文件 (0600)")
+    p_det.set_defaults(func=cmd_detect)
 
     p_val = sub.add_parser("validate", help="严格校验 cluster.toml / cluster.json")
     p_val.add_argument("-c", "--config", default="cluster.toml")

@@ -53,7 +53,41 @@ impl HostRateTracker {
     }
 }
 
-pub fn build_meta(cfg: &ConsoleRuntimeConfig) -> Value {
+pub fn resolve_region_badge(
+    cfg: &ConsoleRuntimeConfig,
+    anti_cn: &Option<Value>,
+    cf_state: &Option<Value>,
+) -> String {
+    let raw = cfg.region_badge.trim();
+    if !raw.is_empty() && !raw.eq_ignore_ascii_case("AUTO") {
+        return raw.to_string();
+    }
+    if let Some(badge) = anti_cn
+        .as_ref()
+        .and_then(|v| v.get("detected_badge"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return badge.to_string();
+    }
+    if let Some(colo) = cf_state
+        .as_ref()
+        .and_then(|v| v.get("target_colo"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AUTO") && *s != "-")
+    {
+        return colo.to_string();
+    }
+    "GLOBAL · AUTO".to_string()
+}
+
+pub fn build_meta(
+    cfg: &ConsoleRuntimeConfig,
+    anti_cn: &Option<Value>,
+    cf_state: &Option<Value>,
+) -> Value {
     let sub_cf = format!("https://{}/sub/{}/clash.yaml", cfg.edge_host, cfg.sub_token);
     let sub_direct = format!("https://{}/sub/{}/clash.yaml", cfg.landing_host, cfg.sub_token);
     let nodes_cf = format!("https://{}/sub/{}/nodes.txt", cfg.edge_host, cfg.sub_token);
@@ -62,7 +96,7 @@ pub fn build_meta(cfg: &ConsoleRuntimeConfig) -> Value {
         "brand_name": cfg.brand_name,
         "brand_emblem": cfg.brand_emblem,
         "sub_profile_name": cfg.sub_profile_name,
-        "region_badge": cfg.region_badge,
+        "region_badge": resolve_region_badge(cfg, anti_cn, cf_state),
         "base_domain": cfg.base_domain,
         "landing_host": cfg.landing_host,
         "edge_host": cfg.edge_host,
@@ -350,7 +384,7 @@ pub fn collect_overview(
         .collect();
 
     json!({
-        "meta": build_meta(cfg),
+        "meta": build_meta(cfg, &anti_cn, &cf_state),
         "host": read_host_metrics(rx_mbps, tx_mbps),
         "cert": probe_cert(&cfg.cert_path),
         "services": services,

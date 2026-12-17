@@ -31,17 +31,17 @@
 
 ## Core Highlights
 
-- **Single-File Declarative Orchestration, Zero Hardcoding**: One `cluster.toml` defines domains, landing node, `0..N` tiered relays, Cloudflare DNS/mTLS, routing policies, multi-channel notifications, and client settings. Audit every rendered file locally with `render` before running idempotent SSH `apply`.
+- **Single-File Declarative Orchestration & Auto Geo-Detection**: One `cluster.toml` defines domains, any overseas landing VPS (US/SG/DE/JP/HK/KR/EU, etc.), `0..N` tiered relays, Cloudflare DNS/mTLS, routing policies, multi-channel notifications, and client settings. Zero hardcoded region names — `AUTO` / `auto` fields auto-detect country/region codes, Unicode flag emojis, and nearest Cloudflare IATA `colo` during `./deploy.py detect`, `apply`, and at runtime.
 - **Seamless Dual-Topology Scaling (`0` to `N` Relays)**:
   - **Single-Node Solo Mode (`0` relays)**: Deploy with just 1 overseas VPS — complete with `VLESS + Reality (Vision)`, `Hysteria2` port-hopping, Cloudflare 3-ISP preferred edge fallback, 5-ecosystem Anti-CN guard, and the pure-Rust Ops Console.
-  - **Tiered Relay Pool Mode (`1 Landing + N Relays`)**: Mix dual-stack DNAT relays (`dual_stack_dnat`) and IPv4 VPC/NAT bridge relays (`ipv4_nat_bridge`). Includes a `4×384KB` steady-state tail bandwidth prober with warm hysteresis (`confirm_enter` / `confirm_exit`), **`ai_exclusive`** low-bandwidth backup relay mode (blocks only `/probe/relay-204` while keeping AI/hedge traffic online), and **dynamic Hysteria2 Brutal rate rewriting** tied to the active relay tier.
+  - **Tiered Relay Pool Mode (`1 Landing + N Relays`)**: Mix dual-stack DNAT relays (`dual_stack_dnat`) and IPv4 VPC/NAT bridge relays (`ipv4_nat_bridge`). Includes a `4×384KB` steady-state tail bandwidth prober with warm hysteresis (`confirm_enter` / `confirm_exit`), optional **`ai_exclusive`** mode (defaults to `false` so unlimited 30M backup relays still serve low-latency browsing; set `true` to block `/probe/relay-204` only), and **dynamic Hysteria2 Brutal rate rewriting** tied to the active relay tier. `⚡ 自动最优` and `🛡️ AI 零丢包自动容灾` use strict `fallback` ordering (**Relay → Direct Landing Hy2/Reality → CF Preferred last resort**) so empty-ping Cloudflare WS cannot hijack browsing or AI traffic.
 - **Ultra-Light Pure-Rust Static Ops Console (`kuroshio-console`)**:
   - Compiles to a **`~1.4 MB`** static musl binary, runs at **`< 2 MB` RSS**, requires zero external database, and serves a single-file vanilla JS + inline SVG UI (Light Washi / Dark Ink dual themes).
   - **Dynamic `1+N` Traffic Ledger**: Supports monthly billing cycles, daily-resetting quotas, unlimited nodes, bidirectional or unidirectional accounting, and one-click web UI usage calibration.
   - **Two-Tier Telemetry History (`24h @ 2m` + `7d @ 30m P95`)**: Continuously records per-relay steady bandwidth, China 3-ISP return RTT & packet loss (CT / CU / CM), and real-time landing throughput, with automatic cold-start backfill from structured watchdog logs.
   - **6-Provider Notifier with Built-In SSRF Guard**: Supports WeCom, Telegram Bot, Bark, DingTalk, Feishu/Lark, and custom public HTTPS Webhooks with masked secrets and live test dispatch.
 - **Built for AI Coding Agents & Long-Context Streams**:
-  - Server-side local Unbound `serve-expired` 0ms optimistic DoT cache, BBR + FQ + thin-stream TCP tuning, AI API TLS 1.3 pre-warming, and pre-positioned **bulk binary & AI model-weight CDN offload** (`cdn.hf.co`, `xethub.hf.co`, `r2.cloudflarestorage.com`, etc.) with `UDP:443 REJECT` rules before AI domain matching.
+  - Server-side local Unbound `serve-expired` 0ms optimistic DoT cache, BBR + FQ + thin-stream TCP tuning, AI API TLS 1.3 pre-warming, and pre-positioned **bulk binary, AI model-weight CDN, object-storage & downloader-process offload** (`cdn.hf.co`, `xethub.hf.co`, `r2.cloudflarestorage.com`, `s3.amazonaws.com`, `storage.googleapis.com`, `download.pytorch.org`, `aria2c`, `yt-dlp`, etc.) with `UDP:443 REJECT` rules before AI domain matching. `📺 视频与大流量分流` defaults to **`🧭 落地直连极速容灾` (Hy2 → Reality → CF Preferred)** instead of Cloudflare WS.
   - Optional zero-dependency client suite and **native macOS menu bar app (`Kuroshio Gateway.app`)**: embeds the single-process pure-Rust `kuroshio-gatewayd` (`:7898` smart hedged proxy, `:7899` warm TLS AI acceleration gateway, `net_guard` switch healer, and `ai_learner` out-of-band prober) with automatic **`Gemini.app` zero-TUN** self-healing.
 - **Zero-Dependency Python 3.9+ CLI**: `deploy.py` uses strictly the Python standard library — shipping a pure-Python RFC 7748 X25519 Reality keypair generator and a stdlib TOML fallback parser.
 
@@ -82,13 +82,15 @@ flowchart LR
 
 ```text
 kuroshio/
-├── deploy.py                    # Zero-dep cluster orchestrator CLI (init/validate/render/apply/doctor/backup)
+├── deploy.py                    # Zero-dep cluster orchestrator CLI (init/detect/validate/render/apply/doctor/backup)
+├── CHANGELOG.md                 # Bilingual release notes (auto-published to GitHub Releases)
 ├── cluster.example.toml         # Annotated reference configuration template
 ├── examples/
 │   ├── single-node.toml         # Solo landing example (0 relays)
 │   └── multi-relay-pool.toml    # 1 landing + 3 tiered relays example
 ├── kuroshio_lib/
 │   ├── crypto.py                # Pure-Python RFC 7748 X25519 Reality keypair & secret generators
+│   ├── geo.py                   # Zero-dep VPS country/region, flag emoji & Cloudflare colo auto-detector
 │   ├── schema.py                # 12-section schema validation & default normalization
 │   ├── toml_compat.py           # Python 3.9+ TOML parser fallback & commented serializer
 │   └── renderer.py              # Landing / 0..N Relay / Console / Clash / Client artifact renderer
@@ -136,6 +138,7 @@ cd kuroshio
 Edit `cluster.toml` with your VPS IPs, SSH key path, domain, and optional Cloudflare API Token, then validate and render all artifacts into `dist/rendered/`:
 
 ```bash
+./deploy.py detect -c cluster.toml --write   # Optional: auto-detect VPS regions, flags & CF colo via SSH
 ./deploy.py validate -c cluster.toml
 ./deploy.py render -c cluster.toml
 ```
@@ -209,14 +212,14 @@ python3 client/install_client.py status
 # To uninstall: python3 client/install_client.py uninstall
 ```
 
-You can also stage the macOS app bundle directly (or download `Kuroshio-Gateway-macOS-arm64.zip` from GitHub Releases):
+You can also build and package the macOS app bundle directly (or download the drag-and-drop `Kuroshio-Gateway-macOS-arm64.dmg` / `Kuroshio-Gateway-macOS-arm64.zip` from [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases)):
 
 ```bash
-./client/macos-app/build-app.sh --no-install   # Stages into dist/macos-app/Kuroshio Gateway.app
+./client/macos-app/build-app.sh --no-install --package   # Outputs .app, .dmg, .zip & .sha256 to dist/macos-app/
 ```
 
 Key components:
-- **`client/macos-app/` (`Kuroshio Gateway.app`)**: Native SwiftUI menu bar app (quitting cleanly stops the engine and restores GUI proxy env; login item uses `KeepAlive=false`) bundling the single-process pure-Rust `kuroshio-gatewayd`. 100% config-driven via `~/.config/kuroshio-client/config.json` with one-click flush, ISP sync, zero-TUN repair, redacted logs, and dynamic Ops Console shortcut.
+- **`client/macos-app/` (`Kuroshio Gateway.app`)**: Native SwiftUI menu bar app (rendered with the repository's `assets/logo.png` wave emblem; quitting cleanly stops the engine and restores GUI proxy env; login item uses `KeepAlive=false`) bundling the single-process pure-Rust `kuroshio-gatewayd`. 100% config-driven via `~/.config/kuroshio-client/config.json` with one-click flush, ISP sync, zero-TUN repair, redacted logs, dynamic Ops Console shortcut, and **non-destructive `>= 20 MB` dynamic bulk-host auto-learning** (polls Mihomo every 5s; hosts downloading `>= 20 MB` via a relay without being AI or core interactive sites are saved into `learned-bulk` and hot-reloaded via `127.0.0.1:<port>/__kuroshio_gateway/rules/learned-bulk.yaml` without dropping the in-flight socket, steering parallel chunks and subsequent downloads to `📺 视频与大流量分流`).
 - **`client/smart_proxy.py` (`:7898`)**: Local mixed proxy with graceful direct fallback when Clash is stopped (AI domains stay protected by `NEVER_DIRECT`); buffers full TLS `ClientHello` on HTTPS CONNECT tunnels and races the `:7895` heterogeneous escape port after `1.35s`.
 - **`client/ai_accel.py` (`:7899`)**: Warm TLS `http/1.1` ALPN connection-pool AI gateway supporting `route_aliases` (`/anthropic`, `/openai`) and `/https/<host>/...`, prompt-cache `tools` key normalization, macOS `sips` multimodal image slimming, `>=32KB` request gzip (with automatic fallback on `400/415/422`), and 15s SSE `: kuroshio-keepalive` heartbeats.
 - **`client/net_guard.py`**: Watches OS network changes, purges stale Mihomo connections over Unix socket / REST API, exports macOS GUI session proxy env with automatic **`Gemini.app` zero-TUN** prefs (`EnableProxyResolver=true, DirectConnection=false`), and reports real client-side Cloudflare edge latency telemetry.

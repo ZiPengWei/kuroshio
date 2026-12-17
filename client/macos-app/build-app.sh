@@ -12,12 +12,14 @@ DEST_DIR="/Applications"
 SKIP_RUST=0
 NO_INSTALL=0
 OFFLINE=0
+PACKAGE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --skip-rust) SKIP_RUST=1; shift ;;
     --no-install) NO_INSTALL=1; shift ;;
     --offline) OFFLINE=1; shift ;;
+    --package) PACKAGE=1; shift ;;
     --dest)
       if [ "$#" -lt 2 ]; then
         echo "错误: --dest 需要目录参数" >&2
@@ -27,7 +29,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "未知参数: $1 (支持 --skip-rust, --no-install, --dest <dir>, --offline)" >&2
+      echo "未知参数: $1 (支持 --skip-rust, --no-install, --dest <dir>, --offline, --package)" >&2
       exit 2
       ;;
   esac
@@ -110,9 +112,9 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -131,6 +133,33 @@ PLIST
 log "执行 ad-hoc 代码签名..."
 codesign --force --deep --sign - "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
+
+if [ "$PACKAGE" -eq 1 ]; then
+  DMG_NAME="Kuroshio-Gateway-macOS-${ARCH}.dmg"
+  ZIP_NAME="Kuroshio-Gateway-macOS-${ARCH}.zip"
+  DMG_PATH="${BUILD_DIR}/${DMG_NAME}"
+  ZIP_PATH="${BUILD_DIR}/${ZIP_NAME}"
+  DMG_STAGE="${BUILD_DIR}/dmg-stage"
+
+  log "打包 ${ZIP_NAME}..."
+  rm -f "$ZIP_PATH" "${ZIP_PATH}.sha256"
+  ditto -c -k --sequesterRsrc --keepParent "$STAGE_APP" "$ZIP_PATH"
+
+  log "打包拖拽安装镜像 ${DMG_NAME}..."
+  rm -rf "$DMG_STAGE" "$DMG_PATH" "${DMG_PATH}.sha256"
+  mkdir -p "$DMG_STAGE"
+  ditto "$STAGE_APP" "${DMG_STAGE}/${APP_NAME}"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+  /usr/bin/hdiutil create -volname "Kuroshio Gateway" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  rm -rf "$DMG_STAGE"
+
+  (
+    cd "$BUILD_DIR"
+    shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256"
+    shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+  )
+  log "发布包已生成：${DMG_PATH} / ${ZIP_PATH}"
+fi
 
 if [ "$NO_INSTALL" -eq 0 ]; then
   DEST_APP="${DEST_DIR%/}/${APP_NAME}"

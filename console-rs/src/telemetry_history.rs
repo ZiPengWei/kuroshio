@@ -274,11 +274,11 @@ mod tests {
 
     #[test]
     fn parses_generic_relays_without_dns_collision() {
-        let line = "2026-08-10 12:00:00 active=sg1 dns=synced->sg1(198.51.100.10) hk1(ok=1 bw=88.50 rtt=32.4 quic=1 thr=0) sg1(ok=1 bw=142.00 rtt=44.1 quic=1 thr=0) cn_isp(ct=36.0 cu=41.5 cm=48.2)";
+        let line = "2026-08-10 12:00:00 active=relay2 dns=synced->relay2(198.51.100.10) relay1(ok=1 bw=88.50 rtt=32.4 quic=1 thr=0) relay2(ok=1 bw=142.00 rtt=44.1 quic=1 thr=0) cn_isp(ct=36.0 cu=41.5 cm=48.2)";
         let pt = parse_watchdog_line(line).unwrap();
-        assert_eq!(pt.relays_bw.get("hk1"), Some(&88.5));
-        assert_eq!(pt.relays_bw.get("sg1"), Some(&142.0));
-        assert_eq!(pt.relays_rtt.get("sg1"), Some(&44.1));
+        assert_eq!(pt.relays_bw.get("relay1"), Some(&88.5));
+        assert_eq!(pt.relays_bw.get("relay2"), Some(&142.0));
+        assert_eq!(pt.relays_rtt.get("relay2"), Some(&44.1));
         assert_eq!(pt.isp_rtt.get("ct"), Some(&36.0));
         assert!(!pt.relays_bw.contains_key("dns"));
     }
@@ -291,12 +291,12 @@ mod tests {
                 ts: 1800 + i * 60,
                 ..Default::default()
             };
-            p.relays_bw.insert("hk1".into(), 100.0);
-            p.relays_rtt.insert("hk1".into(), (i as f64) * 10.0);
+            p.relays_bw.insert("relay1".into(), 100.0);
+            p.relays_rtt.insert("relay1".into(), (i as f64) * 10.0);
             pts.push(p);
         }
         let agg = aggregate_bucket(1800, &pts);
-        assert_eq!(agg.relays_bw.get("hk1"), Some(&100.0));
-        assert_eq!(agg.relays_rtt.get("hk1"), Some(&190.0));
+        assert_eq!(agg.relays_bw.get("relay1"), Some(&100.0));
+        assert_eq!(agg.relays_rtt.get("relay1"), Some(&190.0));
     }
 }

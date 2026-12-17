@@ -34,6 +34,7 @@ def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "id": r["id"],
             "label": r["label"],
             "flag_emoji": r["flag_emoji"],
+            "region_code": r.get("region_code", "AUTO"),
             "host": r["fqdn"],
             "ipv4": r["public_ipv4"],
             "ipv6": r["public_ipv6"],
@@ -717,7 +718,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         f'"{flag_l} 落地原生 · CF优选3 (极速保底·WS)"',
         f'"{flag_l} 落地原生 · CF优选4 (极速保底·WS)"',
     ]
-    landing_tcp_names = cf_names + [f'"{flag_l} 落地原生 · Reality 极稳 (TCP直连)"']
+    landing_reality = f'"{flag_l} 落地原生 · Reality 极稳 (TCP直连)"'
+    landing_hy2 = f'"{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"'
     relay_tcp_names = (
         [
             f'"{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
@@ -726,8 +728,19 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         if has_relays
         else []
     )
-    ai_pool = relay_tcp_names + landing_tcp_names
-    hedge_pool = [f'"{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"'] + cf_names[:2] + [f'"{flag_l} 落地原生 · Reality 极稳 (TCP直连)"']
+    relay_auto_names = (
+        [
+            f'"{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
+            '"🚅 落地原生 · 中转GIA高速 (Hysteria2)"',
+            f'"{flag_l} 落地原生 · 中转GIA备线 (TCP:{r_backup_port})"',
+        ]
+        if has_relays
+        else []
+    )
+    auto_pool = relay_auto_names + [landing_hy2, landing_reality] + cf_names
+    ai_pool = relay_tcp_names + [landing_reality, landing_hy2] + cf_names[:2]
+    landing_direct_pool = [landing_hy2, landing_reality] + cf_names
+    hedge_pool = [landing_hy2] + relay_tcp_names + [landing_reality] + cf_names[:2]
 
     groups_lines = [
         "proxy-groups:",
@@ -755,8 +768,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         '  - name: "📺 视频与大流量分流"',
         "    type: select",
         "    proxies:",
-        '      - "📺 视频大流量自动选快"',
         '      - "🧭 落地直连极速容灾"',
+        '      - "📺 视频大流量自动选快"',
         '      - "⚡ CF优选自动选最快"',
         f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
         f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
@@ -787,23 +800,22 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
 
     groups_lines.extend([
         '  - name: "⚡ 自动最优"',
-        "    type: url-test",
+        "    type: fallback",
         f"    url: {probe_relay_url}",
-        "    interval: 45",
-        "    timeout: 1600",
-        "    tolerance: 35",
-        "    max-failed-times: 1",
+        "    interval: 30",
+        "    timeout: 3800",
+        "    max-failed-times: 2",
+        "    lazy: false",
         "    proxies:",
-    ] + [f"      - {p}" for p in ai_pool] + [
+    ] + [f"      - {p}" for p in auto_pool] + [
         '  - name: "🛡️ AI 零丢包自动容灾"',
-        "    type: url-test",
+        "    type: fallback",
         "    hidden: true",
         "    lazy: false",
         f"    url: {probe_ai_url}",
-        "    interval: 45",
-        "    timeout: 1500",
-        "    tolerance: 45",
-        "    max-failed-times: 1",
+        "    interval: 30",
+        "    timeout: 3800",
+        "    max-failed-times: 2",
         "    proxies:",
     ] + [f"      - {p}" for p in ai_pool] + [
         '  - name: "🛡️ AI 异构逃生专组"',
@@ -840,29 +852,27 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    hidden: true",
         "    url: https://www.gstatic.com/generate_204",
         "    interval: 45",
-        "    timeout: 2000",
-        "    max-failed-times: 1",
+        "    timeout: 2800",
+        "    max-failed-times: 2",
         "    proxies:",
-    ] + [f"      - {p}" for p in landing_tcp_names] + [
-        f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
-    ])
+    ] + [f"      - {p}" for p in landing_direct_pool])
 
     rule_providers_base = f"https://{dom['edge_fqdn']}{con['base_path']}/rules/{sec['sub_token']}"
     rules_lines = [
         "rule-providers:",
-        "  learned-ai-jp:",
+        "  learned-ai-landing:",
         "    type: http",
         "    behavior: domain",
         "    format: yaml",
-        f"    url: {rule_providers_base}/jp_gia",
-        "    path: ./ruleset/kuroshio-ai-jp.yaml",
+        f"    url: {rule_providers_base}/landing_first",
+        "    path: ./ruleset/kuroshio-ai-landing.yaml",
         "    interval: 300",
-        "  learned-ai-hk:",
+        "  learned-ai-relay:",
         "    type: http",
         "    behavior: domain",
         "    format: yaml",
-        f"    url: {rule_providers_base}/hk_gia",
-        "    path: ./ruleset/kuroshio-ai-hk.yaml",
+        f"    url: {rule_providers_base}/relay_direct",
+        "    path: ./ruleset/kuroshio-ai-relay.yaml",
         "    interval: 300",
         "  learned-ai-cf:",
         "    type: http",
@@ -914,8 +924,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         rules_lines.append(f"  - DOMAIN-SUFFIX,{d},DIRECT")
     rules_lines.extend([
         "  - RULE-SET,learned-ai-direct,DIRECT",
-        "  - RULE-SET,learned-ai-jp,🤖 AI 服务",
-        f"  - RULE-SET,learned-ai-hk,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
+        "  - RULE-SET,learned-ai-landing,🤖 AI 服务",
+        f"  - RULE-SET,learned-ai-relay,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
         "  - RULE-SET,learned-ai-cf,⚡ CF优选自动选最快",
         "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT",
     ])
@@ -955,6 +965,31 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "DOMAIN-SUFFIX,codeload.github.com",
             "DOMAIN-SUFFIX,files.pythonhosted.org",
             "DOMAIN-SUFFIX,static.crates.io",
+            "DOMAIN-SUFFIX,storage.googleapis.com",
+            "DOMAIN-SUFFIX,s3.amazonaws.com",
+            "DOMAIN-SUFFIX,blob.core.windows.net",
+            "DOMAIN-SUFFIX,backblazeb2.com",
+            "DOMAIN-SUFFIX,wasabisys.com",
+            "DOMAIN-SUFFIX,digitaloceanspaces.com",
+            "DOMAIN-SUFFIX,download.pytorch.org",
+            "DOMAIN-SUFFIX,dl.fbaipublicfiles.com",
+            "DOMAIN-SUFFIX,repo.anaconda.com",
+            "DOMAIN-SUFFIX,conda.anaconda.org",
+            "DOMAIN-SUFFIX,registry.npmjs.org",
+            "DOMAIN-SUFFIX,registry.yarnpkg.com",
+            "DOMAIN-SUFFIX,sourceforge.net",
+            "DOMAIN-SUFFIX,releases.ubuntu.com",
+            "DOMAIN-SUFFIX,dl.fedoraproject.org",
+            "PROCESS-NAME,aria2c",
+            "PROCESS-NAME,axel",
+            "PROCESS-NAME,Motrix",
+            "PROCESS-NAME,Thunder",
+            "PROCESS-NAME,Folx",
+            "PROCESS-NAME,Downie",
+            "PROCESS-NAME,Transmission",
+            "PROCESS-NAME,qBittorrent",
+            "PROCESS-NAME,fdm",
+            "PROCESS-NAME,yt-dlp",
         ):
             rules_lines.append(f"  - {bulk_rule},📺 视频与大流量分流")
     rules_lines.extend([

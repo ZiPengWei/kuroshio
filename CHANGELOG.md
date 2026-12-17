@@ -1,0 +1,172 @@
+# Changelog / 更新日志
+
+All notable changes to **Kuroshio (黑潮)** are documented in this file in both **简体中文** and **English**.
+Each version section is automatically published as the GitHub Release Notes by `.github/workflows/ci-release.yml`.
+
+---
+
+## [v1.2.0] - 2026-12-17
+
+### 简体中文
+
+#### ✨ 核心更新
+- **全库去地域硬编码 & 全链路自动地域识别**：
+  - 移除默认配置、示例、子域名、AI 学习路由与管制台中的 `jp` / `hk` / `东京` / `香港` / `TOKYO / NRT` 硬编码；默认子域改为 `node.<domain>`、`relay.<domain>`，中转节点改为 `relay1..N`，AI 路由改为 `landing_first` / `relay_direct` / `cf_opt` / `direct`（服务端兼容旧别名 `jp_gia` / `hk_gia`）。
+  - 新增零依赖模块 `kuroshio_lib/geo.py` 与 CLI 子命令 `./deploy.py detect -c cluster.toml [--write]`；`./deploy.py apply`（非 `--dry-run`）会在渲染前通过 SSH 自动探测每台 VPS 的出口国家/地区码（ISO-3166-1）、Unicode 国旗 Emoji 与最近 Cloudflare 机房 IATA `colo`，自动填充全部 `AUTO` / `auto` 字段。
+  - **运行期自发现**：`anti-cn-guard`、`kuroshio-relay-probe`、`relay-watchdog`、`update-cf-sub` 与 `kuroshio-console` 均支持运行期自动识别并动态更新管制台顶部地域徽标、目标 `colo` 与订阅节点国旗（即使完全离线渲染部署，全球任意地区 VPS 如美/新/德/日/港/韩/欧均开箱即用）。
+- **App 图标升级为黑潮海浪 Logo**：
+  - `Kuroshio Gateway.app` 的 `AppIcon.icns` 与菜单栏弹窗顶部徽标改为基于仓库 `assets/logo.png` 高精度插值渲染（保留透明圆角），顶部系统托盘继续使用简洁单色 SF Symbol。
+- **路由严格优先级修复 & 避免 Cloudflare 抖动卡顿**：
+  - `⚡ 自动最优` 与 `🛡️ AI 零丢包自动容灾` 改为严格 `fallback` 顺序（**中转专线 → 落地原生直连 Hy2/Reality → CF 优选最后灾备**），防止 CF 免费节点空载 ping 较低时劫持日常网页与 AI 流量。
+  - `🧭 落地直连极速容灾` 调整为 `Hysteria2 → Reality → CF 优选`，并成为 `📺 视频与大流量分流` 默认首项。
+  - `relay3`（30M 不限流量保底节点）默认 `ai_exclusive = false`，避免在主力中转限速后将低延迟普通网页浏览踢出专线（仍保留显式设为 `true` 的能力）。
+- **双层大流量自动分流 & `≥ 20 MB` 无损学习**：
+  - 扩充 15 条云对象存储/主流模型与包镜像 `DOMAIN-SUFFIX`（`s3.amazonaws.com`、`storage.googleapis.com`、`blob.core.windows.net`、`download.pytorch.org`、`registry.npmjs.org`、`repo.anaconda.com` 等）及 10 条下载器 `PROCESS-NAME`（`aria2c`、`Motrix`、`Downie`、`yt-dlp` 等）规则，第 0 字节直达 `📺 视频与大流量分流`。
+  - `kuroshio-gatewayd` 新增本地规则集端点 `GET /__kuroshio_gateway/rules/learned-bulk.yaml` 与每 5 秒无损巡检：当陌生非 AI/非核心交互网页域名在中转专线上下载 **≥ 20 MB** 时，**不掐断当前连接**，自动写入 `learned-bulk` 并毫秒级热重载至 Mihomo，让后续并发分块与断点续传自动切入大流量出口。
+- **修复 macOS Release 流水线并新增 `.dmg` 安装包**：
+  - CI macOS runner 由已下线的 `macos-14` 升级为 `macos-latest`，重构为单次原子 `publish-release` 任务，避免出现半成品 Release 或重复的 `Full Changelog`。
+  - 新增 `Kuroshio-Gateway-macOS-arm64.dmg`（拖拽安装镜像）与 `Kuroshio-Gateway-macOS-arm64.zip` 自动构建及双语 Release 说明自动提取。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.4 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.2 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Region-Agnostic Naming & End-to-End Auto Geo-Detection**:
+  - Removed hardcoded `jp` / `hk` / `TOKYO / NRT` assumptions across defaults, examples, subdomains, AI routes, and the Ops Console. Defaults now use `node.<domain>`, `relay.<domain>`, `relay1..N`, and canonical AI routes `landing_first` / `relay_direct` / `cf_opt` / `direct` (legacy `jp_gia` / `hk_gia` remain accepted as backwards-compatible aliases).
+  - Added zero-dependency `kuroshio_lib/geo.py` and `./deploy.py detect -c cluster.toml [--write]`. Running `./deploy.py apply` (without `--dry-run`) automatically probes each VPS over SSH to detect ISO-3166-1 country code, Unicode flag emoji, and nearest Cloudflare IATA `colo`, populating all `AUTO` / `auto` fields before rendering.
+  - **Runtime Self-Discovery**: `anti-cn-guard`, `kuroshio-relay-probe`, `relay-watchdog`, `update-cf-sub`, and `kuroshio-console` automatically resolve region badges, `target_colo`, and subscription node flags at runtime — works out of the box on VPSs anywhere in the world (US, SG, DE, JP, HK, KR, EU, etc.).
+- **Kuroshio Wave Logo for macOS App**:
+  - `Kuroshio Gateway.app` now renders `AppIcon.icns` and its popover header icon directly from `assets/logo.png` with high-interpolation scaling (preserving transparent rounded corners).
+- **Strict Fallback Priority (Preventing Cloudflare WS Hijack/Lag)**:
+  - `⚡ 自动最优` and `🛡️ AI 零丢包自动容灾` now use strict `fallback` ordering (**Relay → Direct Landing Hy2/Reality → CF Preferred last resort**) so low empty-ping Cloudflare WS cannot hijack browsing or AI traffic.
+  - `🧭 落地直连极速容灾` prioritizes `Hysteria2 → Reality → CF Preferred` and is now the default entry of `📺 视频与大流量分流`.
+  - `relay3` (unlimited 30M backup preset) now defaults to `ai_exclusive = false` so normal low-latency web browsing stays on the relay when higher-tier relays throttle (explicit `ai_exclusive = true` remains supported).
+- **Two-Layer Bulk Download Offload & Non-Destructive `>= 20 MB` Auto-Learner**:
+  - Added 15 object-storage/mirror `DOMAIN-SUFFIX` rules (`s3.amazonaws.com`, `storage.googleapis.com`, `blob.core.windows.net`, `download.pytorch.org`, `registry.npmjs.org`, `repo.anaconda.com`, etc.) and 10 downloader `PROCESS-NAME` rules (`aria2c`, `Motrix`, `Downie`, `yt-dlp`, etc.).
+  - `kuroshio-gatewayd` exposes `GET /__kuroshio_gateway/rules/learned-bulk.yaml` and polls Mihomo every 5s: when an unlisted non-AI, non-core-interactive host downloads **>= 20 MB** through a relay, it is added to `learned-bulk` and hot-reloaded into Mihomo **without closing the active TCP connection**, steering parallel chunks and subsequent downloads to `📺 视频与大流量分流`.
+- **Fixed macOS Release Pipeline & Added `.dmg` Installer**:
+  - Migrated GitHub Actions macOS jobs from retired `macos-14` to `macos-latest` and unified uploads into a single atomic `publish-release` job with bilingual release notes from `CHANGELOG.md`.
+  - Ships both `Kuroshio-Gateway-macOS-arm64.dmg` (drag-to-Applications disk image) and `Kuroshio-Gateway-macOS-arm64.zip` with `.sha256` checksums.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust lightweight Ops Console binary (~`1.4 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust lightweight Ops Console binary (~`1.2 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
+## [v1.1.0] - 2026-12-17
+
+### 简体中文
+
+#### ✨ 核心更新
+- **新增原生 macOS 菜单栏网关 App（`Kuroshio Gateway.app`）**：
+  - 内嵌单进程纯 Rust 引擎 `kuroshio-gatewayd`（整合 `:7898` 智能对冲代理、`:7899` AI 热连接池加速网关、`net_guard` 切网自愈与 `ai_learner` 旁路路由学习），100% 读取 `~/.config/kuroshio-client/config.json` 零硬编码。
+  - 原生 SwiftUI 菜单栏界面支持切网刷新、ISP 优选同步、一键免 TUN 修复、脱敏日志查看与动态管制台入口；退出即停引擎并恢复 GUI 代理环境变量，登录自启项采用 `KeepAlive=false`。
+- **升级跨平台客户端 AI 加速套件 & `Gemini.app` 免 TUN**：
+  - 对齐默认端口：`smart_proxy_port = 7898`、`ai_accel_port = 7899`、`hedged_escape_port = 7895` 与 `route_aliases`。
+  - 新增零依赖 `client/ai_accel.py`：ALPN `http/1.1` TLS 复用热池、Prompt Cache `tools` 键排序规范化、macOS `sips` 多模态图片自动瘦身、`>= 32 KB` 请求体 gzip（遇 `400/415/422` 自动回退）与 15s SSE `: kuroshio-keepalive` 防断流心跳。
+  - `client/smart_proxy.py` 升级完整 TLS `ClientHello` 缓冲与 `NEVER_DIRECT` 保护；`client/net_guard.py` 支持 macOS `Gemini.app` 免 TUN 配置（`EnableProxyResolver=true, DirectConnection=false`）；`client/install_client.py` 支持 `--mode {auto,app,launchd}` 与 Linux `systemd --user` 三单元守护。
+- **服务端动态 Brutal 速率配平与 AI 模型权重 CDN 分流**：
+  - 支持保底中转 `ai_exclusive` 独立探针拦截（`/probe/{relay,ai,hedge}-204`）与按当前活跃中转自动重写 `clash*.yaml` / `nodes*.txt` 的 Hysteria2 Brutal `up`/`down` 速率。
+  - 前置大体积二进制与 AI 模型权重 CDN 分流（`cdn.hf.co`、`xethub.hf.co`、`r2.cloudflarestorage.com`、`ghcr.io`、`docker.io`、`objects.githubusercontent.com`、`files.pythonhosted.org`、`static.crates.io` 等）及 6 条 `UDP:443 REJECT` 规则。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 拖拽安装包（已补传） |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 压缩包（已补传） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 纯 Rust 运维管制台二进制 |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 纯 Rust 运维管制台二进制 |
+| `*.sha256` | 全平台 | 对应 SHA-256 校验文件 |
+
+> **说明**：初始触发 `v1.1.0` 时因 GitHub Actions `macos-14` runner 下线导致 macOS 安装包未自动附带，现已补传 `.dmg` / `.zip`（建议新用户直接升级至 **`v1.2.0`** 以获取自动地域识别与黑潮 Logo 正式 CI 构建包）。
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Native macOS Menu Bar App (`Kuroshio Gateway.app`)**:
+  - Bundles the single-process pure-Rust `kuroshio-gatewayd` (`:7898` smart hedged proxy, `:7899` warm TLS AI acceleration gateway, `net_guard` network switch healer, and `ai_learner` out-of-band prober), 100% driven by `~/.config/kuroshio-client/config.json`.
+  - SwiftUI menu bar popover provides one-click flush, ISP sync, zero-TUN repair, redacted logs, and dynamic Ops Console shortcut; quitting cleanly stops the engine and restores GUI proxy env (`KeepAlive=false` login item).
+- **Upgraded Cross-Platform Client Suite & `Gemini.app` Zero-TUN**:
+  - Aligned default ports: `smart_proxy_port = 7898`, `ai_accel_port = 7899`, `hedged_escape_port = 7895`, plus `route_aliases`.
+  - Added zero-dependency `client/ai_accel.py` (ALPN `http/1.1` warm TLS pool, prompt-cache `tools` key sorting, macOS `sips` image slimming, `>= 32 KB` gzip with `400/415/422` fallback, and 15s SSE `: kuroshio-keepalive` heartbeats).
+  - Upgraded `client/smart_proxy.py` (full TLS `ClientHello` buffering & `NEVER_DIRECT`), `client/net_guard.py` (`Gemini.app` zero-TUN prefs auto-heal), and `client/install_client.py` (`--mode {auto,app,launchd}` and 3 Linux `systemd --user` units).
+- **Dynamic Hysteria2 Brutal Rate Rewriting & AI Model-Weight CDN Offload**:
+  - Added `ai_exclusive` split-probe support (`/probe/{relay,ai,hedge}-204`) and dynamic active-relay Brutal `up`/`down` rewriting across `clash*.yaml` and `nodes*.txt`.
+  - Pre-positioned bulk binary & AI model-weight CDN offload rules (`cdn.hf.co`, `xethub.hf.co`, `r2.cloudflarestorage.com`, `ghcr.io`, `docker.io`, `objects.githubusercontent.com`, `files.pythonhosted.org`, `static.crates.io`, etc.) plus 6 `UDP:443 REJECT` rules.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | Native menu bar gateway `.dmg` installer (backfilled) |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle (backfilled) |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary |
+| `*.sha256` | All | SHA-256 checksums |
+
+> **Note**: The original `v1.1.0` macOS CI job failed because GitHub Actions retired the `macos-14` runner. The `.dmg`/`.zip` packages have been backfilled here; upgrading to **`v1.2.0`** is recommended for automatic geo-detection and `macos-latest` CI builds.
+
+---
+
+## [v1.0.0] - 2026-12-16
+
+### 简体中文
+
+#### ✨ 首个开源版本
+- **单文件声明式集群编排（`deploy.py`）**：一份 `cluster.toml` 驱动 `1 落地 + 0..N 阶梯中转`（同时支持双栈 DNAT 与纯 IPv4 VPC/NAT 桥接），纯 Python 3.9+ 标准库实现（内置 RFC 7748 X25519 Reality 公私钥离线派生与 TOML 解析器）。
+- **纯 Rust 超轻量运维管制台（`kuroshio-console`）**：静态 musl 链接约 `1.4 MB`，运行内存 `< 2 MB`，零外部数据库，内置浅色和纸/深色墨韵双主题单页前端、动态 `1+N` 流量账本、`24h @ 2m` + `7d @ 30m P95` 两级时序遥测图，以及 6 渠道告警通知（内置 SSRF 防护）。
+- **Cloudflare 三网分流优选 & 五生态防送中卫士**：4 槽优选（S1–S3 + 跨 `/16` 灾备 S4）+ mTLS 回源、2-of-2 确认防送中检测与 WARP 双出口隔离。
+- **零明文流式强加密灾备**：SSH 管道直喂 `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`，本地全程零明文落盘。
+
+#### 📦 安装包与预编译资产说明
+> 注：原生 macOS 菜单栏网关 App 安装包（`.dmg` / `.zip`）自 **`v1.1.0`** 起提供；`v1.0.0` 仅包含 Linux 落地机管制台静态二进制。
+
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 纯 Rust 运维管制台二进制 |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 纯 Rust 运维管制台二进制 |
+| `*.sha256` | Linux | 对应 SHA-256 校验文件 |
+
+---
+
+### English
+
+#### ✨ Initial Open-Source Release
+- **Single-File Declarative Cluster Orchestrator (`deploy.py`)**: One `cluster.toml` drives `1 Landing + 0..N Tiered Relays` (supporting both dual-stack DNAT and IPv4 VPC/NAT bridge), built strictly on Python 3.9+ stdlib with offline RFC 7748 X25519 Reality key generation and a TOML fallback parser.
+- **Ultra-Light Pure-Rust Ops Console (`kuroshio-console`)**: ~`1.4 MB` static musl binary, `< 2 MB` RSS, zero external database, featuring Light Washi / Dark Ink dual themes, dynamic `1+N` traffic ledger, `24h @ 2m` + `7d @ 30m P95` telemetry charts, and a 6-provider notifier with SSRF protection.
+- **Cloudflare 3-ISP Preferred Edge & 5-Ecosystem Anti-CN Guard**: 4-slot preferred IP selection (S1–S3 + cross-`/16` backup S4) with mTLS Authenticated Origin Pulls, 2-of-2 geo-poisoning confirmation, and WARP outbound isolation.
+- **Zero-Plaintext Streaming Encrypted Backup**: Streams directly over SSH into `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` with zero plaintext written to local disk.
+
+#### 📦 Prebuilt Packages & Assets
+> Note: The native macOS menu bar gateway App installer (`.dmg` / `.zip`) was introduced in **`v1.1.0`**; `v1.0.0` ships Linux static Ops Console binaries only.
+
+| Asset | Platform | Description |
+|---|---|---|
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary |
+| `*.sha256` | Linux | SHA-256 checksums |

@@ -119,12 +119,16 @@ async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
 async fn api_auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     let initialized = state.auth.is_initialized();
     let sess = state.auth.validate_session(&headers);
+    let anti_cn: Option<serde_json::Value> =
+        crate::fs_util::read_json_file(&state.cfg.state_path("anti-cn-state.json"));
+    let cf_state: Option<serde_json::Value> =
+        crate::fs_util::read_json_file(&state.cfg.state_path("cf-preferred-state.json"));
     Json(json!({
         "ok": true,
         "initialized": initialized,
         "authenticated": sess.is_some(),
         "csrf_token": sess.map(|s| s.csrf_token).unwrap_or_default(),
-        "meta": build_meta(&state.cfg),
+        "meta": build_meta(&state.cfg, &anti_cn, &cf_state),
     }))
 }
 
@@ -325,7 +329,7 @@ async fn api_qr(
     if let Err(r) = require_auth(&state, &headers, false) {
         return r;
     }
-    let meta = build_meta(&state.cfg);
+    let meta = build_meta(&state.cfg, &None, &None);
     let url = match q.target.as_str() {
         "direct" => meta["sub_url_direct"].as_str().unwrap_or(""),
         "nodes_cf" => meta["nodes_url_cf"].as_str().unwrap_or(""),

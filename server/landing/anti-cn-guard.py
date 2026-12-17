@@ -19,6 +19,13 @@ from typing import Any, Dict, List, Tuple
 RUNTIME_CFG_PATH = Path(os.environ.get("KUROSHIO_RUNTIME_CONFIG", "/etc/kuroshio/cluster-runtime.json"))
 
 
+def country_to_flag(code: str, fallback: str = "🌐") -> str:
+    cc = str(code or "").strip().upper()
+    if len(cc) == 2 and cc.isalpha() and cc not in ("XX", "T1"):
+        return chr(0x1F1E6 + ord(cc[0]) - ord("A")) + chr(0x1F1E6 + ord(cc[1]) - ord("A"))
+    return fallback
+
+
 def load_json(path: Path, default: Any) -> Any:
     try:
         if path.is_file():
@@ -141,11 +148,38 @@ def main() -> int:
             level="info",
         )
 
+    cf_chk = checks.get("cloudflare") or {}
+    ip_chk = checks.get("ipinfo") or {}
+    detected_region = str(cf_chk.get("loc") or "").upper()
+    if len(detected_region) != 2 or not detected_region.isalpha() or detected_region in ("XX", "T1", "OK"):
+        detected_region = str(ip_chk.get("loc") or "").upper()
+    if len(detected_region) != 2 or not detected_region.isalpha() or detected_region in ("XX", "T1", "OK"):
+        detected_region = ""
+    detected_colo = str(cf_chk.get("colo") or "").strip().upper()
+    detected_flag = country_to_flag(detected_region, "🌐") if detected_region else "🌐"
+    if detected_region and detected_colo:
+        detected_badge = f"{detected_region} / {detected_colo}"
+    elif detected_region:
+        detected_badge = detected_region
+    elif detected_colo:
+        detected_badge = detected_colo
+    else:
+        detected_badge = ""
+
+    cfg_expected = str((rt.get("landing") or {}).get("region_code") or "AUTO").strip().upper()
+    expected_region = (
+        detected_region if cfg_expected in ("", "AUTO") and detected_region else (cfg_expected or "AUTO")
+    )
+
     now = int(time.time())
     out = {
         "ts": now,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-        "expected_region": (rt.get("landing") or {}).get("region_code", "JP"),
+        "expected_region": expected_region,
+        "detected_region": detected_region,
+        "detected_colo": detected_colo,
+        "detected_flag": detected_flag,
+        "detected_badge": detected_badge,
         "bad_regions": sorted(bad_regions),
         "poisoned": poisoned_confirmed,
         "poison_confirm_hits": hits,

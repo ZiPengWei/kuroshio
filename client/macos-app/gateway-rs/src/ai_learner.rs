@@ -24,8 +24,8 @@ const NEGATIVE_CACHE_TTL_SEC: f64 = 7.0 * 86400.0;
 const SEED_FAIL_COOLDOWN_SEC: f64 = 1800.0;
 
 const RULE_PROVIDERS: &[&str] = &[
-    "learned-ai-jp",
-    "learned-ai-hk",
+    "learned-ai-landing",
+    "learned-ai-relay",
     "learned-ai-cf",
     "learned-ai-direct",
 ];
@@ -801,9 +801,9 @@ async fn handle_candidate(learner: &Arc<LearnerState>, cfg: &LearnerConfig, cand
     let (route, rtt_ms) = match (direct_ms, proxy_ms) {
         (Some(d), Some(p)) if d < 120.0 || (d < 250.0 && d + 50.0 < p) => ("direct", d),
         (Some(d), None) if d < 350.0 => ("direct", d),
-        (_, Some(p)) => ("jp_gia", p),
-        (Some(d), None) => ("jp_gia", d),
-        (None, None) => ("jp_gia", 0.0),
+        (_, Some(p)) => ("landing_first", p),
+        (Some(d), None) => ("landing_first", d),
+        (None, None) => ("landing_first", 0.0),
     };
 
     learner.log.info(

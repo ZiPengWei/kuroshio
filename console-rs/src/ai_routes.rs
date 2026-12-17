@@ -60,6 +60,16 @@ pub fn load_learned_ai(cfg: &ConsoleRuntimeConfig) -> LearnedAiStore {
     read_json_file(&cfg.state_path("learned-ai.json")).unwrap_or_default()
 }
 
+pub fn canonical_route(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "landing_first" | "jp_gia" => Some("landing_first"),
+        "relay_direct" | "hk_gia" => Some("relay_direct"),
+        "cf_opt" => Some("cf_opt"),
+        "direct" => Some("direct"),
+        _ => None,
+    }
+}
+
 pub fn report_ai_route(cfg: &ConsoleRuntimeConfig, req: &AiRouteReportReq) -> Result<LearnedAiStore, String> {
     let dom = req.domain.trim().to_lowercase();
     if !is_valid_domain(&dom) {
@@ -69,16 +79,15 @@ pub fn report_ai_route(cfg: &ConsoleRuntimeConfig, req: &AiRouteReportReq) -> Re
     if !base.is_empty() && (dom == base || dom.ends_with(&format!(".{}", base))) {
         return Err("禁止将集群自身主域名写入 AI 学习规则".to_string());
     }
-    let route = req.route.trim().to_lowercase();
-    if !matches!(route.as_str(), "jp_gia" | "hk_gia" | "cf_opt" | "direct") {
-        return Err("无效路由目标（仅支持 jp_gia / hk_gia / cf_opt / direct）".to_string());
-    }
+    let Some(route) = canonical_route(&req.route) else {
+        return Err("无效路由目标（仅支持 landing_first / relay_direct / cf_opt / direct）".to_string());
+    };
 
     let mut store = load_learned_ai(cfg);
     store.domains.insert(
         dom,
         LearnedDomain {
-            route,
+            route: route.to_string(),
             rtt_ms: req.rtt_ms.clamp(0.0, 60_000.0),
             updated_at: now_unix(),
         },
@@ -98,10 +107,12 @@ pub fn delete_ai_route(cfg: &ConsoleRuntimeConfig, domain: &str) -> Result<Learn
 }
 
 pub fn render_rule_provider_yaml(cfg: &ConsoleRuntimeConfig, route: &str) -> String {
+    let target = canonical_route(route).unwrap_or(route.trim());
     let store = load_learned_ai(cfg);
     let mut lines = vec!["payload:".to_string()];
     for (dom, info) in &store.domains {
-        if info.route == route {
+        let cur = canonical_route(&info.route).unwrap_or(info.route.as_str());
+        if cur == target {
             lines.push(format!("  - '+.{}'", dom));
         }
     }
@@ -127,7 +138,7 @@ mod tests {
             &cfg,
             &AiRouteReportReq {
                 domain: "sub.example.com".to_string(),
-                route: "jp_gia".to_string(),
+                route: "landing_first".to_string(),
                 rtt_ms: 42.0,
             },
         );
@@ -137,14 +148,26 @@ mod tests {
             &cfg,
             &AiRouteReportReq {
                 domain: "api.openai.com".to_string(),
-                route: "jp_gia".to_string(),
+                route: "landing_first".to_string(),
                 rtt_ms: 58.0,
             },
         )
         .unwrap();
         assert!(ok.domains.contains_key("api.openai.com"));
-        let yaml = render_rule_provider_yaml(&cfg, "jp_gia");
+        let yaml = render_rule_provider_yaml(&cfg, "landing_first");
         assert!(yaml.contains("'+.api.openai.com'"));
+        // Legacy alias remains backwards-compatible
+        let ok_legacy = report_ai_route(
+            &cfg,
+            &AiRouteReportReq {
+                domain: "api.anthropic.com".to_string(),
+                route: "jp_gia".to_string(),
+                rtt_ms: 51.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_legacy.domains["api.anthropic.com"].route, "landing_first");
+        assert!(render_rule_provider_yaml(&cfg, "jp_gia").contains("'+.api.anthropic.com'"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

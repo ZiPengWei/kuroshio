@@ -364,10 +364,28 @@ def main() -> int:
                     else:
                         exit_hits = 0
 
+        det_region = str(
+            netstat.get("region") or prev_r.get("region") or r.get("region_code") or ""
+        ).strip().upper()
+        if det_region in ("AUTO", "XX", "T1") or len(det_region) != 2 or not det_region.isalpha():
+            det_region = ""
+        det_colo = str(netstat.get("colo") or prev_r.get("colo") or "").strip().upper()
+        cfg_flag = str(r.get("flag_emoji") or "").strip()
+        if cfg_flag in ("", "auto", "AUTO", "🌐", "🚅"):
+            resolved_flag = (
+                chr(0x1F1E6 + ord(det_region[0]) - ord("A")) + chr(0x1F1E6 + ord(det_region[1]) - ord("A"))
+                if det_region
+                else "🚅"
+            )
+        else:
+            resolved_flag = cfg_flag
+
         new_relays[rid] = {
             "id": rid,
             "label": r.get("label", rid.upper()),
-            "flag_emoji": r.get("flag_emoji", "🇭🇰"),
+            "flag_emoji": resolved_flag,
+            "region": det_region,
+            "colo": det_colo,
             "host": sni,
             "ipv4": r.get("ipv4", ""),
             "ipv6": r.get("ipv6", ""),
