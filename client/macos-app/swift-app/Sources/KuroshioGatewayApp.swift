@@ -43,7 +43,7 @@ struct KuroshioGatewayApp: App {
             MenuBarView(store: store)
         } label: {
             Image(nsImage: store.menuBarIcon)
-                .renderingMode(.original)
+                .renderingMode(.template)
         }
         .menuBarExtraStyle(.window)
     }

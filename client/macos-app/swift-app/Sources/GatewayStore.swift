@@ -113,7 +113,7 @@ final class GatewayStore {
     }
 
     private static var cachedBaseMenuBarIcon: NSImage?
-    private static var cachedBadgedMenuBarIcons: [String: NSImage] = [:]
+    private static var cachedAlertMenuBarIcon: NSImage?
 
     private static func makeBitmapRep(px: Int, ptSize: CGFloat, draw: (CGContext, CGFloat) -> Void) -> NSBitmapImageRep? {
         guard let rep = NSBitmapImageRep(
@@ -190,30 +190,28 @@ final class GatewayStore {
                 }
             }
         }
-        img.isTemplate = false
+        img.isTemplate = true
         cachedBaseMenuBarIcon = img
         return img
     }
 
     var menuBarIcon: NSImage {
-        let badge: (String, NSColor)?
+        let isAbnormal: Bool
         if let ov = overview, ov.mihomo.online && ov.mihomo.tunEnable {
-            badge = ("orange", .systemOrange)
+            isAbnormal = true
         } else {
             switch status {
             case .running, .starting, .restarting:
-                badge = nil
-            case .degraded:
-                badge = ("orange", .systemOrange)
-            case .stopped, .error:
-                badge = ("red", .systemRed)
+                isAbnormal = false
+            case .degraded, .stopped, .error:
+                isAbnormal = true
             }
         }
         let base = Self.baseMenuBarImage
-        guard let (key, color) = badge else {
+        guard isAbnormal else {
             return base
         }
-        if let cached = Self.cachedBadgedMenuBarIcons[key] {
+        if let cached = Self.cachedAlertMenuBarIcon {
             return cached
         }
         let ptSize: CGFloat = 18
@@ -228,17 +226,18 @@ final class GatewayStore {
                     respectFlipped: false,
                     hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
                 )
-                let dotRect = CGRect(x: 12.0, y: 0.5, width: 5.5, height: 5.5)
-                ctx.setFillColor(NSColor(white: 0.08, alpha: 0.9).cgColor)
-                ctx.fillEllipse(in: dotRect.insetBy(dx: -1.2, dy: -1.2))
-                ctx.setFillColor(color.cgColor)
+                let dotRect = CGRect(x: 12.2, y: 0.6, width: 5.0, height: 5.0)
+                ctx.setBlendMode(.clear)
+                ctx.fillEllipse(in: dotRect.insetBy(dx: -1.4, dy: -1.4))
+                ctx.setBlendMode(.normal)
+                ctx.setFillColor(NSColor.black.cgColor)
                 ctx.fillEllipse(in: dotRect)
             }) {
                 out.addRepresentation(rep)
             }
         }
-        out.isTemplate = false
-        Self.cachedBadgedMenuBarIcons[key] = out
+        out.isTemplate = true
+        Self.cachedAlertMenuBarIcon = out
         return out
     }
 
