@@ -148,7 +148,7 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path == "/__kuroshio_quic_probe":
-            ok = service_active("sing-box")
+            ok = service_active("kuroshio-singbox") or service_active("sing-box")
             self._send_json({"ok": ok, "ts": int(time.time())})
         elif self.path == "/__kuroshio_netstat":
             iface, rx, tx = read_nic_counters()

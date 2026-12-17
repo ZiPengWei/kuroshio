@@ -1,9 +1,14 @@
 use crate::config::ConsoleRuntimeConfig;
-use crate::fs_util::atomic_write_mode;
+use crate::fs_util::{atomic_write_mode, ensure_parent};
+use crate::redact::redact_line;
+use crate::time_util::{format_ts_cst, now_unix};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::process::Command;
+
+const NOTIFY_LOG_PATH: &str = "/var/log/kuroshio-notify.log";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NotifyPublicView {
@@ -12,6 +17,7 @@ pub struct NotifyPublicView {
     pub masked_target: String,
     pub telegram_chat_id: String,
     pub has_secret: bool,
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,7 +69,51 @@ fn mask_secret(s: &str) -> String {
     if t.len() <= 16 {
         return "********".to_string();
     }
+    if let Some(idx) = t.find("key=") {
+        let prefix = &t[..idx + 4];
+        let val = &t[idx + 4..];
+        if val.len() > 8 {
+            return format!("{}{}***{}", prefix, &val[..4], &val[val.len() - 4..]);
+        }
+    }
     format!("{}***{}", &t[..12], &t[t.len() - 4..])
+}
+
+fn read_recent_notify_logs(limit: usize) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(NOTIFY_LOG_PATH) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(redact_line)
+        .collect();
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].to_vec()
+}
+
+fn append_notify_log(line: &str) {
+    if ensure_parent(NOTIFY_LOG_PATH).is_err() {
+        return;
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(NOTIFY_LOG_PATH) {
+        let _ = writeln!(f, "[{}] {}", format_ts_cst(now_unix()), redact_line(line));
+    }
+}
+
+pub fn normalize_wecom_input(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if !t.starts_with("http")
+        && (32..=40).contains(&t.len())
+        && t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return format!("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={}", t);
+    }
+    t.to_string()
 }
 
 pub fn is_safe_https_url(url: &str, allowed_hosts: &[&str]) -> bool {
@@ -145,6 +195,7 @@ pub fn get_notify_view(cfg: &ConsoleRuntimeConfig) -> NotifyPublicView {
         masked_target,
         telegram_chat_id: env.get("TG_CHAT_ID").cloned().unwrap_or_default(),
         has_secret,
+        recent_logs: read_recent_notify_logs(12),
     }
 }
 
@@ -167,7 +218,8 @@ pub fn save_notify_config(cfg: &ConsoleRuntimeConfig, req: &NotifyUpdateReq) -> 
     }
 
     let old = load_notify_env(&cfg.notify_env_path);
-    let wecom = keep_or_replace(&old, "WECOM_WEBHOOK", &req.wecom_webhook);
+    let wecom_in = normalize_wecom_input(&req.wecom_webhook);
+    let wecom = keep_or_replace(&old, "WECOM_WEBHOOK", &wecom_in);
     let tg_tok = keep_or_replace(&old, "TG_BOT_TOKEN", &req.telegram_bot_token);
     let tg_cid = keep_or_replace(&old, "TG_CHAT_ID", &req.telegram_chat_id);
     let bark = keep_or_replace(&old, "BARK_URL", &req.bark_url);
@@ -177,11 +229,10 @@ pub fn save_notify_config(cfg: &ConsoleRuntimeConfig, req: &NotifyUpdateReq) -> 
     let fs_sec = keep_or_replace(&old, "FEISHU_SECRET", &req.feishu_secret);
     let wh_url = keep_or_replace(&old, "WEBHOOK_URL", &req.webhook_url);
 
-    // Strict per-provider SSRF validation
     match provider.as_str() {
         "wecom" => {
             if !is_safe_https_url(&wecom, &["qyapi.weixin.qq.com"]) {
-                return Err("企业微信 Webhook 必须为 https://qyapi.weixin.qq.com/...".to_string());
+                return Err("企业微信 Webhook 必须为 https://qyapi.weixin.qq.com/... 或 36 位裸 key".to_string());
             }
         }
         "telegram" => {
@@ -217,6 +268,7 @@ pub fn save_notify_config(cfg: &ConsoleRuntimeConfig, req: &NotifyUpdateReq) -> 
         provider, wecom, tg_tok, tg_cid, bark, dt_url, dt_sec, fs_url, fs_sec, wh_url
     );
     atomic_write_mode(&cfg.notify_env_path, body.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    append_notify_log(&format!("CONFIG updated provider={}", provider));
     Ok(get_notify_view(cfg))
 }
 
@@ -234,14 +286,17 @@ pub fn trigger_test_notify(cfg: &ConsoleRuntimeConfig) -> Result<String, String>
         .map_err(|e| format!("无法调用通知脚本: {}", e))?;
 
     if out.status.success() {
+        append_notify_log("TEST OK");
         Ok("测试推送已发送成功".to_string())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
+        let msg = if err.is_empty() {
             "推送失败，请检查渠道配置".to_string()
         } else {
             err
-        })
+        };
+        append_notify_log(&format!("TEST FAIL {}", msg));
+        Err(msg)
     }
 }
 
@@ -256,5 +311,12 @@ mod tests {
         assert!(!is_safe_https_url("http://qyapi.weixin.qq.com/x", &["qyapi.weixin.qq.com"]));
         assert!(is_safe_https_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", &["qyapi.weixin.qq.com"]));
         assert!(is_safe_https_url("https://api.day.app/mykey", &[]));
+    }
+
+    #[test]
+    fn expands_bare_wecom_key() {
+        let key = "11111111-2222-3333-4444-555555555555";
+        let full = normalize_wecom_input(key);
+        assert!(full.starts_with("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key="));
     }
 }

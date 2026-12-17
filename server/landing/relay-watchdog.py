@@ -80,6 +80,30 @@ def tcp_rtt_ms(host: str, port: int, timeout: float = 3.0) -> Tuple[bool, float]
         return False, -1.0
 
 
+def icmp_probe(host: str, ipv6: bool = False) -> Tuple[Optional[float], Optional[float]]:
+    if not host:
+        return None, None
+    flag = "-6" if ipv6 else "-4"
+    try:
+        res = subprocess.run(
+            ["ping", flag, "-n", "-c", "2", "-i", "0.2", "-W", "1", host],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        txt = res.stdout + "\n" + res.stderr
+        loss_pct: Optional[float] = None
+        m_loss = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", txt)
+        if m_loss:
+            loss_pct = round(float(m_loss.group(1)), 1)
+        m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/[\d.]+", txt)
+        if m_rtt and (loss_pct is None or loss_pct < 100.0):
+            return round(float(m_rtt.group(1)), 1), (loss_pct if loss_pct is not None else 0.0)
+        return None, (loss_pct if loss_pct is not None else 100.0)
+    except Exception:
+        return None, None
+
+
 def https_get_relay(
     relay_ip: str,
     sni_host: str,
@@ -343,11 +367,19 @@ def main() -> int:
         rtt_ms = rtt_443 if tcp443_ok else rtt_dir
 
         quic_ok = False
+        quic_rtt_ms: Optional[float] = None
         netstat: Dict[str, Any] = {}
         if tcp_dir_ok and probe_token:
             try:
-                code, body, _ = https_get_relay(ip4, probe_sni, dport, "/__kuroshio_quic_probe", probe_token, timeout=5.0)
-                quic_ok = code == 200
+                code, body, elapsed = https_get_relay(ip4, probe_sni, dport, "/__kuroshio_quic_probe", probe_token, timeout=5.0)
+                if code == 200:
+                    try:
+                        qdata = json.loads(body.decode("utf-8", errors="ignore"))
+                        quic_ok = bool(qdata.get("ok", True))
+                    except Exception:
+                        quic_ok = True
+                    if quic_ok:
+                        quic_rtt_ms = round(elapsed * 1000.0, 1)
             except Exception:
                 quic_ok = False
             try:
@@ -356,6 +388,9 @@ def main() -> int:
                     netstat = json.loads(body.decode("utf-8", errors="ignore"))
             except Exception:
                 netstat = {}
+
+        icmp_v4_ms, loss_v4_pct = icmp_probe(r.get("ipv4") or "", ipv6=False)
+        icmp_v6_ms, loss_v6_pct = icmp_probe(r.get("ipv6") or "", ipv6=True)
 
         ok = tcp443_ok and tcp_dir_ok
 
@@ -423,9 +458,16 @@ def main() -> int:
             "quota_gb": float(r.get("quota_gb", 0)),
             "ok": ok,
             "quic_ok": quic_ok,
+            "quic_rtt_ms": quic_rtt_ms,
             "throttled": throttled,
             "bw_mbps": bw_mbps if bw_mbps is not None else 0.0,
             "rtt_ms": rtt_ms,
+            "rtt_443_ms": rtt_443 if tcp443_ok else None,
+            "rtt_dir_ms": rtt_dir if tcp_dir_ok else None,
+            "icmp_v4_ms": icmp_v4_ms,
+            "loss_v4_pct": loss_v4_pct,
+            "icmp_v6_ms": icmp_v6_ms,
+            "loss_v6_pct": loss_v6_pct,
             "last_bw_ts": last_bw_ts,
             "throttle_enter_hits": enter_hits,
             "throttle_exit_hits": exit_hits,
@@ -464,6 +506,7 @@ def main() -> int:
             level="warn",
         )
 
+    active_st = new_relays.get(active_id) or {}
     state_doc = {
         "ts": now,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
@@ -472,6 +515,12 @@ def main() -> int:
         "relay_mode": relay_mode,
         "floating_fqdn": rt["domains"]["relay_floating_fqdn"],
         "dns_sync": dns_status,
+        "icmp_v4_ms": active_st.get("icmp_v4_ms"),
+        "loss_v4_pct": active_st.get("loss_v4_pct"),
+        "icmp_v6_ms": active_st.get("icmp_v6_ms"),
+        "loss_v6_pct": active_st.get("loss_v6_pct"),
+        "bw_mbps": active_st.get("bw_mbps"),
+        "throttled": bool(active_st.get("throttled", False)),
         "relays": new_relays,
         "relay_order": [r["id"] for r in relays],
         "cn_isp_rtt": cn_isp_rtt,

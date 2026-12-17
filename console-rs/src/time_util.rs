@@ -50,9 +50,17 @@ pub fn format_ts_cst(ts: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} CST", y, m, d, hh, mm, ss)
 }
 
+pub fn format_ts_cst_min(ts: i64) -> String {
+    if ts <= 0 {
+        return "-".to_string();
+    }
+    let (y, m, d, hh, mm, _) = unix_to_ymdhms(ts, CST_OFFSET_SEC);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm)
+}
+
 pub fn parse_ymdhms_cst(s: &str) -> Option<i64> {
     let t = s.trim();
-    if t.len() < 19 {
+    if t.len() < 16 {
         return None;
     }
     let year: i32 = t.get(0..4)?.parse().ok()?;
@@ -60,8 +68,41 @@ pub fn parse_ymdhms_cst(s: &str) -> Option<i64> {
     let day: u32 = t.get(8..10)?.parse().ok()?;
     let hour: u32 = t.get(11..13)?.parse().ok()?;
     let min: u32 = t.get(14..16)?.parse().ok()?;
-    let sec: u32 = t.get(17..19)?.parse().ok()?;
+    let sec: u32 = t.get(17..19).and_then(|v| v.parse().ok()).unwrap_or(0);
     Some(ymdhms_to_unix(year, month, day, hour, min, sec, CST_OFFSET_SEC))
+}
+
+/// Parses OpenSSL `notAfter` format, e.g. `Mar 15 04:12:09 2027 GMT`.
+pub fn parse_openssl_not_after(raw: &str) -> Option<i64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let month = match parts[0].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let day: u32 = parts[1].parse().ok()?;
+    let hms: Vec<&str> = parts[2].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: u32 = hms[0].parse().ok()?;
+    let min: u32 = hms[1].parse().ok()?;
+    let sec: u32 = hms[2].parse().ok()?;
+    let year: i32 = parts[3].parse().ok()?;
+    Some(ymdhms_to_unix(year, month, day, hour, min, sec, 0))
 }
 
 #[cfg(test)]
@@ -72,5 +113,12 @@ mod tests {
     fn roundtrip_cst_timestamp() {
         let ts = parse_ymdhms_cst("2026-06-15 14:30:45").unwrap();
         assert_eq!(format_ts_cst(ts), "2026-06-15 14:30:45 CST");
+        assert_eq!(format_ts_cst_min(ts), "2026-06-15 14:30");
+    }
+
+    #[test]
+    fn parses_openssl_not_after_gmt() {
+        let ts = parse_openssl_not_after("Mar 15 04:12:09 2027 GMT").unwrap();
+        assert_eq!(format_ts_cst(ts), "2027-03-15 12:12:09 CST");
     }
 }

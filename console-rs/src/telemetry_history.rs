@@ -1,13 +1,14 @@
 use crate::config::ConsoleRuntimeConfig;
-use crate::fs_util::{atomic_write_json, read_json_file};
+use crate::fs_util::atomic_write_json;
 use crate::time_util::parse_ymdhms_cst;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
 
-const MAX_RAW_24H: usize = 720;     // 24h @ 2m
-const MAX_ROLLUP_7D: usize = 336;   // 7d @ 30m
+const MAX_RAW_24H: usize = 720;   // 24h @ 2m
+const MAX_ROLLUP_7D: usize = 336; // 7d @ 30m
 const ROLLUP_BUCKET_SEC: i64 = 1800;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -17,6 +18,10 @@ pub struct HistoryPoint {
     pub landing_rx_mbps: f64,
     #[serde(default)]
     pub landing_tx_mbps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_rx_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_tx_max: Option<f64>,
     #[serde(default)]
     pub relays_bw: BTreeMap<String, f64>,
     #[serde(default)]
@@ -24,12 +29,18 @@ pub struct HistoryPoint {
     #[serde(default)]
     pub isp_rtt: BTreeMap<String, f64>,
     #[serde(default)]
+    pub isp_rtt_p95: BTreeMap<String, f64>,
+    #[serde(default)]
     pub isp_loss: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_relay: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HistoryFile {
+    #[serde(default)]
     pub raw_24h: Vec<HistoryPoint>,
+    #[serde(default)]
     pub rollup_7d: Vec<HistoryPoint>,
 }
 
@@ -38,10 +49,83 @@ pub struct TelemetryHistory {
     inner: Mutex<HistoryFile>,
 }
 
-/// Generic structured watchdog log line parser.
-/// Handles ANY dynamic relay ID cleanly without matching `dns=synced->relay(...)`.
-/// Example line:
-/// `2026-08-10 12:00:00 active=hk1 dns=synced->hk1(198.51.100.11) hk1(ok=1 bw=92.40 rtt=31.2 quic=1 thr=0) sg1(ok=1 bw=48.10 rtt=68.0 quic=1 thr=0) cn_isp(ct=34.5 cu=41.2 cm=49.0)`
+fn convert_legacy_point(v: &Value) -> Option<HistoryPoint> {
+    let obj = v.as_object()?;
+    let ts = obj.get("ts")?.as_i64()?;
+    let mut pt = HistoryPoint {
+        ts,
+        landing_rx_mbps: obj.get("jp_rx").and_then(Value::as_f64).unwrap_or(0.0),
+        landing_tx_mbps: obj.get("jp_tx").and_then(Value::as_f64).unwrap_or(0.0),
+        landing_rx_max: obj.get("jp_rx_max").or_else(|| obj.get("jp_rx_p95")).and_then(Value::as_f64),
+        landing_tx_max: obj.get("jp_tx_max").or_else(|| obj.get("jp_tx_p95")).and_then(Value::as_f64),
+        active_relay: obj.get("hk_act").and_then(Value::as_str).unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    for (k, val) in obj {
+        let Some(num) = val.as_f64() else {
+            continue;
+        };
+        if let Some(rid) = k.strip_suffix("_bw") {
+            if !rid.is_empty() && num >= 0.0 {
+                pt.relays_bw.insert(rid.to_string(), num);
+            }
+        } else if let Some(rid) = k.strip_suffix("_rtt") {
+            if !rid.is_empty() && rid != "hk_act" && rid != "hk" && num >= 0.0 {
+                pt.relays_rtt.insert(rid.to_string(), num);
+            }
+        } else if let Some(isp) = k.strip_suffix("_ms") {
+            if matches!(isp, "ct" | "cu" | "cm") && num > 0.0 {
+                pt.isp_rtt.insert(isp.to_string(), num);
+            }
+        } else if let Some(isp) = k.strip_suffix("_p95") {
+            if matches!(isp, "ct" | "cu" | "cm") && num > 0.0 {
+                pt.isp_rtt_p95.insert(isp.to_string(), num);
+            }
+        } else if let Some(isp) = k.strip_suffix("_loss") {
+            if matches!(isp, "ct" | "cu" | "cm") && num >= 0.0 {
+                pt.isp_loss.insert(isp.to_string(), num);
+            }
+        }
+    }
+    if pt.relays_rtt.is_empty() && !pt.active_relay.is_empty() {
+        if let Some(rtt) = obj.get("hk_act_rtt").or_else(|| obj.get("hk_rtt")).and_then(Value::as_f64) {
+            if rtt >= 0.0 {
+                pt.relays_rtt.insert(pt.active_relay.clone(), rtt);
+            }
+        }
+    }
+    Some(pt)
+}
+
+fn load_history_with_legacy(path: &str) -> HistoryFile {
+    let Ok(raw_str) = fs::read_to_string(path) else {
+        return HistoryFile::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw_str) else {
+        return HistoryFile::default();
+    };
+    let mut store: HistoryFile = serde_json::from_value(val.clone()).unwrap_or_default();
+    if store.raw_24h.is_empty() {
+        if let Some(arr) = val.get("tier_2m").and_then(Value::as_array) {
+            store.raw_24h = arr.iter().filter_map(convert_legacy_point).collect();
+            store.raw_24h.sort_by_key(|p| p.ts);
+            if store.raw_24h.len() > MAX_RAW_24H {
+                store.raw_24h = store.raw_24h.split_off(store.raw_24h.len() - MAX_RAW_24H);
+            }
+        }
+    }
+    if store.rollup_7d.is_empty() {
+        if let Some(arr) = val.get("tier_30m").and_then(Value::as_array) {
+            store.rollup_7d = arr.iter().filter_map(convert_legacy_point).collect();
+            store.rollup_7d.sort_by_key(|p| p.ts);
+            if store.rollup_7d.len() > MAX_ROLLUP_7D {
+                store.rollup_7d = store.rollup_7d.split_off(store.rollup_7d.len() - MAX_ROLLUP_7D);
+            }
+        }
+    }
+    store
+}
+
 pub fn parse_watchdog_line(line: &str) -> Option<HistoryPoint> {
     if line.len() < 20 {
         return None;
@@ -54,7 +138,6 @@ pub fn parse_watchdog_line(line: &str) -> Option<HistoryPoint> {
         ..Default::default()
     };
 
-    // Parse parenthesized segments safely: `<name>(<inner>)` preceded by whitespace
     let bytes = rest.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -79,7 +162,6 @@ pub fn parse_watchdog_line(line: &str) -> Option<HistoryPoint> {
                 i += 1;
             }
             let inner = &rest[inner_start..i.saturating_sub(1)];
-            // Skip `dns=...(...)` or `active=...`
             if name.contains('=') || name.is_empty() {
                 continue;
             }
@@ -109,8 +191,9 @@ pub fn parse_watchdog_line(line: &str) -> Option<HistoryPoint> {
                 }
             }
         } else {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
+            let tok = &rest[start..i];
+            if let Some(act) = tok.strip_prefix("active=") {
+                pt.active_relay = act.to_string();
             }
         }
     }
@@ -146,10 +229,14 @@ pub fn aggregate_bucket(bucket_ts: i64, pts: &[HistoryPoint]) -> HistoryPoint {
     let mut r_rtt: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut i_rtt: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut i_loss: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut active_relay = String::new();
 
     for p in pts {
         rx_v.push(p.landing_rx_mbps);
         tx_v.push(p.landing_tx_mbps);
+        if !p.active_relay.is_empty() {
+            active_relay = p.active_relay.clone();
+        }
         for (k, &v) in &p.relays_bw {
             r_bw.entry(k.clone()).or_default().push(v);
         }
@@ -168,17 +255,21 @@ pub fn aggregate_bucket(bucket_ts: i64, pts: &[HistoryPoint]) -> HistoryPoint {
         ts: bucket_ts,
         landing_rx_mbps: avg(&rx_v),
         landing_tx_mbps: avg(&tx_v),
+        landing_rx_max: if rx_v.is_empty() { None } else { Some(p95(&rx_v)) },
+        landing_tx_max: if tx_v.is_empty() { None } else { Some(p95(&tx_v)) },
         relays_bw: r_bw.into_iter().map(|(k, v)| (k, avg(&v))).collect(),
         relays_rtt: r_rtt.into_iter().map(|(k, v)| (k, p95(&v))).collect(),
-        isp_rtt: i_rtt.into_iter().map(|(k, v)| (k, p95(&v))).collect(),
+        isp_rtt: i_rtt.iter().map(|(k, v)| (k.clone(), avg(v))).collect(),
+        isp_rtt_p95: i_rtt.into_iter().map(|(k, v)| (k, p95(&v))).collect(),
         isp_loss: i_loss.into_iter().map(|(k, v)| (k, avg(&v))).collect(),
+        active_relay,
     }
 }
 
 impl TelemetryHistory {
     pub fn new(cfg: &ConsoleRuntimeConfig) -> Self {
         let file_path = cfg.state_path("telemetry-history.json");
-        let mut store: HistoryFile = read_json_file(&file_path).unwrap_or_default();
+        let mut store = load_history_with_legacy(&file_path);
         if store.raw_24h.is_empty() && store.rollup_7d.is_empty() {
             Self::backfill_into(&cfg.watchdog_log_path, &mut store);
         }
@@ -192,16 +283,12 @@ impl TelemetryHistory {
         let Ok(content) = fs::read_to_string(log_path) else {
             return;
         };
-        let mut parsed: Vec<HistoryPoint> = content
-            .lines()
-            .filter_map(parse_watchdog_line)
-            .collect();
+        let mut parsed: Vec<HistoryPoint> = content.lines().filter_map(parse_watchdog_line).collect();
         if parsed.is_empty() {
             return;
         }
         parsed.sort_by_key(|p| p.ts);
 
-        // Build 30m rollup buckets
         let mut buckets: BTreeMap<i64, Vec<HistoryPoint>> = BTreeMap::new();
         for pt in &parsed {
             let b = (pt.ts / ROLLUP_BUCKET_SEC) * ROLLUP_BUCKET_SEC;
@@ -233,7 +320,6 @@ impl TelemetryHistory {
             store.raw_24h.drain(0..excess);
         }
 
-        // Update current 30m rollup bucket from recent raw points
         let bucket = (pt.ts / ROLLUP_BUCKET_SEC) * ROLLUP_BUCKET_SEC;
         let in_bucket: Vec<HistoryPoint> = store
             .raw_24h
@@ -276,6 +362,7 @@ mod tests {
     fn parses_generic_relays_without_dns_collision() {
         let line = "2026-08-10 12:00:00 active=relay2 dns=synced->relay2(198.51.100.10) relay1(ok=1 bw=88.50 rtt=32.4 quic=1 thr=0) relay2(ok=1 bw=142.00 rtt=44.1 quic=1 thr=0) cn_isp(ct=36.0 cu=41.5 cm=48.2)";
         let pt = parse_watchdog_line(line).unwrap();
+        assert_eq!(pt.active_relay, "relay2");
         assert_eq!(pt.relays_bw.get("relay1"), Some(&88.5));
         assert_eq!(pt.relays_bw.get("relay2"), Some(&142.0));
         assert_eq!(pt.relays_rtt.get("relay2"), Some(&44.1));
@@ -298,5 +385,15 @@ mod tests {
         let agg = aggregate_bucket(1800, &pts);
         assert_eq!(agg.relays_bw.get("relay1"), Some(&100.0));
         assert_eq!(agg.relays_rtt.get("relay1"), Some(&190.0));
+    }
+
+    #[test]
+    fn converts_legacy_tier_format() {
+        let v = serde_json::json!({"ts": 1700000000, "jp_rx": 12.5, "jp_tx": 8.2, "hk1_bw": 95.0, "ct_ms": 42.0, "hk_act": "hk1"});
+        let pt = convert_legacy_point(&v).unwrap();
+        assert_eq!(pt.landing_rx_mbps, 12.5);
+        assert_eq!(pt.relays_bw.get("hk1"), Some(&95.0));
+        assert_eq!(pt.isp_rtt.get("ct"), Some(&42.0));
+        assert_eq!(pt.active_relay, "hk1");
     }
 }

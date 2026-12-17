@@ -1,55 +1,205 @@
 use crate::ai_routes::load_learned_ai;
+use crate::cf_telemetry::get_telemetry_summary;
 use crate::config::ConsoleRuntimeConfig;
 use crate::fs_util::read_json_file;
 use crate::notify::get_notify_view;
 use crate::telemetry_history::{HistoryPoint, TelemetryHistory};
-use crate::time_util::{format_ts_cst, now_unix};
+use crate::time_util::{format_ts_cst, format_ts_cst_min, now_unix, parse_openssl_not_after};
 use crate::traffic_ledger::{read_local_nic_bytes, TrafficLedger};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::CString;
 use std::fs;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub struct HostRateTracker {
-    last: Mutex<(u64, u64, Instant)>,
+const SPARK_LEN: usize = 60;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct SamplerSnapshot {
+    pub cpu_percent: f64,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
+    pub net_rx_total_gb: f64,
+    pub net_tx_total_gb: f64,
+    pub sparkline: Vec<(u64, u64)>,
 }
 
-impl HostRateTracker {
+struct SamplerPrev {
+    idle: u64,
+    total: u64,
+    rx: u64,
+    tx: u64,
+    at: Instant,
+    ring: VecDeque<(u64, u64)>,
+    win_rx_sum: f64,
+    win_tx_sum: f64,
+    win_rx_max: f64,
+    win_tx_max: f64,
+    win_count: u32,
+}
+
+pub struct LiveSampler {
+    snap: RwLock<SamplerSnapshot>,
+    prev: Mutex<SamplerPrev>,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn read_proc_cpu() -> (u64, u64) {
+    let Ok(content) = fs::read_to_string("/proc/stat") else {
+        return (0, 0);
+    };
+    let Some(first) = content.lines().next() else {
+        return (0, 0);
+    };
+    let parts: Vec<u64> = first
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .filter_map(|x| x.parse::<u64>().ok())
+        .collect();
+    if parts.len() < 4 {
+        return (0, 0);
+    }
+    let idle = parts[3] + parts.get(4).copied().unwrap_or(0);
+    let total: u64 = parts.iter().sum();
+    (idle, total)
+}
+
+impl LiveSampler {
     pub fn new() -> Self {
+        let (idle, total) = read_proc_cpu();
         let (rx, tx) = read_local_nic_bytes();
+        let mut ring = VecDeque::with_capacity(SPARK_LEN);
+        ring.push_back((0, 0));
         Self {
-            last: Mutex::new((rx, tx, Instant::now())),
+            snap: RwLock::new(SamplerSnapshot {
+                cpu_percent: 0.0,
+                net_rx_bps: 0,
+                net_tx_bps: 0,
+                net_rx_total_gb: round2(rx as f64 / GIB),
+                net_tx_total_gb: round2(tx as f64 / GIB),
+                sparkline: vec![(0, 0)],
+            }),
+            prev: Mutex::new(SamplerPrev {
+                idle,
+                total,
+                rx,
+                tx,
+                at: Instant::now(),
+                ring,
+                win_rx_sum: 0.0,
+                win_tx_sum: 0.0,
+                win_rx_max: 0.0,
+                win_tx_max: 0.0,
+                win_count: 0,
+            }),
         }
     }
 
-    pub fn sample_mbps(&self) -> (f64, f64) {
+    pub fn sample_2s(&self) {
+        let (idle, total) = read_proc_cpu();
         let (rx, tx) = read_local_nic_bytes();
-        let mut g = self.last.lock().unwrap();
-        let dt = g.2.elapsed().as_secs_f64();
-        if dt < 0.5 || (g.0 == 0 && g.1 == 0) {
-            *g = (rx, tx, Instant::now());
-            return (0.0, 0.0);
+        let now_t = Instant::now();
+        let mut p = self.prev.lock().unwrap();
+        let dt = now_t.duration_since(p.at).as_secs_f64().max(0.5);
+
+        let d_total = total.saturating_sub(p.total);
+        let d_idle = idle.saturating_sub(p.idle);
+        let cpu_pct = if d_total > 0 {
+            ((1.0 - (d_idle as f64 / d_total as f64)) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let rx_bps = if rx >= p.rx { ((rx - p.rx) as f64 / dt) as u64 } else { 0 };
+        let tx_bps = if tx >= p.tx { ((tx - p.tx) as f64 / dt) as u64 } else { 0 };
+
+        if p.ring.len() >= SPARK_LEN {
+            p.ring.pop_front();
         }
-        let rx_mbps = if rx >= g.0 {
-            ((rx - g.0) as f64 * 8.0) / (dt * 1_000_000.0)
-        } else {
-            0.0
-        };
-        let tx_mbps = if tx >= g.1 {
-            ((tx - g.1) as f64 * 8.0) / (dt * 1_000_000.0)
-        } else {
-            0.0
-        };
-        *g = (rx, tx, Instant::now());
-        (
-            (rx_mbps * 100.0).round() / 100.0,
-            (tx_mbps * 100.0).round() / 100.0,
-        )
+        p.ring.push_back((rx_bps, tx_bps));
+
+        let rx_mbps = (rx_bps as f64 * 8.0) / 1_000_000.0;
+        let tx_mbps = (tx_bps as f64 * 8.0) / 1_000_000.0;
+        p.win_rx_sum += rx_mbps;
+        p.win_tx_sum += tx_mbps;
+        if rx_mbps > p.win_rx_max {
+            p.win_rx_max = rx_mbps;
+        }
+        if tx_mbps > p.win_tx_max {
+            p.win_tx_max = tx_mbps;
+        }
+        p.win_count = p.win_count.saturating_add(1);
+
+        let spark: Vec<(u64, u64)> = p.ring.iter().copied().collect();
+        p.idle = idle;
+        p.total = total;
+        p.rx = rx;
+        p.tx = tx;
+        p.at = now_t;
+        drop(p);
+
+        if let Ok(mut w) = self.snap.write() {
+            w.cpu_percent = round1(cpu_pct);
+            w.net_rx_bps = rx_bps;
+            w.net_tx_bps = tx_bps;
+            w.net_rx_total_gb = round2(rx as f64 / GIB);
+            w.net_tx_total_gb = round2(tx as f64 / GIB);
+            w.sparkline = spark;
+        }
+    }
+
+    pub fn take_window_mbps(&self) -> (f64, f64, Option<f64>, Option<f64>) {
+        let mut p = self.prev.lock().unwrap();
+        if p.win_count == 0 {
+            return (0.0, 0.0, None, None);
+        }
+        let n = p.win_count as f64;
+        let out = (
+            round2(p.win_rx_sum / n),
+            round2(p.win_tx_sum / n),
+            Some(round2(p.win_rx_max)),
+            Some(round2(p.win_tx_max)),
+        );
+        p.win_rx_sum = 0.0;
+        p.win_tx_sum = 0.0;
+        p.win_rx_max = 0.0;
+        p.win_tx_max = 0.0;
+        p.win_count = 0;
+        out
+    }
+
+    pub fn snapshot(&self) -> SamplerSnapshot {
+        self.snap.read().map(|r| r.clone()).unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+pub struct MetricsCaches {
+    cert: Mutex<Option<(Instant, Value)>>,
+    fail2ban: Mutex<Option<(Instant, (usize, Vec<String>))>>,
+    timesync: Mutex<Option<(Instant, Option<f64>)>>,
+    services: Mutex<Option<(Instant, (Vec<Value>, Value))>>,
+    ports: Mutex<Option<(Instant, Vec<Value>)>>,
+}
+
+impl MetricsCaches {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -110,8 +260,43 @@ pub fn build_meta(
     })
 }
 
-fn read_host_metrics(rx_mbps: f64, tx_mbps: f64) -> Value {
-    let hostname = fs::read_to_string("/etc/hostname")
+pub fn format_uptime(sec: u64) -> String {
+    let days = sec / 86_400;
+    let rem = sec % 86_400;
+    let hours = rem / 3600;
+    let mins = (rem % 3600) / 60;
+    let mut parts = Vec::with_capacity(3);
+    if days > 0 {
+        parts.push(format!("{days}天"));
+    }
+    if hours > 0 || days > 0 {
+        parts.push(format!("{hours}小时"));
+    }
+    parts.push(format!("{mins}分"));
+    parts.join(" ")
+}
+
+fn read_disk_usage_root() -> (f64, f64, f64) {
+    let Ok(cpath) = CString::new("/") else {
+        return (0.0, 0.0, 0.0);
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let frsize = if st.f_frsize > 0 { st.f_frsize as u128 } else { st.f_bsize as u128 };
+    let total = (st.f_blocks as u128) * frsize;
+    let used = (st.f_blocks.saturating_sub(st.f_bfree) as u128) * frsize;
+    let total_gb = round2(total as f64 / GIB);
+    let used_gb = round2(used as f64 / GIB);
+    let pct = if total > 0 { round1((used as f64 / total as f64) * 100.0) } else { 0.0 };
+    (total_gb, used_gb, pct)
+}
+
+fn read_host_metrics(sampler: &LiveSampler) -> Value {
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| fs::read_to_string("/etc/hostname"))
         .unwrap_or_else(|_| "kuroshio-node".to_string())
         .trim()
         .to_string();
@@ -143,125 +328,349 @@ fn read_host_metrics(rx_mbps: f64, tx_mbps: f64) -> Value {
             }
         }
     }
-    let mem_used_mb = mem_total_kb.saturating_sub(mem_avail_kb) / 1024;
-    let mem_total_mb = mem_total_kb / 1024;
-
-    let kernel = Command::new("uname")
-        .arg("-r")
-        .output()
+    let mem_used_kb = mem_total_kb.saturating_sub(mem_avail_kb);
+    let mem_used_mb = round1(mem_used_kb as f64 / 1024.0);
+    let mem_total_mb = round1(mem_total_kb as f64 / 1024.0);
+    let mem_percent = if mem_total_kb > 0 {
+        round1((mem_used_kb as f64 / mem_total_kb as f64) * 100.0)
+    } else {
+        0.0
+    };
+    let zswap_enabled = fs::read_to_string("/sys/module/zswap/parameters/enabled")
+        .map(|s| matches!(s.trim().to_ascii_uppercase().as_str(), "Y" | "1"))
+        .unwrap_or(false);
+    let (disk_total_gb, disk_used_gb, disk_percent) = read_disk_usage_root();
+    let conntrack_count: u64 = fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count")
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let conntrack_max: u64 = fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_max")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            Command::new("uname")
+                .arg("-r")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
         .unwrap_or_else(|| "-".to_string());
+
+    let snap = sampler.snapshot();
+    let rx_mbps = round2((snap.net_rx_bps as f64 * 8.0) / 1_000_000.0);
+    let tx_mbps = round2((snap.net_tx_bps as f64 * 8.0) / 1_000_000.0);
 
     json!({
         "hostname": hostname,
         "kernel": kernel,
         "uptime_sec": uptime_sec,
-        "load_1m": load_1m,
-        "load_5m": load_5m,
-        "load_15m": load_15m,
+        "uptime_human": format_uptime(uptime_sec),
+        "cpu_percent": snap.cpu_percent,
+        "load_1m": round2(load_1m),
+        "load_5m": round2(load_5m),
+        "load_15m": round2(load_15m),
         "mem_used_mb": mem_used_mb,
         "mem_total_mb": mem_total_mb,
+        "mem_percent": mem_percent,
+        "zswap_enabled": zswap_enabled,
+        "disk_used_gb": disk_used_gb,
+        "disk_total_gb": disk_total_gb,
+        "disk_percent": disk_percent,
+        "conntrack_count": conntrack_count,
+        "conntrack_max": conntrack_max,
+        "net_rx_bps": snap.net_rx_bps,
+        "net_tx_bps": snap.net_tx_bps,
+        "net_rx_total_gb": snap.net_rx_total_gb,
+        "net_tx_total_gb": snap.net_tx_total_gb,
         "landing_rx_mbps": rx_mbps,
         "landing_tx_mbps": tx_mbps,
+        "sparkline": snap.sparkline,
         "server_time_cst": format_ts_cst(now_unix()),
     })
 }
 
-fn probe_cert(cert_path: &str) -> Value {
-    let out = Command::new("openssl")
-        .args(["x509", "-in", cert_path, "-noout", "-enddate", "-subject"])
-        .output();
-    let Ok(out) = out else {
-        return json!({"ok": false, "days_left": -1, "not_after": "-"});
-    };
-    if !out.status.success() {
-        return json!({"ok": false, "days_left": -1, "not_after": "-"});
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut not_after = "-".to_string();
-    for line in txt.lines() {
-        if let Some(v) = line.strip_prefix("notAfter=") {
-            not_after = v.trim().to_string();
+fn probe_cert_cached(cert_path: &str, caches: &MetricsCaches) -> Value {
+    if let Ok(g) = caches.cert.lock() {
+        if let Some((ts, ref v)) = *g {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return v.clone();
+            }
         }
     }
-    // Check 30-day window via openssl -checkend
-    let ok_30d = Command::new("openssl")
-        .args(["x509", "-in", cert_path, "-noout", "-checkend", "2592000"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    json!({
-        "ok": true,
-        "healthy_30d": ok_30d,
-        "not_after": not_after,
-    })
+    let out = Command::new("openssl")
+        .args(["x509", "-in", cert_path, "-noout", "-enddate"])
+        .output();
+    let val = match out {
+        Ok(o) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let mut not_after = "-".to_string();
+            for line in txt.lines() {
+                if let Some(v) = line.strip_prefix("notAfter=") {
+                    not_after = v.trim().to_string();
+                }
+            }
+            let (days_left, expires_at) = if let Some(exp_ts) = parse_openssl_not_after(&not_after) {
+                let d = (exp_ts - now_unix()).div_euclid(86_400);
+                (d, format_ts_cst_min(exp_ts))
+            } else {
+                (-1, not_after.clone())
+            };
+            json!({
+                "ok": true,
+                "days_left": days_left,
+                "expires_at": expires_at,
+                "not_after": not_after,
+                "healthy": days_left >= 15,
+                "healthy_30d": days_left >= 30,
+            })
+        }
+        _ => json!({"ok": false, "days_left": -1, "expires_at": "未知", "not_after": "-", "healthy": false, "healthy_30d": false}),
+    };
+    if let Ok(mut g) = caches.cert.lock() {
+        *g = Some((Instant::now(), val.clone()));
+    }
+    val
 }
 
-fn inspect_service(name: &str) -> Value {
-    let out = Command::new("systemctl")
-        .args([
-            "show",
-            name,
-            "-p",
-            "ActiveState",
-            "-p",
-            "MainPID",
-            "-p",
-            "MemoryCurrent",
-            "-p",
-            "OOMScoreAdjust",
-        ])
-        .output();
-    let mut active = false;
-    let mut state = "unknown".to_string();
-    let mut pid = 0u64;
-    let mut rss_mb = 0.0f64;
-    let mut oom = 0i32;
+fn find_child_pids(parent_pid: u64) -> Vec<u64> {
+    let mut children = Vec::new();
+    let task_dir = format!("/proc/{parent_pid}/task");
+    if let Ok(entries) = fs::read_dir(&task_dir) {
+        for entry in entries.flatten() {
+            if let Ok(txt) = fs::read_to_string(entry.path().join("children")) {
+                for tok in txt.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u64>() {
+                        if !children.contains(&cpid) {
+                            children.push(cpid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    children
+}
 
-    if let Ok(o) = out {
+fn proc_rss_and_oom(pid: u64, include_children: bool) -> (f64, i32) {
+    if pid == 0 {
+        return (0.0, 0);
+    }
+    let mut pids = vec![pid];
+    if include_children {
+        pids.extend(find_child_pids(pid));
+    }
+    let mut total_kb = 0u64;
+    let mut oom = 0i32;
+    for (idx, p) in pids.into_iter().enumerate() {
+        if let Ok(status) = fs::read_to_string(format!("/proc/{p}/status")) {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        total_kb += tok.parse::<u64>().unwrap_or(0);
+                    }
+                    break;
+                }
+            }
+        }
+        if idx == 0 {
+            if let Ok(raw) = fs::read_to_string(format!("/proc/{p}/oom_score_adj")) {
+                oom = raw.trim().parse::<i32>().unwrap_or(0);
+            }
+        }
+    }
+    (round1(total_kb as f64 / 1024.0), oom)
+}
+
+fn fail2ban_cached(caches: &MetricsCaches) -> (usize, Vec<String>) {
+    if let Ok(g) = caches.fail2ban.lock() {
+        if let Some((ts, ref v)) = *g {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+    }
+    let mut count = 0usize;
+    let mut ips = Vec::new();
+    if let Ok(o) = Command::new("fail2ban-client").args(["status", "sshd"]).output() {
         if o.status.success() {
             let txt = String::from_utf8_lossy(&o.stdout);
             for line in txt.lines() {
-                if let Some(v) = line.strip_prefix("ActiveState=") {
-                    state = v.trim().to_string();
-                    active = state == "active";
-                } else if let Some(v) = line.strip_prefix("MainPID=") {
-                    pid = v.trim().parse().unwrap_or(0);
-                } else if let Some(v) = line.strip_prefix("MemoryCurrent=") {
-                    if let Ok(bytes) = v.trim().parse::<u64>() {
-                        if bytes < (1u64 << 50) {
-                            rss_mb = ((bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0;
-                        }
-                    }
-                } else if let Some(v) = line.strip_prefix("OOMScoreAdjust=") {
-                    oom = v.trim().parse().unwrap_or(0);
+                if let Some((_, rest)) = line.split_once("Currently banned:") {
+                    count = rest.split_whitespace().next().and_then(|t| t.parse().ok()).unwrap_or(0);
+                } else if let Some((_, list)) = line.split_once("Banned IP list:") {
+                    ips = list.split_whitespace().map(str::to_string).collect();
                 }
             }
         }
     }
+    let res = (count.max(ips.len()), ips);
+    if let Ok(mut g) = caches.fail2ban.lock() {
+        *g = Some((Instant::now(), res.clone()));
+    }
+    res
+}
 
-    let mut banned_ips: Vec<String> = Vec::new();
-    if name == "fail2ban" && active {
-        if let Ok(o) = Command::new("fail2ban-client").args(["status", "sshd"]).output() {
+fn parse_timesync_offset_us(out: &str) -> Option<f64> {
+    for line in out.lines() {
+        let Some((_, rest)) = line.split_once("Offset:") else {
+            continue;
+        };
+        let mut tokens = rest.trim().split_whitespace();
+        let first = tokens.next()?;
+        let (num_str, unit) = if let Some(n) = first.strip_suffix("us") {
+            (n, "us")
+        } else if let Some(n) = first.strip_suffix("ms") {
+            (n, "ms")
+        } else if let Some(n) = first.strip_suffix('s') {
+            (n, "s")
+        } else {
+            (first, tokens.next()?)
+        };
+        let val: f64 = num_str.parse().ok()?;
+        let us = match unit {
+            "us" => val,
+            "ms" => val * 1000.0,
+            "s" => val * 1_000_000.0,
+            _ => return None,
+        };
+        return Some(round1(us));
+    }
+    None
+}
+
+fn timesync_cached(caches: &MetricsCaches) -> Option<f64> {
+    if let Ok(g) = caches.timesync.lock() {
+        if let Some((ts, v)) = *g {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return v;
+            }
+        }
+    }
+    let val = Command::new("timedatectl")
+        .arg("timesync-status")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_timesync_offset_us(&String::from_utf8_lossy(&o.stdout)));
+    if let Ok(mut g) = caches.timesync.lock() {
+        *g = Some((Instant::now(), val));
+    }
+    val
+}
+
+fn inspect_services_cached(cfg: &ConsoleRuntimeConfig, caches: &MetricsCaches) -> (Vec<Value>, Value) {
+    if let Ok(g) = caches.services.lock() {
+        if let Some((ts, ref v)) = *g {
+            if ts.elapsed() < Duration::from_secs(4) {
+                return v.clone();
+            }
+        }
+    }
+    let mut unit_args: Vec<String> = vec![
+        "show".to_string(),
+        "--property=Id,ActiveState,MainPID,OOMScoreAdjust,MemoryCurrent".to_string(),
+    ];
+    for s in &cfg.monitored_services {
+        unit_args.push(if s.ends_with(".service") { s.clone() } else { format!("{s}.service") });
+    }
+    for act in ["anti-cn-guard.service", "update-cf-sub.service", "relay-watchdog.service"] {
+        unit_args.push(act.to_string());
+    }
+    let mut map: HashMap<String, (String, u64, i32, f64)> = HashMap::new();
+    if let Ok(o) = Command::new("systemctl").args(&unit_args).output() {
+        if o.status.success() {
             let txt = String::from_utf8_lossy(&o.stdout);
-            for line in txt.lines() {
-                if let Some((_, list)) = line.split_once("Banned IP list:") {
-                    banned_ips = list.split_whitespace().map(|s| s.to_string()).collect();
+            let mut cur_id = None;
+            let mut cur_st = "unknown".to_string();
+            let mut cur_pid = 0u64;
+            let mut cur_oom = 0i32;
+            let mut cur_mem_mb = 0.0f64;
+            for line in txt.lines().chain(std::iter::once("")) {
+                let t = line.trim();
+                if t.is_empty() {
+                    if let Some(id) = cur_id.take() {
+                        map.insert(id, (cur_st, cur_pid, cur_oom, cur_mem_mb));
+                    }
+                    cur_st = "unknown".to_string();
+                    cur_pid = 0;
+                    cur_oom = 0;
+                    cur_mem_mb = 0.0;
+                    continue;
+                }
+                if let Some((k, v)) = t.split_once('=') {
+                    match k {
+                        "Id" => cur_id = Some(v.to_string()),
+                        "ActiveState" => cur_st = v.to_string(),
+                        "MainPID" => cur_pid = v.parse().unwrap_or(0),
+                        "OOMScoreAdjust" => cur_oom = v.parse().unwrap_or(0),
+                        "MemoryCurrent" => {
+                            if let Ok(b) = v.parse::<u64>() {
+                                if b < (1u64 << 50) {
+                                    cur_mem_mb = round1(b as f64 / 1_048_576.0);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
 
-    json!({
-        "name": name,
-        "active": active,
-        "state": state,
-        "pid": pid,
-        "rss_mb": rss_mb,
-        "oom_score": oom,
-        "banned_ips": banned_ips,
-    })
+    let (b_cnt, b_ips) = fail2ban_cached(caches);
+    let offset_us = timesync_cached(caches);
+    let mut services = Vec::with_capacity(cfg.monitored_services.len());
+    for name in &cfg.monitored_services {
+        let key = if name.ends_with(".service") { name.clone() } else { format!("{name}.service") };
+        let (state, pid, sys_oom, sys_mem) = map
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| ("unknown".to_string(), 0, 0, 0.0));
+        let active = state == "active";
+        let (proc_rss, proc_oom) = proc_rss_and_oom(pid, name == "nginx");
+        let rss_mb = if proc_rss > 0.0 { proc_rss } else { sys_mem };
+        let oom_score = if pid > 0 { proc_oom } else { sys_oom };
+        let oneshot = active && pid == 0;
+        let mut entry = json!({
+            "name": name,
+            "active": active,
+            "state": state,
+            "pid": pid,
+            "oneshot": oneshot,
+            "rss_mb": rss_mb,
+            "oom_score": oom_score,
+            "banned_ips": if name == "fail2ban" { json!(b_ips) } else { json!([]) },
+            "banned_count": if name == "fail2ban" { json!(b_cnt) } else { json!(0) },
+        });
+        if name == "systemd-timesyncd" {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("offset_us".to_string(), json!(offset_us));
+            }
+        }
+        services.push(entry);
+    }
+
+    let is_running = |unit: &str| {
+        map.get(unit)
+            .map(|(st, _, _, _)| st == "activating" || st == "active")
+            .unwrap_or(false)
+    };
+    let running_actions = json!({
+        "anti_cn": is_running("anti-cn-guard.service"),
+        "update_cf": is_running("update-cf-sub.service"),
+        "watchdog": is_running("relay-watchdog.service"),
+    });
+
+    let res = (services, running_actions);
+    if let Ok(mut g) = caches.services.lock() {
+        *g = Some((Instant::now(), res.clone()));
+    }
+    res
 }
 
 fn tcp_probe_ms(host: &str, port: u16) -> (bool, f64) {
@@ -274,33 +683,115 @@ fn tcp_probe_ms(host: &str, port: u16) -> (bool, f64) {
     };
     let t0 = Instant::now();
     match TcpStream::connect_timeout(&sa, Duration::from_millis(1200)) {
-        Ok(_) => (true, (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0),
+        Ok(_) => (true, (t0.elapsed().as_secs_f64() * 10_000.0).round() / 10.0),
         Err(_) => (false, -1.0),
     }
 }
 
-fn probe_ports(cfg: &ConsoleRuntimeConfig) -> Vec<Value> {
-    let mut specs: Vec<(&str, &str, u16, &str)> = vec![
-        ("TCP", "127.0.0.1", 443, "落地主控入口 (Reality)"),
-        ("TCP", "127.0.0.1", 10086, "落地 WS 引擎 (sing-box)"),
-    ];
-    if cfg.relays_configured > 0 && !cfg.relay_floating_host.is_empty() {
-        specs.push(("TCP", &cfg.relay_floating_host, 443, "浮动中转主力 (TCP->落地)"));
-        specs.push(("TCP", &cfg.relay_floating_host, 10443, "中转精品直出 (Reality)"));
+fn probe_ports_cached(cfg: &ConsoleRuntimeConfig, relay_state: &Option<Value>, caches: &MetricsCaches) -> Vec<Value> {
+    if let Ok(g) = caches.ports.lock() {
+        if let Some((ts, ref v)) = *g {
+            if ts.elapsed() < Duration::from_secs(5) {
+                return v.clone();
+            }
+        }
     }
-    specs
-        .into_iter()
-        .map(|(proto, host, port, label)| {
-            let (ok, rtt_ms) = tcp_probe_ms(host, port);
-            json!({
-                "proto": proto,
-                "port": port,
-                "label": label,
-                "ok": ok,
-                "rtt_ms": rtt_ms,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (proto, host, port, label) in [
+        ("TCP", "127.0.0.1", 443u16, "落地主控入口 · Reality"),
+        ("TCP", "127.0.0.1", 10086u16, "落地 WS 引擎 · sing-box"),
+    ] {
+        let (ok, rtt_ms) = tcp_probe_ms(host, port);
+        out.push(json!({"proto": proto, "port": port, "label": label, "ok": ok, "rtt_ms": rtt_ms}));
+    }
+    if cfg.relays_configured > 0 && !cfg.relay_floating_host.is_empty() {
+        let active_relay = relay_state
+            .as_ref()
+            .and_then(|st| {
+                let aid = st.get("active_relay")?.as_str()?;
+                st.get("relays")?.get(aid)
+            });
+        let (t443_ok, t443_ms) = tcp_probe_ms(&cfg.relay_floating_host, 443);
+        let (tdir_ok, tdir_ms) = tcp_probe_ms(&cfg.relay_floating_host, 10443);
+        let quic_ok = active_relay.and_then(|r| r.get("quic_ok")).and_then(Value::as_bool).unwrap_or(false);
+        let throttled = active_relay.and_then(|r| r.get("throttled")).and_then(Value::as_bool).unwrap_or(false);
+        let quic_ms = active_relay
+            .and_then(|r| r.get("quic_rtt_ms").or_else(|| r.get("rtt_ms")))
+            .and_then(Value::as_f64)
+            .unwrap_or(tdir_ms);
+        out.push(json!({"proto": "TCP", "port": 443, "label": "专线主力中转 · TCP", "ok": t443_ok, "rtt_ms": t443_ms}));
+        out.push(json!({"proto": "UDP", "port": 443, "label": "高速 QUIC 中转 · UDP", "ok": quic_ok && !throttled, "rtt_ms": if quic_ok && !throttled { quic_ms } else { -1.0 }, "note": if throttled { "限速熔断" } else { "" }}));
+        out.push(json!({"proto": "TCP", "port": 10443, "label": "中转精品直出 · Reality", "ok": tdir_ok, "rtt_ms": tdir_ms}));
+        out.push(json!({"proto": "UDP", "port": 10443, "label": "中转极速直出 · Hysteria2", "ok": quic_ok, "rtt_ms": if quic_ok { quic_ms } else { -1.0 }}));
+    }
+    if let Ok(mut g) = caches.ports.lock() {
+        *g = Some((Instant::now(), out.clone()));
+    }
+    out
+}
+
+pub fn parse_live_nodes(cfg: &ConsoleRuntimeConfig) -> Vec<Value> {
+    if cfg.sub_token.is_empty() {
+        return Vec::new();
+    }
+    let path = format!("{}/{}/nodes.txt", cfg.sub_dir.trim_end_matches('/'), cfg.sub_token);
+    let Ok(raw_b64) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let cleaned: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let Ok(bytes) = STANDARD.decode(cleaned.as_bytes()).or_else(|_| STANDARD_NO_PAD.decode(cleaned.as_bytes())) else {
+        return Vec::new();
+    };
+    let decoded = String::from_utf8_lossy(&bytes);
+    let mut nodes = Vec::new();
+    for (idx_z, line) in decoded.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+        let name = match line.split_once('#') {
+            Some((_, frag)) if !frag.is_empty() => urlencoding::decode(frag).map(|c| c.into_owned()).unwrap_or_else(|_| frag.to_string()),
+            _ => format!("节点 {}", idx_z + 1),
+        };
+        let low = line.to_ascii_lowercase();
+        let proto = if low.starts_with("hysteria2://") {
+            "Hysteria2"
+        } else if low.contains("security=reality") {
+            "VLESS-Reality"
+        } else if low.contains("type=ws") {
+            "VLESS-WS"
+        } else if let Some((scheme, _)) = line.split_once("://") {
+            match scheme {
+                "vless" => "VLESS",
+                "vmess" => "VMess",
+                "trojan" => "Trojan",
+                "ss" => "Shadowsocks",
+                _ => "OTHER",
+            }
+        } else {
+            "OTHER"
+        };
+        let host = line
+            .split_once('@')
+            .map(|(_, r)| r)
+            .unwrap_or("")
+            .split(&[':', '?', '/'][..])
+            .next()
+            .unwrap_or("");
+        let category = if (!cfg.relay_floating_host.is_empty() && host == cfg.relay_floating_host) || name.contains("中转") {
+            if name.contains("直出") { "relay_direct" } else { "relay" }
+        } else if name.contains("直出") {
+            "relay_direct"
+        } else if proto == "VLESS-WS" || name.contains("CF") || name.contains("优选") {
+            "cf"
+        } else {
+            "landing_direct"
+        };
+        nodes.push(json!({
+            "index": idx_z + 1,
+            "name": name,
+            "proto": proto,
+            "category": category,
+            "uri": line,
+        }));
+    }
+    nodes
 }
 
 pub fn extract_relay_counters_from_state(relay_state: &Option<Value>) -> BTreeMap<String, (u64, u64)> {
@@ -320,25 +811,30 @@ pub fn extract_relay_counters_from_state(relay_state: &Option<Value>) -> BTreeMa
     map
 }
 
-pub fn sample_tick(
+pub fn persist_tick(
     cfg: &ConsoleRuntimeConfig,
     ledger: &TrafficLedger,
     history: &TelemetryHistory,
-    rates: &HostRateTracker,
+    sampler: &LiveSampler,
 ) {
     let relay_state: Option<Value> = read_json_file(&cfg.state_path("relay-state.json"));
     let counters = extract_relay_counters_from_state(&relay_state);
     ledger.ingest_sample(&counters);
 
-    let (rx_mbps, tx_mbps) = rates.sample_mbps();
+    let (rx_mbps, tx_mbps, rx_max, tx_max) = sampler.take_window_mbps();
     let mut pt = HistoryPoint {
         ts: now_unix(),
         landing_rx_mbps: rx_mbps,
         landing_tx_mbps: tx_mbps,
+        landing_rx_max: rx_max,
+        landing_tx_max: tx_max,
         ..Default::default()
     };
 
     if let Some(st) = &relay_state {
+        if let Some(act) = st.get("active_relay").and_then(Value::as_str) {
+            pt.active_relay = act.to_string();
+        }
         if let Some(relays) = st.get("relays").and_then(|v| v.as_object()) {
             for (id, info) in relays {
                 if let Some(bw) = info.get("bw_mbps").and_then(|v| v.as_f64()) {
@@ -353,7 +849,7 @@ pub fn sample_tick(
         }
         if let Some(isps) = st.get("cn_isp_rtt").and_then(|v| v.as_object()) {
             for (k, info) in isps {
-                if let Some(rtt) = info.get("rtt_ms").and_then(|v| v.as_f64()) {
+                if let Some(rtt) = info.get("rtt_ms").or_else(|| info.get("ms")).and_then(|v| v.as_f64()) {
                     if rtt >= 0.0 {
                         pt.isp_rtt.insert(k.clone(), rtt);
                     }
@@ -370,41 +866,112 @@ pub fn sample_tick(
 pub fn collect_overview(
     cfg: &ConsoleRuntimeConfig,
     ledger: &TrafficLedger,
-    rates: &HostRateTracker,
+    sampler: &LiveSampler,
+    caches: &MetricsCaches,
+    include_nodes: bool,
 ) -> Value {
     let relay_state: Option<Value> = read_json_file(&cfg.state_path("relay-state.json"));
     let cf_state: Option<Value> = read_json_file(&cfg.state_path("cf-preferred-state.json"));
     let anti_cn: Option<Value> = read_json_file(&cfg.state_path("anti-cn-state.json"));
     let ai_routes = load_learned_ai(cfg);
-    let (rx_mbps, tx_mbps) = rates.sample_mbps();
-    let services: Vec<Value> = cfg
-        .monitored_services
-        .iter()
-        .map(|s| inspect_service(s))
-        .collect();
+    let meta = build_meta(cfg, &anti_cn, &cf_state);
+    let (services, running_actions) = inspect_services_cached(cfg, caches);
+    let ports = probe_ports_cached(cfg, &relay_state, caches);
+    let cert = probe_cert_cached(&cfg.cert_path, caches);
+    let cf_telemetry = get_telemetry_summary(cfg);
 
-    json!({
-        "meta": build_meta(cfg, &anti_cn, &cf_state),
-        "host": read_host_metrics(rx_mbps, tx_mbps),
-        "cert": probe_cert(&cfg.cert_path),
+    let mut payload = json!({
+        "meta": meta,
+        "host": read_host_metrics(sampler),
+        "cert": cert,
         "services": services,
-        "ports": probe_ports(cfg),
+        "running_actions": running_actions,
+        "ports": ports,
         "relay_state": relay_state,
         "cf_state": cf_state,
+        "cf_telemetry": cf_telemetry,
         "anti_cn": anti_cn,
         "ai_routes": ai_routes,
         "traffic_ledger": ledger.snapshot(),
         "notify": get_notify_view(cfg),
-    })
+    });
+
+    if include_nodes {
+        let updated_at = cf_state
+            .as_ref()
+            .and_then(|v| v.get("updated_at"))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_string();
+        let primary = json!([
+            {
+                "id": "cf",
+                "title": "Clash / Mihomo 订阅（CF 加速防封）",
+                "badge": "推荐",
+                "url": payload["meta"]["sub_url_cf"],
+                "clients": "Clash Verge Rev / Mihomo Party / FlClash / Stash / OpenClash / CMFA",
+            },
+            {
+                "id": "nodes_cf",
+                "title": "通用 Base64 节点订阅（CF 加速）",
+                "badge": "小火箭 / v2rayNG",
+                "url": payload["meta"]["nodes_url_cf"],
+                "clients": "Shadowrocket / v2rayNG / NekoBox / V2RayN",
+            },
+            {
+                "id": "direct",
+                "title": "Clash / Mihomo 订阅（落地源站直连）",
+                "badge": "直连备用",
+                "url": payload["meta"]["sub_url_direct"],
+                "clients": "Clash Verge Rev / Mihomo Party / Stash / OpenClash",
+            },
+            {
+                "id": "nodes_direct",
+                "title": "通用 Base64 节点订阅（落地源站直连）",
+                "badge": "直连备用",
+                "url": payload["meta"]["nodes_url_direct"],
+                "clients": "Shadowrocket / v2rayNG / NekoBox / V2RayN",
+            },
+        ]);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "subscriptions".to_string(),
+                json!({
+                    "updated_at": updated_at,
+                    "primary": primary,
+                    "nodes": parse_live_nodes(cfg),
+                }),
+            );
+        }
+    }
+    payload
 }
 
 pub fn generate_qr_svg(content: &str) -> Result<String, String> {
     let code = QrCode::new(content.as_bytes()).map_err(|e| e.to_string())?;
     let image = code
         .render::<svg::Color>()
-        .min_dimensions(200, 200)
-        .dark_color(svg::Color("#18181b"))
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#121821"))
         .light_color(svg::Color("#ffffff"))
         .build();
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_timesync_offset_variants() {
+        assert_eq!(parse_timesync_offset_us("       Offset: -1.256ms\n"), Some(-1256.0));
+        assert_eq!(parse_timesync_offset_us("Offset: +42.5us"), Some(42.5));
+        assert_eq!(parse_timesync_offset_us("Offset: 0.002 s"), Some(2000.0));
+    }
+
+    #[test]
+    fn formats_uptime_human() {
+        assert_eq!(format_uptime(300), "5分");
+        assert_eq!(format_uptime(90060), "1天 1小时 1分");
+    }
 }

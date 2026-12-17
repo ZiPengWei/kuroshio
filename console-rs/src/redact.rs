@@ -1,13 +1,22 @@
 use crate::config::ConsoleRuntimeConfig;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 pub fn redact_line(line: &str) -> String {
     let mut out = line.to_string();
-    // Redact common secret query params or bearer tokens
-    for key in ["key=", "token=", "access_token=", "sign=", "password=", "Authorization: Bearer "] {
-        if let Some(idx) = out.find(key) {
-            let start = idx + key.len();
+    for key in [
+        "key=",
+        "token=",
+        "access_token=",
+        "sign=",
+        "password=",
+        "Authorization: Bearer ",
+        "X-Kuroshio-Probe-Token: ",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = out[search_from..].find(key) {
+            let start = search_from + rel_idx + key.len();
             let rest = &out[start..];
             let end_rel = rest
                 .find(|c: char| c.is_whitespace() || c == '&' || c == '"' || c == '\'' || c == ')')
@@ -19,6 +28,12 @@ pub fn redact_line(line: &str) -> String {
                 rebuilt.push_str("***");
                 rebuilt.push_str(&rest[end_rel..]);
                 out = rebuilt;
+                search_from = start + 5;
+            } else {
+                search_from = start + end_rel;
+            }
+            if search_from >= out.len() {
+                break;
             }
         }
     }
@@ -26,16 +41,30 @@ pub fn redact_line(line: &str) -> String {
 }
 
 pub fn read_log_tail(cfg: &ConsoleRuntimeConfig, source: &str, lines: usize) -> Vec<String> {
-    let limit = lines.clamp(10, 200);
+    let limit = lines.clamp(10, 300);
     let raw: Vec<String> = match source {
-        "watchdog" => read_file_tail(&cfg.watchdog_log_path, limit),
+        "anti-cn-guard" => read_file_or_journal("/var/log/anti-cn-guard.log", "anti-cn-guard", limit),
+        "watchdog" => read_file_or_journal(&cfg.watchdog_log_path, "relay-watchdog", limit),
+        "ai-routes" => read_file_tail("/var/log/ai-routes.log", limit),
+        "update-cf-sub" => read_file_or_journal("/var/log/update-cf-sub.log", "update-cf-sub", limit),
         "notify" => read_file_tail("/var/log/kuroshio-notify.log", limit),
+        "acme" => read_file_or_journal("/var/log/acme.sh.log", "cron", limit),
         "sing-box" | "nginx" | "unbound" | "fail2ban" | "kuroshio-console" => {
             read_journal_tail(source, limit)
         }
         _ => Vec::new(),
     };
     raw.into_iter().map(|l| redact_line(&l)).collect()
+}
+
+fn read_file_or_journal(path: &str, unit: &str, limit: usize) -> Vec<String> {
+    if Path::new(path).is_file() {
+        let lines = read_file_tail(path, limit);
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    read_journal_tail(unit, limit)
 }
 
 fn read_file_tail(path: &str, limit: usize) -> Vec<String> {

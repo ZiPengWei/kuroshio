@@ -7,7 +7,7 @@ use base64::Engine;
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use subtle::ConstantTimeEq;
@@ -15,82 +15,212 @@ use subtle::ConstantTimeEq;
 pub const COOKIE_NAME: &str = "kuroshio_console_sid";
 const PBKDF2_ITERS: u32 = 600_000;
 const SESSION_TTL_SEC: i64 = 86_400;
+const SESSION_TTL_REMEMBER_SEC: i64 = 30 * 86_400;
+const MAX_SESSIONS: usize = 32;
 const RATE_WINDOW_SEC: i64 = 300;
 const MAX_IP_FAILS: usize = 10;
 const MAX_GLOBAL_FAILS: usize = 30;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredAuth {
-    salt_b64: String,
-    hash_b64: String,
-    iterations: u32,
-    updated_at: i64,
+fn default_username() -> String {
+    "admin".to_string()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAuth {
+    #[serde(default = "default_username")]
+    username: String,
+    #[serde(default)]
+    salt_b64: String,
+    #[serde(default)]
+    hash_b64: String,
+    #[serde(default)]
+    salt_hex: String,
+    #[serde(default)]
+    hash_hex: String,
+    #[serde(default)]
+    iterations: u32,
+    #[serde(default)]
+    updated_at: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
+    #[serde(default = "default_username")]
+    pub username: String,
     pub csrf_token: String,
     pub expires_at: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub remember: bool,
 }
 
 pub struct AuthManager {
     auth_file: String,
+    sessions_file: String,
     allowed_hosts: Vec<String>,
     sessions: Mutex<HashMap<String, SessionInfo>>,
     ip_fails: Mutex<HashMap<String, Vec<i64>>>,
     global_fails: Mutex<Vec<i64>>,
 }
 
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let t = s.trim();
+    if t.is_empty() || t.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    let bytes = t.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let pair = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
+        out.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    Some(out)
+}
+
+fn sid_digest(raw_sid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_sid.as_bytes());
+    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+pub fn is_valid_username(u: &str) -> bool {
+    let t = u.trim();
+    (3..=32).contains(&t.len())
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 impl AuthManager {
     pub fn new(cfg: &ConsoleRuntimeConfig) -> Self {
+        let sessions_file = cfg.state_path("console-sessions.json");
+        let now = now_unix();
+        let mut loaded: HashMap<String, SessionInfo> = read_json_file(&sessions_file).unwrap_or_default();
+        loaded.retain(|_, v| v.expires_at > now);
         Self {
             auth_file: cfg.state_path("console-auth.json"),
+            sessions_file,
             allowed_hosts: cfg.allowed_hosts.clone(),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(loaded),
             ip_fails: Mutex::new(HashMap::new()),
             global_fails: Mutex::new(Vec::new()),
         }
     }
 
+    fn persist_sessions_locked(&self, map: &HashMap<String, SessionInfo>) {
+        let _ = atomic_write_json(&self.sessions_file, map, 0o600);
+    }
+
+    fn load_auth(&self) -> Option<StoredAuth> {
+        let rec: StoredAuth = read_json_file(&self.auth_file)?;
+        let has_b64 = !rec.salt_b64.is_empty() && !rec.hash_b64.is_empty();
+        let has_hex = !rec.salt_hex.is_empty() && !rec.hash_hex.is_empty();
+        if has_b64 || has_hex {
+            Some(rec)
+        } else {
+            None
+        }
+    }
+
     pub fn is_initialized(&self) -> bool {
-        read_json_file::<StoredAuth>(&self.auth_file).is_some()
+        self.load_auth().is_some()
+    }
+
+    pub fn get_username(&self) -> String {
+        self.load_auth()
+            .map(|r| if r.username.trim().is_empty() { default_username() } else { r.username })
+            .unwrap_or_else(default_username)
     }
 
     pub fn set_password(&self, password: &str) -> Result<(), String> {
-        if password.len() < 8 {
-            return Err("密码长度至少需要 8 位".to_string());
-        }
-        let mut salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt);
-        let mut dk = [0u8; 32];
-        pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, PBKDF2_ITERS, &mut dk);
-        let rec = StoredAuth {
-            salt_b64: B64.encode(salt),
-            hash_b64: B64.encode(dk),
-            iterations: PBKDF2_ITERS,
-            updated_at: now_unix(),
-        };
-        atomic_write_json(&self.auth_file, &rec, 0o600).map_err(|e| e.to_string())?;
-        // Invalidate existing sessions after password change
-        if let Ok(mut s) = self.sessions.lock() {
-            s.clear();
-        }
+        let cur_user = self.get_username();
+        self.update_credentials(Some(&cur_user), password, None)?;
         Ok(())
     }
 
-    pub fn verify_password(&self, password: &str) -> bool {
-        let Some(rec) = read_json_file::<StoredAuth>(&self.auth_file) else {
+    pub fn update_credentials(
+        &self,
+        new_username: Option<&str>,
+        new_password: &str,
+        keep_raw_sid: Option<&str>,
+    ) -> Result<String, String> {
+        if new_password.len() < 8 {
+            return Err("密码长度至少需要 8 位".to_string());
+        }
+        let username = match new_username.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                if !is_valid_username(u) {
+                    return Err("管理员账号需为 3-32 位字母、数字或 _ . -".to_string());
+                }
+                u.to_string()
+            }
+            None => self.get_username(),
+        };
+
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let mut dk = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(new_password.as_bytes(), &salt, PBKDF2_ITERS, &mut dk);
+        let rec = StoredAuth {
+            username: username.clone(),
+            salt_b64: B64.encode(salt),
+            hash_b64: B64.encode(dk),
+            salt_hex: String::new(),
+            hash_hex: String::new(),
+            iterations: PBKDF2_ITERS,
+            updated_at: serde_json::json!(now_unix()),
+        };
+        atomic_write_json(&self.auth_file, &rec, 0o600).map_err(|e| e.to_string())?;
+
+        let keep_key = keep_raw_sid.map(sid_digest);
+        let mut new_csrf = String::new();
+        if let Ok(mut s) = self.sessions.lock() {
+            if let Some(ref kk) = keep_key {
+                s.retain(|k, _| k == kk);
+                if let Some(info) = s.get_mut(kk) {
+                    info.username = username.clone();
+                    info.csrf_token = random_hex(24);
+                    new_csrf = info.csrf_token.clone();
+                }
+            } else {
+                s.clear();
+            }
+            self.persist_sessions_locked(&s);
+        }
+        Ok(new_csrf)
+    }
+
+    pub fn verify_credentials(&self, username: Option<&str>, password: &str) -> bool {
+        let Some(rec) = self.load_auth() else {
             return false;
         };
-        let Ok(salt) = B64.decode(&rec.salt_b64) else {
-            return false;
+        if let Some(u) = username.map(str::trim).filter(|s| !s.is_empty()) {
+            let stored_u = if rec.username.trim().is_empty() { "admin" } else { rec.username.trim() };
+            if !bool::from(u.as_bytes().ct_eq(stored_u.as_bytes())) {
+                return false;
+            }
+        }
+        let (salt, expected) = if !rec.salt_b64.is_empty() && !rec.hash_b64.is_empty() {
+            match (B64.decode(&rec.salt_b64), B64.decode(&rec.hash_b64)) {
+                (Ok(s), Ok(h)) => (s, h),
+                _ => return false,
+            }
+        } else {
+            match (hex_decode(&rec.salt_hex), hex_decode(&rec.hash_hex)) {
+                (Some(s), Some(h)) => (s, h),
+                _ => return false,
+            }
         };
-        let Ok(expected) = B64.decode(&rec.hash_b64) else {
+        if expected.is_empty() {
             return false;
-        };
+        }
         let mut dk = vec![0u8; expected.len()];
         pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, rec.iterations.max(10_000), &mut dk);
         bool::from(dk.ct_eq(&expected))
+    }
+
+    pub fn verify_password(&self, password: &str) -> bool {
+        self.verify_credentials(None, password)
     }
 
     pub fn check_rate_limit(&self, ip: &str) -> Result<(), String> {
@@ -115,36 +245,60 @@ impl AuthManager {
         self.ip_fails.lock().unwrap().entry(ip.to_string()).or_default().push(now);
     }
 
-    pub fn create_session(&self) -> (String, SessionInfo) {
-        let sid = random_hex(32);
+    pub fn create_session(&self, remember: bool) -> (String, SessionInfo, i64) {
+        let raw_sid = random_hex(32);
+        let key = sid_digest(&raw_sid);
         let csrf = random_hex(24);
+        let now = now_unix();
+        let ttl = if remember { SESSION_TTL_REMEMBER_SEC } else { SESSION_TTL_SEC };
         let info = SessionInfo {
+            username: self.get_username(),
             csrf_token: csrf,
-            expires_at: now_unix() + SESSION_TTL_SEC,
+            created_at: now,
+            expires_at: now + ttl,
+            remember,
         };
         let mut map = self.sessions.lock().unwrap();
-        let now = now_unix();
         map.retain(|_, v| v.expires_at > now);
-        map.insert(sid.clone(), info.clone());
-        (sid, info)
+        while map.len() >= MAX_SESSIONS {
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
+        map.insert(key, info.clone());
+        self.persist_sessions_locked(&map);
+        (raw_sid, info, ttl)
     }
 
     pub fn destroy_session(&self, headers: &HeaderMap) {
         if let Some(sid) = extract_cookie(headers, COOKIE_NAME) {
-            self.sessions.lock().unwrap().remove(&sid);
+            let mut map = self.sessions.lock().unwrap();
+            let removed = map.remove(&sid_digest(&sid)).is_some() || map.remove(&sid).is_some();
+            if removed {
+                self.persist_sessions_locked(&map);
+            }
         }
     }
 
     pub fn validate_session(&self, headers: &HeaderMap) -> Option<SessionInfo> {
         let sid = extract_cookie(headers, COOKIE_NAME)?;
+        let key = sid_digest(&sid);
         let now = now_unix();
         let mut map = self.sessions.lock().unwrap();
-        if let Some(info) = map.get(&sid) {
+        if let Some(info) = map.get(&key) {
             if info.expires_at > now {
                 return Some(info.clone());
             }
+            map.remove(&key);
+            self.persist_sessions_locked(&map);
+            return None;
         }
-        map.remove(&sid);
         None
     }
 
@@ -221,7 +375,21 @@ mod tests {
         mgr.set_password("StrongPass#2026").unwrap();
         assert!(mgr.is_initialized());
         assert!(mgr.verify_password("StrongPass#2026"));
+        assert!(mgr.verify_credentials(Some("admin"), "StrongPass#2026"));
+        assert!(!mgr.verify_credentials(Some("other"), "StrongPass#2026"));
         assert!(!mgr.verify_password("WrongPass"));
+        let (sid, _info, ttl) = mgr.create_session(true);
+        assert_eq!(ttl, SESSION_TTL_REMEMBER_SEC);
+        // Reload from disk and verify persisted session survives restart
+        let mgr2 = AuthManager::new(&cfg);
+        let mut hdr = HeaderMap::new();
+        hdr.insert("cookie", format!("{}={}", COOKIE_NAME, sid).parse().unwrap());
+        assert!(mgr2.validate_session(&hdr).is_some());
+        // Update username + password while keeping current session
+        let new_csrf = mgr2.update_credentials(Some("opsadmin"), "NewStrong#2027", Some(&sid)).unwrap();
+        assert!(!new_csrf.is_empty());
+        assert_eq!(mgr2.get_username(), "opsadmin");
+        assert!(mgr2.validate_session(&hdr).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

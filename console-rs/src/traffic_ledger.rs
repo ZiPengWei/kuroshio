@@ -1,7 +1,8 @@
 use crate::config::{ConsoleRuntimeConfig, LedgerNodeSeed};
-use crate::fs_util::{atomic_write_json, read_json_file};
-use crate::time_util::{now_unix, unix_to_ymdhms, CST_OFFSET_SEC};
+use crate::fs_util::atomic_write_json;
+use crate::time_util::{format_ts_cst_min, now_unix, unix_to_ymdhms, ymdhms_to_unix, CST_OFFSET_SEC};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
@@ -14,18 +15,26 @@ pub struct NodeLedgerRecord {
     pub label: String,
     pub mode: String,       // monthly | daily | unlimited
     pub quota_gb: f64,      // 0 = unlimited
-    pub accounting: String, // both | tx_only | rx_only
+    pub accounting: String, // both | tx_only | rx_only | max_dir
     pub reset_day: u32,
     pub reset_hour_cst: u32,
     pub period_key: String,
+    #[serde(default)]
+    pub day_key: String,
     pub month_key: String,
     pub period_rx_bytes: u64,
     pub period_tx_bytes: u64,
+    #[serde(default)]
+    pub day_rx_bytes: u64,
+    #[serde(default)]
+    pub day_tx_bytes: u64,
     pub month_rx_bytes: u64,
     pub month_tx_bytes: u64,
     pub last_raw_rx: u64,
     pub last_raw_tx: u64,
     pub manual_offset_bytes: i64,
+    #[serde(default)]
+    pub calibrated_at: String,
     pub updated_at: i64,
 }
 
@@ -44,11 +53,14 @@ pub struct NodeLedgerView {
     pub reset_day: u32,
     pub reset_hour_cst: u32,
     pub period_key: String,
+    pub next_reset_cst: String,
     pub used_gb: f64,
+    pub day_used_gb: f64,
     pub month_used_gb: f64,
     pub rx_gb: f64,
     pub tx_gb: f64,
     pub pct: f64,
+    pub calibrated_at: String,
     pub updated_at: i64,
 }
 
@@ -67,6 +79,8 @@ pub struct LedgerConfigUpdateReq {
     pub reset_hour_cst: Option<u32>,
     #[serde(default)]
     pub calibrate_used_gb: Option<f64>,
+    #[serde(default)]
+    pub reset_cycle: bool,
 }
 
 pub struct TrafficLedger {
@@ -109,9 +123,38 @@ pub fn period_key_for(mode: &str, reset_day: u32, reset_hour_cst: u32, ts: i64) 
     }
 }
 
+fn day_key_for(ts: i64) -> String {
+    let (y, m, d, _, _, _) = unix_to_ymdhms(ts, CST_OFFSET_SEC);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
 fn month_key_for(ts: i64) -> String {
     let (y, m, _, _, _, _) = unix_to_ymdhms(ts, CST_OFFSET_SEC);
     format!("{:04}-{:02}", y, m)
+}
+
+pub fn next_reset_cst_for(mode: &str, reset_day: u32, reset_hour_cst: u32, ts: i64) -> String {
+    let rh = reset_hour_cst.min(23);
+    let (y, m, d, hh, _, _) = unix_to_ymdhms(ts, CST_OFFSET_SEC);
+    match mode {
+        "daily" => {
+            let base = ymdhms_to_unix(y, m, d, rh, 0, 0, CST_OFFSET_SEC);
+            let next_ts = if hh < rh { base } else { base + 86_400 };
+            format_ts_cst_min(next_ts)
+        }
+        "monthly" => {
+            let rd = reset_day.clamp(1, 28);
+            let (ny, nm) = if d < rd || (d == rd && hh < rh) {
+                (y, m)
+            } else if m == 12 {
+                (y + 1, 1)
+            } else {
+                (y, m + 1)
+            };
+            format!("{:04}-{:02}-{:02} {:02}:00", ny, nm, rd, rh)
+        }
+        _ => "-".to_string(),
+    }
 }
 
 fn make_record(seed: &LedgerNodeSeed, ts: i64) -> NodeLedgerRecord {
@@ -124,14 +167,18 @@ fn make_record(seed: &LedgerNodeSeed, ts: i64) -> NodeLedgerRecord {
         reset_day: seed.reset_day.clamp(1, 28),
         reset_hour_cst: seed.reset_hour_cst.min(23),
         period_key: period_key_for(&seed.mode, seed.reset_day, seed.reset_hour_cst, ts),
+        day_key: day_key_for(ts),
         month_key: month_key_for(ts),
         period_rx_bytes: 0,
         period_tx_bytes: 0,
+        day_rx_bytes: 0,
+        day_tx_bytes: 0,
         month_rx_bytes: 0,
         month_tx_bytes: 0,
         last_raw_rx: 0,
         last_raw_tx: 0,
         manual_offset_bytes: 0,
+        calibrated_at: String::new(),
         updated_at: ts,
     }
 }
@@ -140,8 +187,68 @@ fn accounted_bytes(rx: u64, tx: u64, accounting: &str) -> u64 {
     match accounting {
         "tx_only" => tx,
         "rx_only" => rx,
+        "max_dir" => rx.max(tx),
         _ => rx.saturating_add(tx),
     }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn load_ledger_with_legacy(path: &str, now: i64) -> LedgerFile {
+    let Ok(raw_str) = fs::read_to_string(path) else {
+        return LedgerFile::default();
+    };
+    let Ok(raw_val) = serde_json::from_str::<Value>(&raw_str) else {
+        return LedgerFile::default();
+    };
+    let mut store = LedgerFile::default();
+    let Some(nodes_obj) = raw_val.get("nodes").and_then(Value::as_object) else {
+        return store;
+    };
+    for (id, item) in nodes_obj {
+        if let Ok(mut rec) = serde_json::from_value::<NodeLedgerRecord>(item.clone()) {
+            if rec.day_key.is_empty() {
+                rec.day_key = day_key_for(now);
+            }
+            store.nodes.insert(id.clone(), rec);
+            continue;
+        }
+        // Legacy NodeLedgerEntry fallback (acc_rx, acc_tx, offset_bytes, day_rx, day_tx, month_rx, month_tx, raw_last_rx, raw_last_tx)
+        let mode = item.get("mode").and_then(Value::as_str).unwrap_or("monthly").to_string();
+        let reset_day = item.get("reset_day").and_then(Value::as_u64).unwrap_or(1).clamp(1, 28) as u32;
+        let reset_hour_cst = item.get("reset_hour_cst").and_then(Value::as_u64).unwrap_or(0).min(23) as u32;
+        let rec = NodeLedgerRecord {
+            id: item.get("id").and_then(Value::as_str).unwrap_or(id).to_string(),
+            label: item.get("label").and_then(Value::as_str).unwrap_or(id).to_string(),
+            mode: mode.clone(),
+            quota_gb: item.get("quota_gb").and_then(Value::as_f64).unwrap_or(0.0),
+            accounting: item.get("accounting").and_then(Value::as_str).unwrap_or("both").to_string(),
+            reset_day,
+            reset_hour_cst,
+            period_key: item
+                .get("period_key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| period_key_for(&mode, reset_day, reset_hour_cst, now)),
+            day_key: day_key_for(now),
+            month_key: month_key_for(now),
+            period_rx_bytes: item.get("period_rx_bytes").or_else(|| item.get("acc_rx")).and_then(Value::as_u64).unwrap_or(0),
+            period_tx_bytes: item.get("period_tx_bytes").or_else(|| item.get("acc_tx")).and_then(Value::as_u64).unwrap_or(0),
+            day_rx_bytes: item.get("day_rx_bytes").or_else(|| item.get("day_rx")).and_then(Value::as_u64).unwrap_or(0),
+            day_tx_bytes: item.get("day_tx_bytes").or_else(|| item.get("day_tx")).and_then(Value::as_u64).unwrap_or(0),
+            month_rx_bytes: item.get("month_rx_bytes").or_else(|| item.get("month_rx")).and_then(Value::as_u64).unwrap_or(0),
+            month_tx_bytes: item.get("month_tx_bytes").or_else(|| item.get("month_tx")).and_then(Value::as_u64).unwrap_or(0),
+            last_raw_rx: item.get("last_raw_rx").or_else(|| item.get("raw_last_rx")).and_then(Value::as_u64).unwrap_or(0),
+            last_raw_tx: item.get("last_raw_tx").or_else(|| item.get("raw_last_tx")).and_then(Value::as_u64).unwrap_or(0),
+            manual_offset_bytes: item.get("manual_offset_bytes").or_else(|| item.get("offset_bytes")).and_then(Value::as_i64).unwrap_or(0),
+            calibrated_at: item.get("calibrated_at").and_then(Value::as_str).unwrap_or("").to_string(),
+            updated_at: item.get("updated_at").and_then(Value::as_i64).unwrap_or(now),
+        };
+        store.nodes.insert(id.clone(), rec);
+    }
+    store
 }
 
 pub fn read_local_nic_bytes() -> (u64, u64) {
@@ -189,7 +296,7 @@ impl TrafficLedger {
     pub fn new(cfg: &ConsoleRuntimeConfig) -> Self {
         let file_path = cfg.state_path("traffic-ledger.json");
         let now = now_unix();
-        let mut store: LedgerFile = read_json_file(&file_path).unwrap_or_default();
+        let mut store = load_ledger_with_legacy(&file_path, now);
         let mut order = Vec::new();
         for seed in &cfg.ledger_nodes {
             order.push(seed.id.clone());
@@ -225,6 +332,7 @@ impl TrafficLedger {
 
     pub fn ingest_raw_counters(&self, counters: &BTreeMap<String, (u64, u64)>, ts: i64) {
         let mut store = self.inner.lock().unwrap();
+        let dkey = day_key_for(ts);
         let mkey = month_key_for(ts);
         let mut changed = false;
 
@@ -236,6 +344,12 @@ impl TrafficLedger {
                     rec.period_rx_bytes = 0;
                     rec.period_tx_bytes = 0;
                     rec.manual_offset_bytes = 0;
+                    changed = true;
+                }
+                if rec.day_key != dkey {
+                    rec.day_key = dkey.clone();
+                    rec.day_rx_bytes = 0;
+                    rec.day_tx_bytes = 0;
                     changed = true;
                 }
                 if rec.month_key != mkey {
@@ -256,6 +370,8 @@ impl TrafficLedger {
                 if drx > 0 || dtx > 0 {
                     rec.period_rx_bytes = rec.period_rx_bytes.saturating_add(drx);
                     rec.period_tx_bytes = rec.period_tx_bytes.saturating_add(dtx);
+                    rec.day_rx_bytes = rec.day_rx_bytes.saturating_add(drx);
+                    rec.day_tx_bytes = rec.day_tx_bytes.saturating_add(dtx);
                     rec.month_rx_bytes = rec.month_rx_bytes.saturating_add(drx);
                     rec.month_tx_bytes = rec.month_tx_bytes.saturating_add(dtx);
                     rec.updated_at = ts;
@@ -287,7 +403,7 @@ impl TrafficLedger {
         }
         if let Some(acc) = &req.accounting {
             let a = acc.trim().to_lowercase();
-            if !matches!(a.as_str(), "both" | "tx_only" | "rx_only") {
+            if !matches!(a.as_str(), "both" | "tx_only" | "rx_only" | "max_dir") {
                 return Err("无效计量方向".to_string());
             }
             rec.accounting = a;
@@ -300,10 +416,17 @@ impl TrafficLedger {
         }
         rec.period_key = period_key_for(&rec.mode, rec.reset_day, rec.reset_hour_cst, ts);
 
+        if req.reset_cycle {
+            rec.period_rx_bytes = 0;
+            rec.period_tx_bytes = 0;
+            rec.manual_offset_bytes = 0;
+            rec.calibrated_at = format_ts_cst_min(ts);
+        }
         if let Some(target_gb) = req.calibrate_used_gb {
             let base = accounted_bytes(rec.period_rx_bytes, rec.period_tx_bytes, &rec.accounting) as i64;
             let desired = (target_gb.max(0.0) * BYTES_PER_GB) as i64;
             rec.manual_offset_bytes = desired - base;
+            rec.calibrated_at = format_ts_cst_min(ts);
         }
         rec.updated_at = ts;
         atomic_write_json(&self.file_path, &*store, 0o644).map_err(|e| e.to_string())?;
@@ -316,14 +439,15 @@ impl TrafficLedger {
     }
 
     fn render_views_locked(&self, store: &LedgerFile) -> Vec<NodeLedgerView> {
+        let now = now_unix();
         let mut out = Vec::new();
         for id in &self.node_order {
             if let Some(r) = store.nodes.get(id) {
                 let raw_used = accounted_bytes(r.period_rx_bytes, r.period_tx_bytes, &r.accounting) as i64;
                 let adj = (raw_used + r.manual_offset_bytes).max(0) as f64;
-                let used_gb = (adj / BYTES_PER_GB * 100.0).round() / 100.0;
+                let used_gb = round2(adj / BYTES_PER_GB);
+                let day_used = accounted_bytes(r.day_rx_bytes, r.day_tx_bytes, &r.accounting) as f64;
                 let month_used = accounted_bytes(r.month_rx_bytes, r.month_tx_bytes, &r.accounting) as f64;
-                let month_used_gb = (month_used / BYTES_PER_GB * 100.0).round() / 100.0;
                 let pct = if r.quota_gb > 0.0 && r.mode != "unlimited" {
                     ((used_gb / r.quota_gb) * 1000.0).round() / 10.0
                 } else {
@@ -338,11 +462,14 @@ impl TrafficLedger {
                     reset_day: r.reset_day,
                     reset_hour_cst: r.reset_hour_cst,
                     period_key: r.period_key.clone(),
+                    next_reset_cst: next_reset_cst_for(&r.mode, r.reset_day, r.reset_hour_cst, now),
                     used_gb,
-                    month_used_gb,
-                    rx_gb: (r.period_rx_bytes as f64 / BYTES_PER_GB * 100.0).round() / 100.0,
-                    tx_gb: (r.period_tx_bytes as f64 / BYTES_PER_GB * 100.0).round() / 100.0,
+                    day_used_gb: round2(day_used / BYTES_PER_GB),
+                    month_used_gb: round2(month_used / BYTES_PER_GB),
+                    rx_gb: round2(r.period_rx_bytes as f64 / BYTES_PER_GB),
+                    tx_gb: round2(r.period_tx_bytes as f64 / BYTES_PER_GB),
                     pct,
+                    calibrated_at: r.calibrated_at.clone(),
                     updated_at: r.updated_at,
                 });
             }
@@ -384,7 +511,7 @@ mod tests {
                 label: "Singapore".into(),
                 mode: "daily".into(),
                 quota_gb: 20.0,
-                accounting: "both".into(),
+                accounting: "max_dir".into(),
                 reset_day: 1,
                 reset_hour_cst: 4,
             },
@@ -395,7 +522,7 @@ mod tests {
         c1.insert("sg1".into(), (1_000_000_000, 1_000_000_000));
         ledger.ingest_raw_counters(&c1, ts);
         let mut c2 = BTreeMap::new();
-        c2.insert("sg1".into(), (1_536_870_912, 1_536_870_912));
+        c2.insert("sg1".into(), (2_073_741_824, 1_200_000_000));
         ledger.ingest_raw_counters(&c2, ts + 120);
 
         let snap = ledger.snapshot();
@@ -411,10 +538,39 @@ mod tests {
                 reset_day: None,
                 reset_hour_cst: None,
                 calibrate_used_gb: Some(12.5),
+                reset_cycle: false,
             })
             .unwrap();
         assert!((updated[1].used_gb - 12.5).abs() < 0.05);
         assert_eq!(updated[1].quota_gb, 50.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_ledger_fields() {
+        let dir = format!("/tmp/kuroshio-ledger-leg-{}", std::process::id());
+        let _ = std::fs::create_dir_all(&dir);
+        let p = format!("{}/traffic-ledger.json", dir);
+        let leg = serde_json::json!({
+            "version": 1,
+            "nodes": {
+                "landing": {
+                    "id": "landing", "label": "Landing", "mode": "monthly", "quota_gb": 4096.0,
+                    "accounting": "both", "reset_day": 1, "reset_hour_cst": 0,
+                    "acc_rx": 10737418240u64, "acc_tx": 5368709120u64, "offset_bytes": 1073741824i64,
+                    "day_rx": 1073741824u64, "day_tx": 1073741824u64,
+                    "month_rx": 10737418240u64, "month_tx": 5368709120u64,
+                    "raw_last_rx": 999u64, "raw_last_tx": 888u64, "calibrated_at": "2026-12-01 00:00"
+                }
+            }
+        });
+        fs::write(&p, leg.to_string()).unwrap();
+        let mut cfg = ConsoleRuntimeConfig::default();
+        cfg.state_dir = dir.clone();
+        let ledger = TrafficLedger::new(&cfg);
+        let snap = ledger.snapshot();
+        assert!((snap[0].used_gb - 16.0).abs() < 0.05);
+        assert!((snap[0].day_used_gb - 2.0).abs() < 0.05);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
