@@ -704,7 +704,23 @@ def render_landing_nftables(cfg: Dict[str, Any]) -> str:
     counter_rules_block = "\n".join(counter_rules)
 
     return f"""#!/usr/sbin/nft -f
-flush ruleset
+table inet raw
+flush table inet raw
+table inet filter
+flush table inet filter
+table inet nat
+flush table inet nat
+
+table inet raw {{
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+        iifname "lo" notrack
+    }}
+    chain output {{
+        type filter hook output priority raw; policy accept;
+        oifname "lo" notrack
+    }}
+}}
 
 table inet filter {{
     set throttled_relay_udp_v4 {{
@@ -718,6 +734,10 @@ table inet filter {{
     chain input {{
         type filter hook input priority 0; policy drop;
         iifname "lo" accept
+        meta nfproto ipv4 tcp dport {{ {ssh_port}, 443 }} tcp flags syn / syn,rst tcp option maxseg size > 1360 tcp option maxseg size set 1360
+        meta nfproto ipv6 tcp dport {{ {ssh_port}, 443 }} tcp flags syn / syn,rst tcp option maxseg size > 1340 tcp option maxseg size set 1340
+        meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1420 tcp option maxseg size set 1420
+        meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1400 tcp option maxseg size set 1400
 {counter_rules_block}
         udp dport 443 @th,72,32 0x1a2a3a4a accept
         ip saddr @throttled_relay_udp_v4 udp dport 443 reject with icmpx type port-unreachable
@@ -941,9 +961,9 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         else []
     )
     auto_pool = relay_auto_names + [landing_hy2, landing_reality] + cf_names
-    ai_pool = relay_tcp_names + [landing_reality, landing_hy2] + cf_names[:2]
+    ai_pool = relay_tcp_names + [landing_reality, landing_hy2]
     landing_direct_pool = [landing_hy2, landing_reality] + cf_names
-    hedge_pool = [landing_hy2] + relay_tcp_names + [landing_reality] + cf_names[:2]
+    hedge_pool = [landing_hy2] + relay_tcp_names + [landing_reality]
 
     groups_lines = [
         "proxy-groups:",
@@ -971,9 +991,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         '  - name: "📺 视频与大流量分流"',
         "    type: select",
         "    proxies:",
-        '      - "🧭 落地直连极速容灾"',
         '      - "📺 视频大流量自动选快"',
         '      - "⚡ CF优选自动选最快"',
+        '      - "🧭 落地直连极速容灾"',
+        '      - "🚀 节点选择"',
         f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
         f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
     ])
@@ -1051,12 +1072,13 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    proxies:",
     ] + [f"      - {p}" for p in cf_names] + [
         '  - name: "🧭 落地直连极速容灾"',
-        "    type: fallback",
+        "    type: url-test",
         "    hidden: true",
         "    url: https://www.gstatic.com/generate_204",
-        "    interval: 45",
-        "    timeout: 2800",
-        "    max-failed-times: 2",
+        "    interval: 60",
+        "    timeout: 1800",
+        "    tolerance: 40",
+        "    max-failed-times: 1",
         "    proxies:",
     ] + [f"      - {p}" for p in landing_direct_pool])
 
@@ -1126,6 +1148,21 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     for d in routing.get("direct_bypass_domains") or []:
         rules_lines.append(f"  - DOMAIN-SUFFIX,{d},DIRECT")
     rules_lines.extend([
+        "  - DOMAIN,dns.alidns.com,DIRECT",
+        "  - DOMAIN,doh.pub,DIRECT",
+        "  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve",
+        "  - IP-CIDR,119.29.29.29/32,DIRECT,no-resolve",
+        "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+        "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+        "  - IP-CIDR,1.1.1.1/32,⚡ 自动最优,no-resolve",
+        "  - IP-CIDR,8.8.8.8/32,⚡ 自动最优,no-resolve",
+        "  - DOMAIN,captive.apple.com,DIRECT",
+        "  - DOMAIN,connectivitycheck.gstatic.com,DIRECT",
+        "  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
+        "  - DOMAIN-SUFFIX,msftncsi.com,DIRECT",
         "  - RULE-SET,learned-ai-direct,DIRECT",
         "  - RULE-SET,learned-ai-landing,🤖 AI 服务",
         f"  - RULE-SET,learned-ai-relay,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
@@ -1148,8 +1185,39 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "civitai.com",
             "replicate.delivery",
             "fal.media",
+            "youtube.com",
+            "googlevideo.com",
+            "x.com",
+            "twitter.com",
+            "twimg.com",
+            "instagram.com",
+            "tiktok.com",
+            "discord.com",
+            "discordapp.com",
+            "reddit.com",
+            "netflix.com",
+            "openai.com",
+            "chatgpt.com",
+            "anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "googleapis.com",
+            "antigravity.google",
+            "gemini.google.com",
+            "aistudio.google.com",
+            "drive.google.com",
+            "photos.google.com",
+            "dropbox.com",
+            "downloads.claude.ai",
+            "dl.google.com",
         ):
             rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{quic_dom})),REJECT")
+        for gh_dom in (
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "codeload.github.com",
+        ):
+            rules_lines.append(f"  - DOMAIN-SUFFIX,{gh_dom},🚀 节点选择")
         for bulk_rule in (
             "DOMAIN-SUFFIX,cdn.hf.co",
             "DOMAIN-SUFFIX,xethub.hf.co",
@@ -1163,9 +1231,15 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "DOMAIN-SUFFIX,ghcr.io",
             "DOMAIN-SUFFIX,registry-1.docker.io",
             "DOMAIN-SUFFIX,production.cloudflare.docker.com",
-            "DOMAIN-SUFFIX,release-assets.githubusercontent.com",
-            "DOMAIN-SUFFIX,objects.githubusercontent.com",
-            "DOMAIN-SUFFIX,codeload.github.com",
+            "DOMAIN-SUFFIX,downloads.claude.ai",
+            "DOMAIN-SUFFIX,dl.google.com",
+            "DOMAIN-SUFFIX,vscode.download.prss.microsoft.com",
+            "DOMAIN-SUFFIX,download.visualstudio.microsoft.com",
+            "DOMAIN-SUFFIX,drive.google.com",
+            "DOMAIN-SUFFIX,photos.google.com",
+            "DOMAIN-SUFFIX,dropbox.com",
+            "DOMAIN-SUFFIX,dropboxusercontent.com",
+            "DOMAIN-SUFFIX,mega.nz",
             "DOMAIN-SUFFIX,files.pythonhosted.org",
             "DOMAIN-SUFFIX,static.crates.io",
             "DOMAIN-SUFFIX,storage.googleapis.com",
@@ -1248,6 +1322,27 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     listen: 127.0.0.1
     proxy: "🛡️ AI 异构逃生专组"
 """
+    bypass_plus = [f"+.{d.lstrip('.')}" for d in (routing.get("direct_bypass_domains") or []) if d]
+    lan_plus = [f"+.{s.lstrip('.')}" for s in (routing.get("extra_lan_suffixes") or []) if s]
+    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com"] + bypass_plus))
+    fake_ip_filters = list(dict.fromkeys(
+        ["+.lan", "+.local", "time.*.com", "ntp.*.com", f"+.{dom['base_domain']}"]
+        + bypass_plus
+        + lan_plus
+        + [
+            "+.msftconnecttest.com",
+            "+.msftncsi.com",
+            "captive.apple.com",
+            "connectivitycheck.gstatic.com",
+            "+.stun.*.*",
+            "+.stun.*.*.*",
+            "stun.*.*",
+            "localhost.ptlogin2.qq.com",
+        ]
+    ))
+    skip_domains_yaml = "\n".join(f'    - "{d}"' for d in skip_domains)
+    fake_ip_yaml = "\n".join(f'    - "{d}"' for d in fake_ip_filters)
+
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
 # Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}
 # Mode: {'Multi-Relay Pool (' + str(len(cfg['relays'])) + ' relays)' if has_relays else 'Single Landing Node'}
@@ -1264,6 +1359,21 @@ geodata-loader: memconservative
 quic-go-disable-ecn: true
 quic-go-disable-gso: true
 {listeners_block}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  override-destination: false
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+{skip_domains_yaml}
+
 dns:
   enable: true
   ipv6: false
@@ -1285,10 +1395,7 @@ dns:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
   fake-ip-filter:
-    - "+.lan"
-    - "+.local"
-    - "time.*.com"
-    - "ntp.*.com"
+{fake_ip_yaml}
 """
     return header + "\n" + "\n".join(proxies_lines) + "\n\n" + "\n".join(groups_lines) + "\n\n" + "\n".join(rules_lines) + "\n"
 
@@ -1535,14 +1642,41 @@ table inet nat {{
     }}
 }}
 """
+    nat_flush = "table inet nat\nflush table inet nat\n" if not is_nat_bridge else ""
+    forward_rules = (
+        "        type filter hook forward priority 0; policy drop;\n"
+        if is_nat_bridge
+        else (
+            "        type filter hook forward priority 0; policy drop;\n"
+            "        ct state established,related accept\n"
+            "        ct state invalid drop\n"
+            "        ct status dnat meta l4proto udp th dport 443 accept\n"
+        )
+    )
     _write_text(out_dir / "etc/nftables.conf", f"""#!/usr/sbin/nft -f
 # Relay node: {rid} (mode={relay['network_mode']})
-flush ruleset
+table inet raw
+flush table inet raw
+table inet filter
+flush table inet filter
+{nat_flush}
+table inet raw {{
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+        iifname "lo" notrack
+    }}
+    chain output {{
+        type filter hook output priority raw; policy accept;
+        oifname "lo" notrack
+    }}
+}}
 
 table inet filter {{
     chain input {{
         type filter hook input priority 0; policy drop;
         iifname "lo" accept
+        meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1360 tcp option maxseg size set 1360
+        meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1340 tcp option maxseg size set 1340
         ct state established,related accept
         ct state invalid drop
         ip protocol icmp accept
@@ -1552,13 +1686,26 @@ table inet filter {{
         udp dport {{ 443, {int(relay['direct_exit_port'])} }} accept
     }}
     chain forward {{
-        type filter hook forward priority 0; policy {'drop' if is_nat_bridge else 'accept'};
-    }}
+{forward_rules}    }}
     chain output {{
         type filter hook output priority 0; policy accept;
+        oifname "lo" accept
+        meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1360 tcp option maxseg size set 1360
+        meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1340 tcp option maxseg size set 1340
     }}
 }}
 {nat_block}""")
+    exec_stop_nat = "; /usr/sbin/nft delete table inet nat 2>/dev/null || true" if not is_nat_bridge else ""
+    _write_text(out_dir / "etc/systemd/system/ssh.service.d/oom.conf", """[Service]
+OOMScoreAdjust=-1000
+""")
+    _write_text(out_dir / "etc/systemd/system/nftables.service.d/override.conf", f"""[Unit]
+OnFailure=vps-alert@%N.service
+
+[Service]
+ExecStop=
+ExecStop=/bin/sh -c "/usr/sbin/nft delete table inet raw 2>/dev/null || true; /usr/sbin/nft delete table inet filter 2>/dev/null || true{exec_stop_nat}"
+""")
 
 
     # 5. systemd units for relay Realm, sing-box, and loopback probe agent
@@ -1680,6 +1827,16 @@ def render_all(cfg: Dict[str, Any], out_root: Path) -> Dict[str, Any]:
     _write_text(landing_dir / "etc/nginx/conf.d/kuroshio-landing.conf", render_landing_nginx_conf(cfg))
     _write_text(landing_dir / "etc/nginx/snippets/china-isp-geo.conf", render_default_isp_geo_snippet())
     _write_text(landing_dir / "etc/nftables.conf", render_landing_nftables(cfg))
+    _write_text(landing_dir / "etc/systemd/system/ssh.service.d/oom.conf", """[Service]
+OOMScoreAdjust=-1000
+""")
+    _write_text(landing_dir / "etc/systemd/system/nftables.service.d/override.conf", """[Unit]
+OnFailure=vps-alert@%N.service
+
+[Service]
+ExecStop=
+ExecStop=/bin/sh -c "/usr/sbin/nft delete table inet raw 2>/dev/null || true; /usr/sbin/nft delete table inet filter 2>/dev/null || true; /usr/sbin/nft delete table inet nat 2>/dev/null || true"
+""")
 
     # Sysctl turbo & hardening
     _write_text(landing_dir / "etc/sysctl.d/99-kuroshio-turbo.conf", """net.core.default_qdisc = fq

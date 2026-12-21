@@ -1649,6 +1649,7 @@ async fn merge_and_reload_subscription(
     if hedge_port > 0
         && merged.contains("name: \"🛡️ AI 异构逃生专组\"")
         && !merged.contains("kuroshio-ai-hedge")
+        && !merged.contains(&format!("port: {}", hedge_port))
     {
         let hedge_item = format!(
             "  - name: kuroshio-ai-hedge\n    type: mixed\n    port: {}\n    listen: 127.0.0.1\n    proxy: \"🛡️ AI 异构逃生专组\"\n",

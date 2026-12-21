@@ -263,6 +263,8 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "etc/sysctl.d/99-kuroshio-turbo.conf",
         "etc/sysctl.d/99-kuroshio-hardening.conf",
         "etc/systemd/system/kuroshio-console.service",
+        "etc/systemd/system/ssh.service.d/oom.conf",
+        "etc/systemd/system/nftables.service.d/override.conf",
         "etc/systemd/system/update-cf-sub.service",
         "etc/systemd/system/update-cf-sub.timer",
     ]:
@@ -332,6 +334,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             "(systemctl list-unit-files unbound.service --no-legend 2>/dev/null | grep -q . && systemctl restart unbound || true) && "
             "(systemctl list-unit-files sing-box.service --no-legend 2>/dev/null | grep -q . && systemctl restart sing-box || true) && "
             "(systemctl list-unit-files nginx.service --no-legend 2>/dev/null | grep -q . && systemctl reload-or-restart nginx || true) && "
+            "(systemctl is-active --quiet fail2ban && systemctl reload fail2ban || true) && "
             "systemctl enable --now update-cf-sub.timer && "
             "(test -f /etc/systemd/system/relay-watchdog.timer && systemctl enable --now relay-watchdog.timer || true) && "
             "(test -f /etc/systemd/system/anti-cn-guard.timer && systemctl enable --now anti-cn-guard.timer || true) && "
@@ -394,8 +397,12 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
         "etc/systemd/system/kuroshio-relay.service",
         "etc/systemd/system/kuroshio-singbox.service",
         "etc/systemd/system/kuroshio-relay-probe.service",
+        "etc/systemd/system/ssh.service.d/oom.conf",
+        "etc/systemd/system/nftables.service.d/override.conf",
     ]:
-        _scp_file(relay, rroot / rel, f"/{rel}")
+        fp = rroot / rel
+        if fp.exists():
+            _scp_file(relay, fp, f"/{rel}")
     _scp_file(relay, REPO_ROOT / "server/relay/kuroshio-relay-probe.py", "/usr/local/bin/kuroshio-relay-probe.py")
     is_nat_bridge = relay.get("network_mode") == "ipv4_nat_bridge"
     if is_nat_bridge:
@@ -421,7 +428,8 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
             "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
             "systemctl daemon-reload && "
             + svc_cmd
-            + "systemctl reload-or-restart nginx"
+            + "systemctl reload-or-restart nginx && "
+            + "(systemctl is-active --quiet fail2ban && systemctl reload fail2ban || true)"
         ],
         check=True,
     )

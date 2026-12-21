@@ -74,7 +74,8 @@ def prefix_16(ip: str) -> str:
     return ".".join(parts[:2]) if len(parts) == 4 else ip
 
 
-UNVERIFIED_SEED_PENALTY_MS = 1000.0
+MAX_VALID_CLIENT_RTT_MS = 450.0
+UNVERIFIED_SEED_PENALTY_MS = 350.0
 
 
 def score_cf_candidates(
@@ -82,15 +83,23 @@ def score_cf_candidates(
     probe_cache: Dict[str, Tuple[bool, float]],
     client_rtt: Dict[str, float],
 ) -> List[Tuple[str, float]]:
-    """Rank reachable Cloudflare IPs, always preferring client-verified latency over origin-only seeds."""
-    has_client = bool(client_rtt)
+    """Rank reachable Cloudflare IPs, always preferring healthy client-verified latency over origin-only seeds."""
+    valid_client_rtt: Dict[str, float] = {}
+    for ip, rtt in (client_rtt or {}).items():
+        try:
+            rv = float(rtt)
+        except (TypeError, ValueError):
+            continue
+        if 0 < rv <= MAX_VALID_CLIENT_RTT_MS:
+            valid_client_rtt[ip] = rv
+    has_client = bool(valid_client_rtt)
     scored: List[Tuple[str, float]] = []
-    for ip in list(dict.fromkeys(list(client_rtt.keys()) + list(candidates))):
+    for ip in list(dict.fromkeys(list(valid_client_rtt.keys()) + list(candidates))):
         ok, origin_rtt = probe_cache.get(ip, (False, 9999.0))
         if not ok:
             continue
-        if ip in client_rtt:
-            score = float(client_rtt[ip])
+        if ip in valid_client_rtt:
+            score = valid_client_rtt[ip]
         elif has_client:
             score = UNVERIFIED_SEED_PENALTY_MS + float(origin_rtt)
         else:
@@ -385,7 +394,12 @@ def main() -> int:
         if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
             for rec in bucket.get("samples") or []:
                 if isinstance(rec, dict) and rec.get("ip"):
-                    all_candidates.add(str(rec["ip"]))
+                    try:
+                        rtt_chk = float(rec.get("rtt_ms", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 < rtt_chk <= MAX_VALID_CLIENT_RTT_MS:
+                        all_candidates.add(str(rec["ip"]))
 
     probe_cache: Dict[str, Tuple[bool, float]] = {}
     cand_list = sorted(all_candidates)
@@ -415,17 +429,24 @@ def main() -> int:
         if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
             cmap: Dict[str, float] = {}
             for rec in bucket.get("samples") or []:
-                if isinstance(rec, dict) and rec.get("ip") and float(rec.get("rtt_ms", 0)) > 0:
-                    ip_s = str(rec["ip"])
-                    rtt_v = float(rec["rtt_ms"])
-                    cmap[ip_s] = min(cmap.get(ip_s, rtt_v), rtt_v)
-                    merged_all_client_rtt[ip_s] = min(merged_all_client_rtt.get(ip_s, rtt_v), rtt_v)
+                if isinstance(rec, dict) and rec.get("ip"):
+                    try:
+                        rtt_v = float(rec.get("rtt_ms", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 < rtt_v <= MAX_VALID_CLIENT_RTT_MS:
+                        ip_s = str(rec["ip"])
+                        cmap[ip_s] = min(cmap.get(ip_s, rtt_v), rtt_v)
+                        merged_all_client_rtt[ip_s] = min(merged_all_client_rtt.get(ip_s, rtt_v), rtt_v)
             if cmap:
                 fresh_by_isp[str(isp_key).lower()] = cmap
 
     by_isp_slots: Dict[str, List[Dict[str, Any]]] = {}
     for isp in ("default", "ct", "cmcc", "cu"):
-        client_rtt = fresh_by_isp.get(isp) or merged_all_client_rtt
+        if isp == "default":
+            client_rtt = fresh_by_isp.get("default") or merged_all_client_rtt
+        else:
+            client_rtt = fresh_by_isp.get(isp, {})
         scored = score_cf_candidates(isp_seeds[isp], probe_cache, client_rtt)
 
         slots = pick_4_diverse_slots(scored, isp_seeds[isp] or isp_seeds["default"])

@@ -187,12 +187,44 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertLess(auto_blk.find("Hysteria2 极速 (UDP直连)"), auto_blk.find("Reality 极稳 (TCP直连)"))
             self.assertLess(auto_blk.find("Reality 极稳 (TCP直连)"), auto_blk.find("CF优选1"))
 
+            ai_blk = group_block("🛡️ AI 零丢包自动容灾")
+            self.assertNotIn("CF优选", ai_blk)
+            hedge_blk = group_block("🛡️ AI 异构逃生专组")
+            self.assertNotIn("CF优选", hedge_blk)
+
+            for gh_dom in ("release-assets.githubusercontent.com", "objects.githubusercontent.com", "codeload.github.com"):
+                self.assertIn(f"DOMAIN-SUFFIX,{gh_dom},🚀 节点选择", yaml_txt)
+
+            self.assertIn("sniffer:\n  enable: true", yaml_txt)
+            self.assertIn(f"+.{cfg['domains']['base_domain']}", yaml_txt)
+            self.assertIn("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", yaml_txt)
+            self.assertIn("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtube.com)),REJECT", yaml_txt)
+            self.assertNotIn("AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,telegramcidr))", yaml_txt)
+
             direct_blk = group_block("🧭 落地直连极速容灾")
+            self.assertIn("    type: url-test", direct_blk)
             self.assertLess(direct_blk.find("Hysteria2 极速 (UDP直连)"), direct_blk.find("Reality 极稳 (TCP直连)"))
             self.assertLess(direct_blk.find("Reality 极稳 (TCP直连)"), direct_blk.find("CF优选1"))
 
             vid_blk = group_block("📺 视频与大流量分流")
-            self.assertLess(vid_blk.find("🧭 落地直连极速容灾"), vid_blk.find("📺 视频大流量自动选快"))
+            self.assertLess(vid_blk.find("📺 视频大流量自动选快"), vid_blk.find("🧭 落地直连极速容灾"))
+            self.assertIn('"🚀 节点选择"', vid_blk)
+
+            land_nft = (out / "landing/etc/nftables.conf").read_text(encoding="utf-8")
+            self.assertNotIn("flush ruleset", land_nft)
+            self.assertIn("table inet raw", land_nft)
+            self.assertIn("maxseg size set 1360", land_nft)
+            self.assertTrue((out / "landing/etc/systemd/system/ssh.service.d/oom.conf").is_file())
+            self.assertTrue((out / "landing/etc/systemd/system/nftables.service.d/override.conf").is_file())
+
+            r1_nft = (out / "relays/relay1/etc/nftables.conf").read_text(encoding="utf-8")
+            self.assertNotIn("flush ruleset", r1_nft)
+            self.assertIn("table inet raw", r1_nft)
+            self.assertIn("policy drop", r1_nft)
+            self.assertIn("ct status dnat meta l4proto udp th dport 443 accept", r1_nft)
+            self.assertIn("maxseg size set 1360", r1_nft)
+            self.assertTrue((out / "relays/relay1/etc/systemd/system/ssh.service.d/oom.conf").is_file())
+            self.assertTrue((out / "relays/relay1/etc/systemd/system/nftables.service.d/override.conf").is_file())
 
     def test_update_cf_sub_dynamic_brutal_rewrite_and_base64_nodes(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -370,6 +402,12 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
         scored = mod.score_cf_candidates(candidates, probe_cache, client_rtt)
         ranked = [ip for ip, _ in sorted(scored, key=lambda x: x[1])]
         self.assertEqual(ranked[0], "104.17.213.216")
+
+        # High-latency poisoned telemetry (>450ms) must be dropped so healthy seeds win
+        poisoned_rtt = {"104.17.213.216": 1071.0}
+        scored_p = mod.score_cf_candidates(candidates, probe_cache, poisoned_rtt)
+        ranked_p = [ip for ip, _ in sorted(scored_p, key=lambda x: x[1])]
+        self.assertEqual(ranked_p[0], "172.66.44.10")
 
 
 
