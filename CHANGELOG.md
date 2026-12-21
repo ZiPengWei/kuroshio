@@ -5,6 +5,76 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.0] - 2026-12-21
+
+### 简体中文
+
+#### ✨ 核心更新
+- **路由与下载提速、AI 容灾 100% 零 CF & CF 优选防污染**：
+  - 将 GitHub 下载域名（`release-assets.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`）切回 `🚀 节点选择` 走中转专线高速下载；将 `downloads.claude.ai`、`dl.google.com`、`vscode.download.prss.microsoft.com`、`download.visualstudio.microsoft.com`、`drive.google.com`、`photos.google.com`、`dropbox.com`、`dropboxusercontent.com`、`mega.nz` 等大文件/网盘域名补充至 `📺 视频与大流量分流`。
+  - `📺 视频与大流量分流` 默认首选调整为 `📺 视频大流量自动选快`（并新增 `🚀 节点选择` 备选），`🧭 落地直连极速容灾` 由 `fallback` 升级为 `url-test`（`interval: 60`、`timeout: 1800`、`tolerance: 40`、`max-failed-times: 1`），避免高丢包直连节点死锁。
+  - `🛡️ AI 零丢包自动容灾` 与 `🛡️ AI 异构逃生专组` 彻底移除 Cloudflare WS 节点，消除长思考推理触发 Cloudflare `100s` `524` 超时断流隐患。
+  - `update-cf-sub.py` 新增 `MAX_VALID_CLIENT_RTT_MS = 450ms` 过滤劣化遥测样本（`UNVERIFIED_SEED_PENALTY_MS` 收敛至 `350ms`），并严格隔离 `ct` / `cmcc` / `cu` 三网评分，防止单网劣化样本污染全局优选池。
+  - 订阅模板开启 `sniffer`（动态跳过内网直连域）、动态扩充 `dns.fake-ip-filter`、顶部补齐 DoH 与 RFC1918 内网 CIDR 直连防死锁规则，并在前段补齐 25+ 高频海外/AI/视频/云盘域名 `UDP:443` QUIC-in-QUIC 屏蔽（不涉及 `telegramcidr`）。
+- **`h2mux` 桥接中转、跨海高丢包熔断与表级防火墙加固**：
+  - `ipv4_nat_bridge` 中转升级为 `sing-box` 持久 `h2mux` 复用桥接，新增跨海高丢包熔断机制、完整中转 systemd 单元、回环探针及 ISP Geo 自动部署。
+  - 落地与全部中转机 `nftables.conf` 移除 `flush ruleset`，升级为表级刷新 + `table inet raw`（`lo notrack`）保护 Fail2ban `f2b-table`；补齐双向对称 TCP MSS 钳制（IPv4 `<= 1360` / IPv6 `<= 1340`）及双栈中转 `forward` 最小权限（`policy drop` + 仅放行 `ct status dnat meta l4proto udp th dport 443`）。
+  - 自动渲染并部署 `ssh.service.d/oom.conf`（`OOMScoreAdjust=-1000`）与 `nftables.service.d/override.conf`。
+- **纯 Rust 运维管制台（`kuroshio-console`）重大升级**：
+  - 恢复完整遥测波形图、中转探针卡片 `24h` 迷你趋势线、五生态防送中矩阵、实时节点 URI 一键复制与四列对齐网格布局。
+  - 升级复用连接稳态带宽探针，修复 `sub_dir` 已包含 `sub_token` 时的 `nodes.txt` 路径解析问题。
+- **macOS 原生菜单栏 App（`Kuroshio Gateway.app`）升级**：
+  - 菜单栏托盘升级为 `18pt` 简洁单色黑潮海浪模板图标，弹窗实时展示活跃 AI 隧道连接，支持 macOS 系统代理自动接管；加固 `7895` 对冲监听端口注入检测（同时匹配端口防重复注入）。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **GitHub Download Acceleration, 100% Zero-CF AI Failover & CF Telemetry Hygiene**:
+  - Routed GitHub download domains (`release-assets.githubusercontent.com`, `objects.githubusercontent.com`, `codeload.github.com`) back to `🚀 节点选择` for full relay-line throughput, while offloading bulk/cloud-drive domains (`downloads.claude.ai`, `dl.google.com`, `vscode.download.prss.microsoft.com`, `download.visualstudio.microsoft.com`, `drive.google.com`, `photos.google.com`, `dropbox.com`, `dropboxusercontent.com`, `mega.nz`) to `📺 视频与大流量分流`.
+  - Defaulted `📺 视频与大流量分流` to `📺 视频大流量自动选快` (with `🚀 节点选择` added as a manual option) and upgraded `🧭 落地直连极速容灾` from `fallback` to `url-test` (`interval: 60`, `timeout: 1800`, `tolerance: 40`, `max-failed-times: 1`) to avoid pinning traffic to high-loss direct paths.
+  - Removed Cloudflare WS nodes from both `🛡️ AI 零丢包自动容灾` and `🛡️ AI 异构逃生专组` to eliminate Cloudflare's 100s `524` timeout risk during long reasoning requests.
+  - Added `MAX_VALID_CLIENT_RTT_MS = 450ms` outlier filtering in `update-cf-sub.py` (with `UNVERIFIED_SEED_PENALTY_MS` lowered to `350ms`) and strictly isolated `ct` / `cmcc` / `cu` client telemetry buckets.
+  - Enabled `sniffer` (dynamically skipping direct bypass domains), expanded `dns.fake-ip-filter` dynamically from config, added top-level DoH and RFC1918 LAN direct rules, and pre-positioned 25+ `UDP:443` QUIC-in-QUIC rejection rules (excluding `telegramcidr`).
+- **`h2mux` Relay Bridge, Cross-Sea Loss Circuit Breaker & Table-Scoped `nftables` Hardening**:
+  - Upgraded `ipv4_nat_bridge` relays to a persistent `sing-box` `h2mux` bridge with cross-sea high-loss circuit breaking, complete relay systemd units, loopback probe hairpin fixes, and automatic ISP Geo snippet provisioning.
+  - Replaced `flush ruleset` with table-scoped flushes plus `table inet raw` (`lo notrack`) across landing and relay `nftables.conf` to preserve Fail2ban's `f2b-table`; added symmetric TCP MSS clamping (`<= 1360` IPv4 / `<= 1340` IPv6) and least-privilege `forward` rules (`policy drop` + `ct status dnat meta l4proto udp th dport 443 accept`) on dual-stack relays.
+  - Automatically renders and deploys `ssh.service.d/oom.conf` (`OOMScoreAdjust=-1000`) and `nftables.service.d/override.conf`.
+- **Pure-Rust Ops Console (`kuroshio-console`) Upgrades**:
+  - Restored full telemetry waveforms, relay probe cards with 24h sparklines, the 5-ecosystem geo matrix, live single-node URI copying, and aligned 4-column ledger layouts.
+  - Improved reused-connection steady bandwidth probing and fixed `nodes.txt` path resolution when `sub_dir` already includes `sub_token`.
+- **Native macOS Menu Bar App (`Kuroshio Gateway.app`) Upgrades**:
+  - Crisp 18pt monochrome wave template menu bar icon, live active AI tunnel connection list, automatic macOS system proxy takeover, and port-aware duplicate-guard for the `7895` hedged escape listener.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.2.0] - 2026-12-17
 
 ### 简体中文
