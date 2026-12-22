@@ -195,6 +195,29 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             for gh_dom in ("release-assets.githubusercontent.com", "objects.githubusercontent.com", "codeload.github.com"):
                 self.assertIn(f"DOMAIN-SUFFIX,{gh_dom},🚀 节点选择", yaml_txt)
 
+            self.assertIn("  apple:\n", yaml_txt)
+            self.assertIn("https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt", yaml_txt)
+            direct_rs_pos = yaml_txt.find("  - RULE-SET,direct,DIRECT")
+            self.assertNotEqual(direct_rs_pos, -1, "Missing RULE-SET,direct,DIRECT")
+            apple_rs_pos = yaml_txt.find("  - RULE-SET,apple,DIRECT")
+            self.assertNotEqual(apple_rs_pos, -1, "Missing RULE-SET,apple,DIRECT")
+            self.assertLess(apple_rs_pos, direct_rs_pos, "RULE-SET,apple,DIRECT must precede RULE-SET,direct,DIRECT")
+            for apple_dom in (
+                "itunes.apple.com",
+                "apps.apple.com",
+                "mzstatic.com",
+                "updates.cdn-apple.com",
+                "swcdn.apple.com",
+            ):
+                rule_line = f"  - DOMAIN-SUFFIX,{apple_dom},DIRECT"
+                dom_pos = yaml_txt.find(rule_line)
+                self.assertNotEqual(dom_pos, -1, f"Missing Apple direct rule for {apple_dom}")
+                self.assertLess(dom_pos, direct_rs_pos, f"{apple_dom} rule must precede RULE-SET,direct,DIRECT")
+            self.assertIn("  nameserver-policy:\n", yaml_txt)
+            self.assertIn('    "rule-set:apple":\n      - https://dns.alidns.com/dns-query', yaml_txt)
+            self.assertIn('    "rule-set:direct":\n      - https://dns.alidns.com/dns-query', yaml_txt)
+            self.assertIn('    "+.itunes.apple.com":\n      - https://dns.alidns.com/dns-query', yaml_txt)
+
             self.assertIn("sniffer:\n  enable: true", yaml_txt)
             self.assertIn(f"+.{cfg['domains']['base_domain']}", yaml_txt)
             self.assertIn("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", yaml_txt)
@@ -298,7 +321,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -306,7 +329,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:

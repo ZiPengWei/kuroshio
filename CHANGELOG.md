@@ -5,6 +5,56 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.1] - 2026-12-22
+
+### 简体中文
+
+#### ✨ 核心更新
+- **App Store 与 Apple 国内 CDN 直连加速 & 国内 DoH 分流修复**：
+  - 订阅模板 `rule-providers` 新增 Loyalsoldier `apple` 规则集（`./ruleset/apple.yaml`，每 24 小时自动更新），弥补 `direct.txt` 不含苹果官方域名导致下载流量误落入 `MATCH` 走中转代理的缺陷。
+  - 在 `RULE-SET,direct,DIRECT` 之前新增 13 条核心商店与系统/开发者下载 CDN 后缀直连规则（`itunes.apple.com`、`apps.apple.com`、`mzstatic.com`、`phobos.apple.com`、`updates.cdn-apple.com`、`updates-http.cdn-apple.com`、`swcdn.apple.com`、`appldnld.apple.com`、`oscdn.apple.com`、`cds.apple.com`、`cdsassets.apple.com`、`download.developer.apple.com`、`adcdownload.apple.com`）与 `RULE-SET,apple,DIRECT`，避免 App Store 与 Xcode 等大体积更新消耗专线流量并直接跑满国内 CDN；同时刻意不强行直连 `icloud.com`、`tv.apple.com`、`news.apple.com`、`apple-relay.*` 等可能涉及海外服务或 Private Relay 的域名。
+  - 在 Clash/Mihomo `dns` 配置块中新增 `nameserver-policy`，将 `"rule-set:apple"`、`"rule-set:direct"` 与上述 13 个 Apple 下载后缀统一指向国内 DoH（`https://dns.alidns.com/dns-query`、`https://doh.pub/dns-query`），彻底解决此前海外 DoH 将苹果下载域名解析至境外 CDN IP 从而绕过 `GEOIP,CN` 的问题。
+  - 补充 `tests/test_kuroshio.py` 对 `apple` 规则集、直连后缀顺序与 `nameserver-policy` 的单元测试断言。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Direct Routing & China DoH Policy for App Store & Apple Download CDNs**:
+  - Added the Loyalsoldier `apple` rule-provider (`./ruleset/apple.yaml`, updated every 24h) to the Clash/Mihomo subscription template to close the gap where `direct.txt` omits official Apple domains and caused downloads to fall through to `MATCH` over relays.
+  - Added 13 direct `DOMAIN-SUFFIX` rules for App Store and OS/developer update CDNs (`itunes.apple.com`, `apps.apple.com`, `mzstatic.com`, `phobos.apple.com`, `updates.cdn-apple.com`, `updates-http.cdn-apple.com`, `swcdn.apple.com`, `appldnld.apple.com`, `oscdn.apple.com`, `cds.apple.com`, `cdsassets.apple.com`, `download.developer.apple.com`, `adcdownload.apple.com`) plus `RULE-SET,apple,DIRECT` ahead of `RULE-SET,direct,DIRECT` so large App Store and Xcode downloads use local domestic CDNs directly without consuming relay quota; intentionally leaves `icloud.com`, `tv.apple.com`, `news.apple.com`, and `apple-relay.*` untouched.
+  - Added `dns.nameserver-policy` routing `"rule-set:apple"`, `"rule-set:direct"`, and all 13 Apple download suffixes through domestic DoH (`https://dns.alidns.com/dns-query`, `https://doh.pub/dns-query`), preventing foreign DoH from returning overseas CDN IPs that bypass `GEOIP,CN`.
+  - Added unit test assertions in `tests/test_kuroshio.py` covering the `apple` rule-provider, direct rule ordering, and `nameserver-policy`.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.0] - 2026-12-21
 
 ### 简体中文

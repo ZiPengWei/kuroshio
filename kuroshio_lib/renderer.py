@@ -1120,6 +1120,13 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    url: https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt",
         "    path: ./ruleset/telegramcidr.yaml",
         "    interval: 86400",
+        "  apple:",
+        "    type: http",
+        "    behavior: domain",
+        "    format: yaml",
+        "    url: https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt",
+        "    path: ./ruleset/apple.yaml",
+        "    interval: 86400",
         "  direct:",
         "    type: http",
         "    behavior: domain",
@@ -1304,7 +1311,25 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "  - DOMAIN-SUFFIX,reddit.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,netflix.com,📺 视频与大流量分流",
         ])
+    apple_direct_suffixes = (
+        "itunes.apple.com",
+        "apps.apple.com",
+        "mzstatic.com",
+        "phobos.apple.com",
+        "updates.cdn-apple.com",
+        "updates-http.cdn-apple.com",
+        "swcdn.apple.com",
+        "appldnld.apple.com",
+        "oscdn.apple.com",
+        "cds.apple.com",
+        "cdsassets.apple.com",
+        "download.developer.apple.com",
+        "adcdownload.apple.com",
+    )
+    for d in apple_direct_suffixes:
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},DIRECT")
     rules_lines.extend([
+        "  - RULE-SET,apple,DIRECT",
         "  - RULE-SET,direct,DIRECT",
         "  - RULE-SET,cncidr,DIRECT,no-resolve",
         "  - GEOIP,CN,DIRECT",
@@ -1342,6 +1367,11 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     ))
     skip_domains_yaml = "\n".join(f'    - "{d}"' for d in skip_domains)
     fake_ip_yaml = "\n".join(f'    - "{d}"' for d in fake_ip_filters)
+    ns_policy_keys = ["rule-set:apple", "rule-set:direct"] + [f"+.{d}" for d in apple_direct_suffixes]
+    nameserver_policy_yaml = "\n".join(
+        f'    "{k}":\n      - https://dns.alidns.com/dns-query\n      - https://doh.pub/dns-query'
+        for k in ns_policy_keys
+    )
 
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
 # Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}
@@ -1394,6 +1424,8 @@ dns:
   nameserver:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
+  nameserver-policy:
+{nameserver_policy_yaml}
   fake-ip-filter:
 {fake_ip_yaml}
 """
