@@ -27,6 +27,8 @@ const NEVER_BYPASS_AS_DOMESTIC: &[&str] = &[
     ".googleapis.cn",
     ".gstatic.cn",
     ".google.cn",
+    ".googlecnapps.cn",
+    ".googledownloads.cn",
     ".gvt1-cn.com",
     ".gvt2-cn.com",
 ];
@@ -1907,5 +1909,29 @@ async fn send_plain_direct(
                 .await;
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_cn_domains_never_bypass_as_domestic() {
+        for host in [
+            "services.googleapis.cn",
+            "googlecnapps.cn",
+            "dl.googlecnapps.cn",
+            "googledownloads.cn",
+            "gvt1-cn.com",
+            "gvt2-cn.com",
+        ] {
+            assert!(
+                !should_bypass_host(host, &[], ""),
+                "expected {} not to bypass as domestic",
+                host
+            );
+        }
+        assert!(should_bypass_host("www.tapd.cn", &[], ""));
     }
 }

@@ -5,6 +5,62 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.2] - 2026-12-23
+
+### 简体中文
+
+#### ✨ 核心更新
+- **Google Play 规则模式下载阻塞修复**：
+  - 在订阅模板 `renderer.py` 新增 11 个 Google Play / CN 相关代理后缀（`googleapis.cn`、`google.cn`、`gstatic.cn`、`googlecnapps.cn`、`googledownloads.cn`、`gvt1-cn.com`、`gvt2-cn.com`、`xn--ngstr-lra8j.com`、`gvt1.com`、`gvt2.com`、`ggpht.com`）的 `UDP:443 REJECT` 与 `🚀 节点选择` 规则（置于 `apple` 与 `direct` 之前），避免 `services.googleapis.cn` 等域名被 `RULE-SET,direct` 误判直连国内 IP 导致商店下载卡住。
+  - 在 `dns.nameserver-policy` 为上述 Google Play / CN 域名配置海外 DoH（`https://1.1.1.1/dns-query` 等），并在 `RULE-SET,direct` 与 `RULE-SET,cncidr` 之间补充 `RULE-SET,proxy,🚀 节点选择` 兜底。
+  - 在 macOS 本地网关 `gateway-rs/src/smart_proxy.rs` 新增 `NEVER_BYPASS_AS_DOMESTIC`，防止 `*.googleapis.cn` 等域名在智能代理层被误判为国内直连。
+- **GitHub Release 下载防劫持与大流量学习白名单加固**：
+  - 在 `renderer.py` 将 `release-assets.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com` 规则前置到 `RULE-SET,learned-ai-direct,DIRECT` 之后、`RULE-SET,learned-ai-cf` 之前，彻底避免被 `kuroshio-gatewayd` 动态注入的 `RULE-SET,learned-bulk` 抢先劫持至慢速 Cloudflare WS 节点。
+  - 在 `gateway-rs/src/net_guard.rs` 的 `BULK_SKIP_HOST_SUFFIXES` 补充 `githubusercontent.com`、`mzstatic.com`、`cdn-apple.com`、`aaplimg.com`、`xn--ngstr-lra8j.com`、`gvt1.com`、`gvt2.com`，并在 `load_learned_bulk()` 加载历史记录时自动过滤白名单域名。
+- **测试覆盖**：补充 Python 与 Rust 单元测试，覆盖 Google Play 与 GitHub 下载规则优先级、`NEVER_BYPASS_AS_DOMESTIC` 豁免及大流量学习白名单。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Fix Google Play Download Stalls in Rule Mode**:
+  - Added `UDP:443 REJECT` and `🚀 节点选择` rules in `renderer.py` for 11 Google Play / `.cn` suffixes (`googleapis.cn`, `google.cn`, `gstatic.cn`, `googlecnapps.cn`, `googledownloads.cn`, `gvt1-cn.com`, `gvt2-cn.com`, `xn--ngstr-lra8j.com`, `gvt1.com`, `gvt2.com`, `ggpht.com`) ahead of `apple` and `direct`, preventing `services.googleapis.cn` from matching `RULE-SET,direct` and resolving to domestic IPs that stall downloads.
+  - Added overseas DoH overrides in `dns.nameserver-policy` for those domains, and added `RULE-SET,proxy,🚀 节点选择` between `RULE-SET,direct` and `RULE-SET,cncidr`.
+  - Added `NEVER_BYPASS_AS_DOMESTIC` in `gateway-rs/src/smart_proxy.rs` so `*.googleapis.cn` and related hosts are never bypassed as domestic traffic by the local smart proxy.
+- **Prevent `learned-bulk` Hijack of GitHub Release Downloads & Harden Bulk Learner**:
+  - Moved `release-assets.githubusercontent.com`, `objects.githubusercontent.com`, and `codeload.github.com` in `renderer.py` immediately after `RULE-SET,learned-ai-direct,DIRECT` and ahead of `RULE-SET,learned-ai-cf` so they always precede the dynamically injected `RULE-SET,learned-bulk` rule and bypass slow Cloudflare WS nodes.
+  - Extended `BULK_SKIP_HOST_SUFFIXES` in `gateway-rs/src/net_guard.rs` with `githubusercontent.com`, `mzstatic.com`, `cdn-apple.com`, `aaplimg.com`, `xn--ngstr-lra8j.com`, `gvt1.com`, and `gvt2.com`, and filtered skipped entries inside `load_learned_bulk()`.
+- **Tests**: Added Python and Rust unit tests covering Google Play & GitHub rule ordering, domestic bypass exemptions, and bulk-learner skip suffixes.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.1] - 2026-12-22
 
 ### 简体中文

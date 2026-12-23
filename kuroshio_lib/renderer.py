@@ -1171,6 +1171,9 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
         "  - DOMAIN-SUFFIX,msftncsi.com,DIRECT",
         "  - RULE-SET,learned-ai-direct,DIRECT",
+        "  - DOMAIN-SUFFIX,release-assets.githubusercontent.com,🚀 节点选择",
+        "  - DOMAIN-SUFFIX,objects.githubusercontent.com,🚀 节点选择",
+        "  - DOMAIN-SUFFIX,codeload.github.com,🚀 节点选择",
         "  - RULE-SET,learned-ai-landing,🤖 AI 服务",
         f"  - RULE-SET,learned-ai-relay,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
         "  - RULE-SET,learned-ai-cf,⚡ CF优选自动选最快",
@@ -1219,12 +1222,6 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "dl.google.com",
         ):
             rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{quic_dom})),REJECT")
-        for gh_dom in (
-            "release-assets.githubusercontent.com",
-            "objects.githubusercontent.com",
-            "codeload.github.com",
-        ):
-            rules_lines.append(f"  - DOMAIN-SUFFIX,{gh_dom},🚀 节点选择")
         for bulk_rule in (
             "DOMAIN-SUFFIX,cdn.hf.co",
             "DOMAIN-SUFFIX,xethub.hf.co",
@@ -1311,6 +1308,22 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "  - DOMAIN-SUFFIX,reddit.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,netflix.com,📺 视频与大流量分流",
         ])
+    google_play_proxy_suffixes = (
+        "googleapis.cn",
+        "google.cn",
+        "gstatic.cn",
+        "googlecnapps.cn",
+        "googledownloads.cn",
+        "gvt1-cn.com",
+        "gvt2-cn.com",
+        "xn--ngstr-lra8j.com",
+        "gvt1.com",
+        "gvt2.com",
+        "ggpht.com",
+    )
+    for d in google_play_proxy_suffixes:
+        rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🚀 节点选择")
     apple_direct_suffixes = (
         "itunes.apple.com",
         "apps.apple.com",
@@ -1331,6 +1344,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     rules_lines.extend([
         "  - RULE-SET,apple,DIRECT",
         "  - RULE-SET,direct,DIRECT",
+        "  - RULE-SET,proxy,🚀 节点选择",
         "  - RULE-SET,cncidr,DIRECT,no-resolve",
         "  - GEOIP,CN,DIRECT",
         "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
@@ -1367,11 +1381,16 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     ))
     skip_domains_yaml = "\n".join(f'    - "{d}"' for d in skip_domains)
     fake_ip_yaml = "\n".join(f'    - "{d}"' for d in fake_ip_filters)
+    ns_policy_overseas_lines = [
+        f'    "+.{d}":\n      - https://1.1.1.1/dns-query\n      - https://8.8.8.8/dns-query'
+        for d in google_play_proxy_suffixes
+    ]
     ns_policy_keys = ["rule-set:apple", "rule-set:direct"] + [f"+.{d}" for d in apple_direct_suffixes]
-    nameserver_policy_yaml = "\n".join(
+    ns_policy_domestic_lines = [
         f'    "{k}":\n      - https://dns.alidns.com/dns-query\n      - https://doh.pub/dns-query'
         for k in ns_policy_keys
-    )
+    ]
+    nameserver_policy_yaml = "\n".join(ns_policy_overseas_lines + ns_policy_domestic_lines)
 
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
 # Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}

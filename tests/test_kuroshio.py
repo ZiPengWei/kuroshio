@@ -192,8 +192,13 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             hedge_blk = group_block("🛡️ AI 异构逃生专组")
             self.assertNotIn("CF优选", hedge_blk)
 
+            learned_ai_cf_pos = yaml_txt.find("  - RULE-SET,learned-ai-cf,")
+            self.assertNotEqual(learned_ai_cf_pos, -1, "Missing RULE-SET,learned-ai-cf")
             for gh_dom in ("release-assets.githubusercontent.com", "objects.githubusercontent.com", "codeload.github.com"):
-                self.assertIn(f"DOMAIN-SUFFIX,{gh_dom},🚀 节点选择", yaml_txt)
+                gh_rule = f"  - DOMAIN-SUFFIX,{gh_dom},🚀 节点选择"
+                gh_pos = yaml_txt.find(gh_rule)
+                self.assertNotEqual(gh_pos, -1, f"Missing GitHub download rule for {gh_dom}")
+                self.assertLess(gh_pos, learned_ai_cf_pos, f"{gh_dom} rule must precede RULE-SET,learned-ai-cf")
 
             self.assertIn("  apple:\n", yaml_txt)
             self.assertIn("https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt", yaml_txt)
@@ -217,6 +222,23 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertIn('    "rule-set:apple":\n      - https://dns.alidns.com/dns-query', yaml_txt)
             self.assertIn('    "rule-set:direct":\n      - https://dns.alidns.com/dns-query', yaml_txt)
             self.assertIn('    "+.itunes.apple.com":\n      - https://dns.alidns.com/dns-query', yaml_txt)
+            self.assertIn('    "+.googleapis.cn":\n      - https://1.1.1.1/dns-query', yaml_txt)
+            for gplay_dom in (
+                "googleapis.cn",
+                "googlecnapps.cn",
+                "googledownloads.cn",
+                "xn--ngstr-lra8j.com",
+                "gvt1.com",
+            ):
+                gp_rule = f"  - DOMAIN-SUFFIX,{gplay_dom},🚀 节点选择"
+                gp_pos = yaml_txt.find(gp_rule)
+                self.assertNotEqual(gp_pos, -1, f"Missing Google Play proxy rule for {gplay_dom}")
+                self.assertLess(gp_pos, direct_rs_pos, f"{gplay_dom} rule must precede RULE-SET,direct,DIRECT")
+            proxy_rs_pos = yaml_txt.find("  - RULE-SET,proxy,🚀 节点选择")
+            cncidr_rs_pos = yaml_txt.find("  - RULE-SET,cncidr,DIRECT,no-resolve")
+            self.assertNotEqual(proxy_rs_pos, -1, "Missing RULE-SET,proxy,🚀 节点选择")
+            self.assertLess(direct_rs_pos, proxy_rs_pos, "RULE-SET,proxy must follow RULE-SET,direct")
+            self.assertLess(proxy_rs_pos, cncidr_rs_pos, "RULE-SET,proxy must precede RULE-SET,cncidr")
 
             self.assertIn("sniffer:\n  enable: true", yaml_txt)
             self.assertIn(f"+.{cfg['domains']['base_domain']}", yaml_txt)
@@ -321,7 +343,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -329,7 +351,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:

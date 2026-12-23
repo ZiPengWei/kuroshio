@@ -42,6 +42,7 @@ const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
     "gstatic.com",
     "googleusercontent.com",
     "github.com",
+    "githubusercontent.com",
     "x.com",
     "twitter.com",
     "twimg.com",
@@ -53,6 +54,12 @@ const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
     "slack.com",
     "apple.com",
     "icloud.com",
+    "mzstatic.com",
+    "cdn-apple.com",
+    "aaplimg.com",
+    "xn--ngstr-lra8j.com",
+    "gvt1.com",
+    "gvt2.com",
     "microsoft.com",
     "cn",
     "local",
@@ -349,7 +356,7 @@ fn load_learned_bulk() -> HashMap<String, f64> {
     if let Some(obj) = v.get("domains").and_then(|d| d.as_object()) {
         for (k, val) in obj {
             if let (Some(dom), Some(ts)) = (normalize_bulk_host(k), val.as_f64()) {
-                if now - ts < BULK_LEARN_TTL_SEC {
+                if now - ts < BULK_LEARN_TTL_SEC && !should_skip_bulk_host(&dom, "") {
                     out.insert(dom, ts);
                 }
             }
@@ -2328,4 +2335,23 @@ pub async fn run(state: Arc<AppState>) {
         }
     }
     state.log.info("net_guard", "stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_bulk_host;
+
+    #[test]
+    fn bulk_skip_protects_github_play_and_apple_cdns() {
+        for host in [
+            "release-assets.githubusercontent.com",
+            "rr2---sn-oguelnsl.xn--ngstr-lra8j.com",
+            "edgedl.me.gvt1.com",
+            "is1-ssl.mzstatic.com",
+            "updates.cdn-apple.com",
+        ] {
+            assert!(should_skip_bulk_host(host, ""), "expected skip for {}", host);
+        }
+        assert!(!should_skip_bulk_host("downloads.example.org", ""));
+    }
 }

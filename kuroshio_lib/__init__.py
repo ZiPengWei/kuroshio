@@ -1,3 +1,3 @@
 """Kuroshio — AI-Native Edge & Multi-Relay Orchestration Stack."""
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
