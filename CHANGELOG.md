@@ -5,6 +5,62 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.5] - 2026-12-24
+
+### 简体中文
+
+#### ✨ 核心更新
+- **跨平台低延迟 WebRTC / STUN / TURN 实时远程直出与切网快速容灾（`renderer.py`）**：
+  - 新增隐藏纯叶节点自动容灾策略组 `⚡ 实时远程直出`（`type: fallback`、`interval: 20`、`timeout: 1500`、`max-failed-times: 1`、`lazy: false`），按「中转 Hysteria2 UDP 直出 → 中转 Reality TCP 直出 → 落地中转 GIA TCP:443 → 落地直连 Hysteria2 → 落地直连 Reality」分层回退，兼顾 5G / Wi-Fi 切网重连速度与封 UDP / 非 443 端口 Wi-Fi 穿透；
+  - 在 `AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT` 之前配置 `turns.goog`、`stun.l.google.com` 及桌面端 `language_server` STUN/TURN 规则，并在 `GEOIP,CN,DIRECT` 之后追加跨平台无进程名规则（`DST-PORT` `3478` / `5349` / `19302-19309` 与排除 `UDP:443` 的 `74.125.0.0/16`、`142.250.0.0/15` UDP 规则），实现 macOS / Windows 与 iOS / Android 移动端同订阅无缝走低延迟中转直出，且不误伤国内音视频与 Google QUIC 拦截，不影响 AI 接口日本原生出口。
+- **Rust 网关 `net_guard` 订阅防误重载与实时远程长连保护（`gateway-rs/src/net_guard.rs`）**：
+  - 持久化原始未合并订阅摘要 `last_sub_digest` 到 `isp-state.json` 并区分 `missing_local_injections`，彻底修复每隔 15 分钟因对比原始订阅与本地注入后配置而误判 `content_changed=true` 触发 Mihomo 强制热重载、导致实时远程与长连断流的问题；
+  - 将 `⚡ 实时远程直出` 加入探测与长连保护组，并将 `turns.goog`、`stun.l.google.com` 加入长连保护后缀；新增 Rust 单元测试覆盖摘要稳定判定。
+- **防泄密扫描与测试（`scripts/check_secrets.py`、`tests/test_kuroshio.py`）**：
+  - 在 `ALLOWED_SINGLE_IPS` 精确放行 Google 公共 WebRTC/TURN 网段基址 `74.125.0.0` 与 `142.250.0.0`；补齐策略组顺序、跨平台规则顺序与 `v1.3.5` 双语发版说明提取单测。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Cross-Platform Low-Latency WebRTC / STUN / TURN Realtime Routing & Fast Failover (`renderer.py`)**:
+  - Added hidden leaf-only fallback group `⚡ 实时远程直出` (`type: fallback`, `interval: 20`, `timeout: 1500`, `max-failed-times: 1`, `lazy: false`) ordered as relay Hysteria2 UDP → relay Reality TCP → landing via relay GIA TCP:443 → direct landing Hysteria2 → direct landing Reality, optimizing 5G/Wi-Fi handoff recovery and restrictive-Wi-Fi traversal.
+  - Placed `turns.goog`, `stun.l.google.com`, and desktop `language_server` STUN/TURN rules before `AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT`, and added process-agnostic cross-platform rules after `GEOIP,CN,DIRECT` (`DST-PORT` `3478` / `5349` / `19302-19309` plus non-443 UDP `74.125.0.0/16` and `142.250.0.0/15`) so mobile (iOS/Android) and desktop clients share the same low-latency relay path without affecting domestic apps, QUIC `UDP:443` blocking, or AI landing egress.
+- **Rust Gateway `net_guard` False-Reload Fix & Realtime Stream Protection (`gateway-rs/src/net_guard.rs`)**:
+  - Persisted raw unmerged subscription digest `last_sub_digest` in `isp-state.json` and tracked `missing_local_injections` separately, eliminating periodic 15-minute false `content_changed=true` Mihomo forced reloads that disrupted realtime/long-lived sessions.
+  - Added `⚡ 实时远程直出` to probe/protected stream groups and `turns.goog` / `stun.l.google.com` to protected host suffixes, with a new Rust unit test covering digest stability.
+- **Secret Hygiene & Tests (`scripts/check_secrets.py`, `tests/test_kuroshio.py`)**:
+  - Allowlisted exact Google public WebRTC/TURN CIDR base addresses `74.125.0.0` and `142.250.0.0` in `ALLOWED_SINGLE_IPS`, and added assertions for realtime group ordering, cross-platform rule ordering, and `v1.3.5` bilingual release note extraction.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.4] - 2026-12-24
 
 ### 简体中文

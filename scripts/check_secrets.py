@@ -58,6 +58,8 @@ ALLOWED_SINGLE_IPS = {
     "223.5.5.5", "119.29.29.29",
     "162.159.192.1",
     "202.96.134.133", "221.12.1.227", "211.136.192.6",
+    # Google public WebRTC/STUN/TURN CIDR base addresses (74.125.0.0/16, 142.250.0.0/15)
+    "74.125.0.0", "142.250.0.0",
 }
 
 PATTERNS: List[Tuple[str, re.Pattern]] = [

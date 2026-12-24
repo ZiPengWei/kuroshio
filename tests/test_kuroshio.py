@@ -287,8 +287,52 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             ):
                 self.assertIn(f'    - "{fip_dom}"', yaml_txt, f"Missing fake-ip-filter entry: {fip_dom}")
             self.assertIn("  endpoint-independent-nat: true", tun_blk)
-            self.assertIn("  - DOMAIN-SUFFIX,turns.goog,🤖 AI 服务", yaml_txt)
-            self.assertIn("  - DOMAIN,stun.l.google.com,🤖 AI 服务", yaml_txt)
+            rt_blk = group_block("⚡ 实时远程直出")
+            self.assertIn("    type: fallback", rt_blk)
+            self.assertIn("    hidden: true", rt_blk)
+            self.assertIn("    max-failed-times: 1", rt_blk)
+            self.assertIn("中转精品 · Hysteria2 极速直出", rt_blk)
+            self.assertNotIn("CF优选", rt_blk)
+            rt_order = [
+                rt_blk.find("中转精品 · Hysteria2 极速直出"),
+                rt_blk.find("中转精品 · Reality 极稳直出"),
+                rt_blk.find("落地原生 · 中转GIA主力 (TCP:443)"),
+                rt_blk.find("Hysteria2 极速 (UDP直连)"),
+                rt_blk.find("Reality 极稳 (TCP直连)"),
+            ]
+            self.assertTrue(all(p != -1 for p in rt_order), f"Missing realtime candidate in: {rt_blk}")
+            self.assertEqual(rt_order, sorted(rt_order), f"Unexpected realtime candidate order: {rt_order}")
+            quic_proxy_pos = yaml_txt.find("  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT")
+            for rt_rule in (
+                "  - DOMAIN-SUFFIX,turns.goog,⚡ 实时远程直出",
+                "  - DOMAIN,stun.l.google.com,⚡ 实时远程直出",
+                "  - AND,((PROCESS-NAME,language_server),(DST-PORT,3478)),⚡ 实时远程直出",
+                "  - AND,((PROCESS-NAME,language_server),(DST-PORT,5349)),⚡ 实时远程直出",
+                "  - AND,((PROCESS-NAME,language_server),(DST-PORT,19302-19309)),⚡ 实时远程直出",
+            ):
+                pos = yaml_txt.find(rt_rule)
+                self.assertNotEqual(pos, -1, f"Missing realtime rule: {rt_rule}")
+                self.assertLess(pos, quic_proxy_pos, f"Realtime rule must precede proxy UDP:443 REJECT: {rt_rule}")
+            geo_cn_pos = yaml_txt.find("  - GEOIP,CN,DIRECT")
+            udp443_reject_pos = yaml_txt.find("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+            match_pos = yaml_txt.find("  - MATCH,🚀 节点选择")
+            self.assertNotEqual(udp443_reject_pos, -1, "Missing fallback UDP:443 REJECT rule")
+            for xplat_rule in (
+                "  - DST-PORT,3478,⚡ 实时远程直出",
+                "  - DST-PORT,5349,⚡ 实时远程直出",
+                "  - DST-PORT,19302-19309,⚡ 实时远程直出",
+                "  - AND,((NETWORK,UDP),(NOT,((DST-PORT,443))),(IP-CIDR,74.125.0.0/16,no-resolve)),⚡ 实时远程直出",
+                "  - AND,((NETWORK,UDP),(NOT,((DST-PORT,443))),(IP-CIDR,142.250.0.0/15,no-resolve)),⚡ 实时远程直出",
+                "  - AND,((PROCESS-NAME,language_server),(NETWORK,UDP),(NOT,((DST-PORT,443)))),⚡ 实时远程直出",
+            ):
+                xp_pos = yaml_txt.find(xplat_rule)
+                self.assertNotEqual(xp_pos, -1, f"Missing cross-platform realtime rule: {xplat_rule}")
+                self.assertGreater(xp_pos, geo_cn_pos, f"Rule must follow GEOIP,CN,DIRECT: {xplat_rule}")
+                self.assertLess(xp_pos, udp443_reject_pos, f"Rule must precede UDP:443 REJECT: {xplat_rule}")
+                self.assertLess(xp_pos, match_pos, f"Rule must precede MATCH: {xplat_rule}")
+            self.assertIn("  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务", yaml_txt)
+            self.assertNotIn("  - DOMAIN-SUFFIX,turns.goog,🤖 AI 服务", yaml_txt)
+            self.assertNotIn("  - DOMAIN,stun.l.google.com,🤖 AI 服务", yaml_txt)
             client_cfg = json.loads((out / "client/client-config.json").read_text(encoding="utf-8"))
             self.assertFalse(client_cfg["tun_enable"])
 
@@ -435,7 +479,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -443,7 +487,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:

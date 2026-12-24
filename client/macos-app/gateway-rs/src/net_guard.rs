@@ -115,6 +115,7 @@ const PROBE_GROUPS: &[&str] = &[
     "🛡️ AI 零丢包自动容灾",
     "🛡️ AI 异构逃生专组",
     "🛡️ AI 中转直出容灾",
+    "⚡ 实时远程直出",
     "⚡ 自动最优",
     "🧭 落地直连极速容灾",
     "📺 视频大流量自动选快",
@@ -132,6 +133,8 @@ const PROTECTED_STREAM_PROCS: &[&str] = &[
 const PROTECTED_STREAM_HOST_SUFFIXES: &[&str] = &[
     "googleapis.com",
     "antigravity.google",
+    "turns.goog",
+    "stun.l.google.com",
     "anthropic.com",
     "claude.ai",
     "claude.com",
@@ -144,6 +147,7 @@ const PROTECTED_STREAM_GROUPS: &[&str] = &[
     "🛡️ AI 零丢包自动容灾",
     "🛡️ AI 异构逃生专组",
     "🛡️ AI 中转直出容灾",
+    "⚡ 实时远程直出",
 ];
 
 const TUN_ROUTE_EXCLUDE_CIDRS: &[&str] = &[
@@ -2429,51 +2433,69 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
     let new_mode = extract_relay_mode(&sub_txt);
     let new_digest = normalized_sub_digest(&sub_txt);
 
-    let mut cur_slots = Vec::new();
-    let mut cur_mode = "unknown".to_string();
-    let mut cur_digest = String::new();
-    if let Ok(cur_rt) = fs::read_to_string(clash_verge_runtime_yaml()) {
-        cur_slots = extract_cf_slots(&cur_rt);
-        cur_mode = extract_relay_mode(&cur_rt);
-        cur_digest = normalized_sub_digest(&cur_rt);
-    } else if let Some(ref pp) = profile_path {
-        if let Ok(cur_p) = fs::read_to_string(pp) {
-            cur_digest = normalized_sub_digest(&cur_p);
-        }
-    }
-
     let mut isp_state = load_isp_state();
     let prev_isp = isp_state
         .get("last_isp")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let prev_digest = isp_state
+        .get("last_sub_digest")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut cur_slots = Vec::new();
+    let mut cur_mode = "unknown".to_string();
+    let mut missing_local_injections = false;
+    if let Ok(cur_rt) = fs::read_to_string(clash_verge_runtime_yaml()) {
+        cur_slots = extract_cf_slots(&cur_rt);
+        cur_mode = extract_relay_mode(&cur_rt);
+        let hedge_port = state.cfg.client.hedged_escape_port;
+        missing_local_injections = !cur_rt.contains("  learned-bulk:")
+            || (hedge_port > 0
+                && cur_rt.contains("name: \"🛡️ AI 异构逃生专组\"")
+                && !cur_rt.contains("kuroshio-ai-hedge"));
+    }
+
+    let cur_digest = if !prev_digest.is_empty() {
+        prev_digest.clone()
+    } else if let Some(ref pp) = profile_path {
+        fs::read_to_string(pp)
+            .map(|p| normalized_sub_digest(&p))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     let isp_changed = !detected_isp.is_empty() && detected_isp != prev_isp;
     let slots_changed = new_slots.iter().any(|s| !s.is_empty()) && new_slots != cur_slots;
     let mode_changed = new_mode != "unknown" && new_mode != cur_mode;
-    let content_changed = !new_digest.is_empty() && new_digest != cur_digest;
+    let content_changed = !new_digest.is_empty() && (new_digest != cur_digest || missing_local_injections);
 
     state.log.info(
         "net_guard",
         format!(
-            "ISP check ({}): isp={} (prev={}), relay_mode={} (prev={}), content_changed={}",
+            "ISP check ({}): isp={} (prev={}), relay_mode={} (prev={}), content_changed={} (missing_inject={})",
             reason,
             detected_isp,
             if prev_isp.is_empty() { "none" } else { &prev_isp },
             new_mode,
             cur_mode,
             content_changed,
+            missing_local_injections,
         ),
     );
 
-    if slots_changed
+    let should_reload = slots_changed
         || isp_changed
         || mode_changed
         || content_changed
-        || matches!(reason, "manual-cli" | "heal-hedge-listener" | "app-action-sync")
-    {
+        || matches!(reason, "manual-cli" | "heal-hedge-listener" | "app-action-sync");
+    let mut reload_ok = true;
+    if should_reload {
         let desired_tun = state.guard.inner.lock().tun_desired;
-        merge_and_reload_subscription(
+        reload_ok = merge_and_reload_subscription(
             &sub_txt,
             profile_path.as_deref(),
             state.cfg.smart_port,
@@ -2485,7 +2507,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
             &state.log,
         )
         .await;
-        if mode_changed && cur_mode != "unknown" {
+        if reload_ok && mode_changed && cur_mode != "unknown" {
             close_stale_relay_connections(&state.log).await;
         }
     }
@@ -2510,6 +2532,9 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
             "last_slots".to_string(),
             Value::Array(new_slots.iter().cloned().map(Value::String).collect()),
         );
+        if !new_digest.is_empty() && (!should_reload || reload_ok) {
+            obj.insert("last_sub_digest".to_string(), Value::String(new_digest));
+        }
         if !obj
             .get("last_telemetry_ts_by_isp")
             .map(|v| v.is_object())
@@ -2924,5 +2949,14 @@ rules:
         assert!(cleaned.contains("  - DOMAIN-SUFFIX,portal.example.com,DIRECT"));
         assert!(cleaned.contains("  - DOMAIN-SUFFIX,corp.example.cn,DIRECT"));
         assert!(cleaned.contains("  - DOMAIN-SUFFIX,git.example.net,DIRECT"));
+    }
+
+    #[test]
+    fn normalized_sub_digest_differs_from_injected_runtime_and_stays_stable_for_raw() {
+        let raw_sub = "# Kuroshio-Relay-Mode: normal\nproxies:\n  - name: test\n    type: vless\n    server: 198.51.100.10\nrules:\n  - MATCH,DIRECT\n";
+        let raw_sub_comment = "# Kuroshio-Relay-Mode: normal\n# comment changed\nproxies:\n  - name: test\n    type: vless\n    server: 198.51.100.10\nrules:\n  - MATCH,DIRECT\n";
+        let merged_rt = "proxies:\n  - name: test\n    type: vless\n    server: 198.51.100.10\nrule-providers:\n  learned-bulk:\n    type: http\nrules:\n  - RULE-SET,learned-bulk,DIRECT\n  - MATCH,DIRECT\n";
+        assert_eq!(super::normalized_sub_digest(raw_sub), super::normalized_sub_digest(raw_sub_comment));
+        assert_ne!(super::normalized_sub_digest(raw_sub), super::normalized_sub_digest(merged_rt));
     }
 }

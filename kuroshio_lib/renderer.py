@@ -966,6 +966,17 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     ai_pool = relay_tcp_names + [landing_reality, landing_hy2]
     landing_direct_pool = [landing_hy2, landing_reality] + cf_names
     hedge_pool = [landing_hy2] + relay_tcp_names + [landing_reality]
+    realtime_pool = (
+        [
+            f'"{r_flag} 中转精品 · Hysteria2 极速直出"',
+            f'"{r_flag} 中转精品 · Reality 极稳直出"',
+            f'"{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
+            landing_hy2,
+            landing_reality,
+        ]
+        if has_relays
+        else [landing_hy2, landing_reality]
+    )
 
     groups_lines = [
         "proxy-groups:",
@@ -1054,6 +1065,16 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    max-failed-times: 1",
         "    proxies:",
     ] + [f"      - {p}" for p in hedge_pool] + [
+        '  - name: "⚡ 实时远程直出"',
+        "    type: fallback",
+        "    hidden: true",
+        "    lazy: false",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 20",
+        "    timeout: 1500",
+        "    max-failed-times: 1",
+        "    proxies:",
+    ] + [f"      - {p}" for p in realtime_pool] + [
         '  - name: "⚡ CF优选自动选最快"',
         "    type: url-test",
         "    url: https://www.gstatic.com/generate_204",
@@ -1198,6 +1219,11 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - RULE-SET,learned-ai-landing,🤖 AI 服务",
         f"  - RULE-SET,learned-ai-relay,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
         "  - RULE-SET,learned-ai-cf,⚡ CF优选自动选最快",
+        "  - DOMAIN-SUFFIX,turns.goog,⚡ 实时远程直出",
+        "  - DOMAIN,stun.l.google.com,⚡ 实时远程直出",
+        "  - AND,((PROCESS-NAME,language_server),(DST-PORT,3478)),⚡ 实时远程直出",
+        "  - AND,((PROCESS-NAME,language_server),(DST-PORT,5349)),⚡ 实时远程直出",
+        "  - AND,((PROCESS-NAME,language_server),(DST-PORT,19302-19309)),⚡ 实时远程直出",
         "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT",
     ])
     for d in routing.get("landing_locked_domains") or []:
@@ -1304,8 +1330,6 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - DOMAIN-SUFFIX,claude.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,turns.goog,🤖 AI 服务",
-        "  - DOMAIN,stun.l.google.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,gemini.google.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务",
@@ -1371,6 +1395,12 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - RULE-SET,proxy,🚀 节点选择",
         "  - RULE-SET,cncidr,DIRECT,no-resolve",
         "  - GEOIP,CN,DIRECT",
+        "  - DST-PORT,3478,⚡ 实时远程直出",
+        "  - DST-PORT,5349,⚡ 实时远程直出",
+        "  - DST-PORT,19302-19309,⚡ 实时远程直出",
+        "  - AND,((NETWORK,UDP),(NOT,((DST-PORT,443))),(IP-CIDR,74.125.0.0/16,no-resolve)),⚡ 实时远程直出",
+        "  - AND,((NETWORK,UDP),(NOT,((DST-PORT,443))),(IP-CIDR,142.250.0.0/15,no-resolve)),⚡ 实时远程直出",
+        "  - AND,((PROCESS-NAME,language_server),(NETWORK,UDP),(NOT,((DST-PORT,443)))),⚡ 实时远程直出",
         "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
         "  - MATCH,🚀 节点选择",
     ])
