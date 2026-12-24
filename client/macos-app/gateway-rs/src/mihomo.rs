@@ -184,6 +184,7 @@ pub async fn query_overview() -> Value {
             "mixed_port": 0,
             "active_connections": 0,
             "ai_active_connections": 0,
+            "tun_active_connections": 0,
             "groups": []
         });
     }
@@ -199,7 +200,7 @@ pub async fn query_overview() -> Value {
         .and_then(|p| p.as_u64())
         .unwrap_or(0);
 
-    let (active_connections, ai_active_connections) = if conn_res.0 == 200 {
+    let (active_connections, ai_active_connections, tun_active_connections) = if conn_res.0 == 200 {
         serde_json::from_str::<Value>(&conn_res.1)
             .ok()
             .and_then(|v| {
@@ -220,12 +221,21 @@ pub async fn query_overview() -> Value {
                                 .unwrap_or(false)
                         })
                         .count();
-                    (arr.len(), ai_cnt)
+                    let tun_cnt = arr
+                        .iter()
+                        .filter(|item| {
+                            item.get("metadata")
+                                .and_then(|m| m.get("type"))
+                                .and_then(|t| t.as_str())
+                                == Some("Tun")
+                        })
+                        .count();
+                    (arr.len(), ai_cnt, tun_cnt)
                 })
             })
-            .unwrap_or((0, 0))
+            .unwrap_or((0, 0, 0))
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
 
     let target_groups = [
@@ -259,6 +269,7 @@ pub async fn query_overview() -> Value {
         "mixed_port": mixed_port,
         "active_connections": active_connections,
         "ai_active_connections": ai_active_connections,
+        "tun_active_connections": tun_active_connections,
         "groups": groups_out,
     })
 }

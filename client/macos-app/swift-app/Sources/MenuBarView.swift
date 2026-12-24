@@ -38,7 +38,7 @@ struct MenuBarView: View {
     }
 
     private var statusColor: Color {
-        if let ov = store.overview, ov.mihomo.online && ov.mihomo.tunEnable {
+        if let ov = store.overview, ov.mihomo.online && ov.mihomo.tunEnable != ov.netGuard.tunDesired {
             return .orange
         }
         switch store.status {
@@ -221,15 +221,16 @@ struct MenuBarView: View {
                     Text("Mihomo 策略组")
                         .font(.system(size: 11.5, weight: .semibold))
                     if mh.online {
-                        Text("\(mh.activeConnections) 连接")
+                        Text(mh.tunEnable ? "\(mh.activeConnections) 连接 · TUN \(mh.tunActiveConnections)" : "\(mh.activeConnections) 连接")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
                     Spacer(minLength: 0)
+                    let tunMismatch = mh.online && mh.tunEnable != ng.tunDesired
                     miniBadge(
-                        mh.online ? (mh.tunEnable ? "TUN 开启" : "无 TUN") : "离线",
-                        color: mh.online ? (mh.tunEnable ? .orange : .green) : .secondary
+                        mh.online ? (mh.tunEnable ? "混合 TUN" : "免 TUN") : "离线",
+                        color: mh.online ? (tunMismatch ? .orange : (mh.tunEnable ? .teal : .green)) : .secondary
                     )
                     if ng.geminiInstalled {
                         miniBadge(
@@ -284,6 +285,27 @@ struct MenuBarView: View {
                     if ng.claudeAccelOk {
                         miniBadge("Claude \(ov.aiAccel.portSuffix)", color: .teal)
                     }
+                    Button {
+                        store.triggerAction(.fixZeroTun)
+                    } label: {
+                        HStack(spacing: 3) {
+                            if store.busyAction == .fixZeroTun {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "wrench.and.screwdriver")
+                                    .font(.system(size: 9))
+                            }
+                            Text("代理对齐")
+                                .font(.system(size: 9.5, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.busyAction != nil && store.busyAction != .fixZeroTun)
                 }
             }
         }
@@ -335,12 +357,12 @@ struct MenuBarView: View {
                 store.triggerAction(.syncIsp)
             }
             actionButton(
-                title: "免 TUN 修复",
-                symbol: "shield.checkered",
-                loading: store.busyAction == .fixZeroTun,
-                disabled: store.busyAction != nil && store.busyAction != .fixZeroTun
+                title: ov.mihomo.tunEnable ? "关闭混合 TUN" : "开启混合 TUN",
+                symbol: "network.badge.shield.half.filled",
+                loading: store.busyAction == .toggleTun,
+                disabled: store.busyAction != nil && store.busyAction != .toggleTun
             ) {
-                store.triggerAction(.fixZeroTun)
+                store.triggerAction(.toggleTun)
             }
             actionButton(
                 title: "运维管制台",

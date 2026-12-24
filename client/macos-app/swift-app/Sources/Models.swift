@@ -209,6 +209,7 @@ struct NetGuardInfo: Codable, Sendable {
     let geminiInstalled: Bool
     let geminiZeroTunOk: Bool
     let claudeAccelOk: Bool
+    let tunDesired: Bool
     let syncInProgress: Bool
     let lastIsp: String
     let lastRelayMode: String
@@ -220,11 +221,26 @@ struct NetGuardInfo: Codable, Sendable {
         case geminiInstalled = "gemini_installed"
         case geminiZeroTunOk = "gemini_zero_tun_ok"
         case claudeAccelOk = "claude_accel_ok"
+        case tunDesired = "tun_desired"
         case syncInProgress = "sync_in_progress"
         case lastIsp = "last_isp"
         case lastRelayMode = "last_relay_mode"
         case lastSlots = "last_slots"
         case lastSyncAt = "last_sync_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        envExported = try c.decode(Bool.self, forKey: .envExported)
+        geminiInstalled = try c.decode(Bool.self, forKey: .geminiInstalled)
+        geminiZeroTunOk = try c.decode(Bool.self, forKey: .geminiZeroTunOk)
+        claudeAccelOk = try c.decode(Bool.self, forKey: .claudeAccelOk)
+        tunDesired = try c.decodeIfPresent(Bool.self, forKey: .tunDesired) ?? false
+        syncInProgress = try c.decode(Bool.self, forKey: .syncInProgress)
+        lastIsp = try c.decode(String.self, forKey: .lastIsp)
+        lastRelayMode = try c.decode(String.self, forKey: .lastRelayMode)
+        lastSlots = try c.decode([String].self, forKey: .lastSlots)
+        lastSyncAt = try c.decode(String.self, forKey: .lastSyncAt)
     }
 }
 
@@ -234,6 +250,7 @@ struct MihomoInfo: Codable, Sendable {
     let mixedPort: Int
     let activeConnections: Int
     let aiActiveConnections: Int
+    let tunActiveConnections: Int
     let groups: [MihomoGroup]
 
     enum CodingKeys: String, CodingKey {
@@ -242,6 +259,7 @@ struct MihomoInfo: Codable, Sendable {
         case mixedPort = "mixed_port"
         case activeConnections = "active_connections"
         case aiActiveConnections = "ai_active_connections"
+        case tunActiveConnections = "tun_active_connections"
     }
 
     init(from decoder: Decoder) throws {
@@ -251,6 +269,7 @@ struct MihomoInfo: Codable, Sendable {
         mixedPort = try c.decode(Int.self, forKey: .mixedPort)
         activeConnections = try c.decode(Int.self, forKey: .activeConnections)
         aiActiveConnections = try c.decodeIfPresent(Int.self, forKey: .aiActiveConnections) ?? 0
+        tunActiveConnections = try c.decodeIfPresent(Int.self, forKey: .tunActiveConnections) ?? 0
         groups = try c.decode([MihomoGroup].self, forKey: .groups)
     }
 }

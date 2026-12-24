@@ -53,6 +53,8 @@ pub struct ClientConfigFile {
     pub hedged_escape_port: u16,
     #[serde(default = "default_hedge_delay")]
     pub hedge_delay_sec: f64,
+    #[serde(default)]
+    pub tun_enable: bool,
     #[serde(default = "default_upstream_ports")]
     pub upstream_ports: Vec<u16>,
     #[serde(default)]
@@ -101,6 +103,7 @@ impl Default for ClientConfigFile {
             ai_accel_port: default_accel_port(),
             hedged_escape_port: default_hedge_port(),
             hedge_delay_sec: default_hedge_delay(),
+            tun_enable: false,
             upstream_ports: default_upstream_ports(),
             extra_no_proxy: Vec::new(),
             cf_probe_seeds: Vec::new(),
@@ -531,6 +534,91 @@ pub async fn is_tcp_port_open(host: &str, port: u16, timeout_ms: u64) -> bool {
         .await
         .map(|r| r.is_ok())
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn bind_socket_to_iface(sock: &tokio::net::TcpSocket, addr: std::net::SocketAddr, iface: &str) {
+    use std::ffi::CString;
+    let Ok(c_if) = CString::new(iface) else {
+        return;
+    };
+    let idx = unsafe { libc::if_nametoindex(c_if.as_ptr()) };
+    if idx == 0 {
+        return;
+    }
+    let fd = sock.as_raw_fd();
+    unsafe {
+        if addr.is_ipv4() {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_BOUND_IF,
+                &idx as *const libc::c_uint as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        } else {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_BOUND_IF,
+                &idx as *const libc::c_uint as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+pub async fn connect_direct_tcp(
+    host: &str,
+    port: u16,
+    physical_iface: Option<&str>,
+) -> std::io::Result<TcpStream> {
+    let valid_iface = physical_iface
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("utun") && !s.starts_with("lo") && !s.starts_with("bridge"));
+    let Some(iface) = valid_iface else {
+        return TcpStream::connect(format_host_port(host, port)).await;
+    };
+    let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, port)).await {
+        Ok(it) => it.collect(),
+        Err(_) => return TcpStream::connect(format_host_port(host, port)).await,
+    };
+    if addrs.is_empty() {
+        return TcpStream::connect(format_host_port(host, port)).await;
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in &addrs {
+        if addr.ip().is_loopback() || is_private_ip(addr.ip()) {
+            match TcpStream::connect(*addr).await {
+                Ok(s) => return Ok(s),
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let sock_res = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            };
+            if let Ok(sock) = sock_res {
+                bind_socket_to_iface(&sock, *addr, iface);
+                if let Ok(s) = sock.connect(*addr).await {
+                    return Ok(s);
+                }
+            }
+        }
+        match TcpStream::connect(*addr).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "direct connect failed")
+    }))
 }
 
 pub fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {

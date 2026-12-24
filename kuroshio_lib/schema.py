@@ -252,6 +252,7 @@ def make_default_config(
             "ai_accel_port": 7899,
             "hedged_escape_port": 7895,
             "hedge_delay_sec": 1.35,
+            "tun_enable": False,
             "upstream_ports": [7897, 7890],
             "extra_no_proxy": [],
             "route_aliases": {
@@ -371,6 +372,7 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
     if he_port != 0 and not (1024 <= he_port <= 65535):
         errors.append("client.hedged_escape_port 必须为 0 或在 1024..65535 之间")
     cli["hedged_escape_port"] = he_port
+    cli["tun_enable"] = bool(cli.get("tun_enable", False))
     if not isinstance(cli.get("route_aliases"), dict):
         cli["route_aliases"] = {
             "anthropic": "api.anthropic.com:443",

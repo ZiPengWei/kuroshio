@@ -27,6 +27,7 @@ enum GatewayAction: String, Sendable {
     case flush = "flush"
     case syncIsp = "sync-isp"
     case fixZeroTun = "fix-zero-tun"
+    case toggleTun = "toggle-tun"
 
     func endpointURL(port: Int) -> URL {
         URL(string: "http://127.0.0.1:\(port)/__kuroshio_gateway/action/\(rawValue)")!
@@ -190,14 +191,19 @@ final class GatewayStore {
                 }
             }
         }
-        img.isTemplate = true
+        img.isTemplate = false
         cachedBaseMenuBarIcon = img
         return img
     }
 
+    private var isTunMismatch: Bool {
+        guard let ov = overview else { return false }
+        return ov.mihomo.online && ov.mihomo.tunEnable != ov.netGuard.tunDesired
+    }
+
     var menuBarIcon: NSImage {
         let isAbnormal: Bool
-        if let ov = overview, ov.mihomo.online && ov.mihomo.tunEnable {
+        if isTunMismatch {
             isAbnormal = true
         } else {
             switch status {
@@ -227,22 +233,21 @@ final class GatewayStore {
                     hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
                 )
                 let dotRect = CGRect(x: 12.2, y: 0.6, width: 5.0, height: 5.0)
-                ctx.setBlendMode(.clear)
-                ctx.fillEllipse(in: dotRect.insetBy(dx: -1.4, dy: -1.4))
-                ctx.setBlendMode(.normal)
-                ctx.setFillColor(NSColor.black.cgColor)
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.fillEllipse(in: dotRect.insetBy(dx: -1.1, dy: -1.1))
+                ctx.setFillColor(NSColor.systemOrange.cgColor)
                 ctx.fillEllipse(in: dotRect)
             }) {
                 out.addRepresentation(rep)
             }
         }
-        out.isTemplate = true
+        out.isTemplate = false
         Self.cachedAlertMenuBarIcon = out
         return out
     }
 
     var menuBarSymbol: String {
-        if let ov = overview, ov.mihomo.online && ov.mihomo.tunEnable {
+        if isTunMismatch {
             return "exclamationmark.triangle.fill"
         }
         switch status {
@@ -501,7 +506,8 @@ final class GatewayStore {
             lastError = nil
             if !isRestarting && !isQuitting {
                 let spState = decoded.smartProxy.upstreamState
-                if spState == "healthy" && !(decoded.mihomo.online && decoded.mihomo.tunEnable) {
+                let tunOk = !(decoded.mihomo.online && decoded.mihomo.tunEnable != decoded.netGuard.tunDesired)
+                if spState == "healthy" && tunOk {
                     status = .running
                 } else {
                     status = .degraded

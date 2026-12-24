@@ -1161,6 +1161,21 @@ async fn handle_http(
                 send_json_response(&mut c_w, 200, "OK", &res).await;
                 return;
             }
+            ("POST", "/__kuroshio_gateway/action/toggle-tun") => {
+                let res = crate::net_guard::toggle_tun_mode(&state).await;
+                send_json_response(&mut c_w, 200, "OK", &res).await;
+                return;
+            }
+            ("POST", "/__kuroshio_gateway/action/tun-on") => {
+                let res = crate::net_guard::set_tun_mode(&state, true).await;
+                send_json_response(&mut c_w, 200, "OK", &res).await;
+                return;
+            }
+            ("POST", "/__kuroshio_gateway/action/tun-off") => {
+                let res = crate::net_guard::set_tun_mode(&state, false).await;
+                send_json_response(&mut c_w, 200, "OK", &res).await;
+                return;
+            }
             ("GET", "/__kuroshio_gateway/rules/learned-bulk.yaml") => {
                 let yaml = state.guard.render_learned_bulk_yaml();
                 let resp = format!(
@@ -1336,17 +1351,24 @@ async fn handle_tunnel(
 ) {
     let mgr = &state.smart;
     let (use_proxy, effective_state, upstream) = mgr.decide_route(&host).await;
-    let target_addr = format_host_port(&host, port);
+    let phys_iface = state.guard.active_physical_iface();
 
     if effective_state == "bypass" {
         let (d_res, init_opt) = if prefetched.is_empty() {
             tokio::join!(
-                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&target_addr)),
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::connect_direct_tcp(&host, port, phys_iface.as_deref())
+                ),
                 read_initial_client_payload(&mut c_r, Duration::from_millis(50))
             )
         } else {
             (
-                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&target_addr)).await,
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::connect_direct_tcp(&host, port, phys_iface.as_deref())
+                )
+                .await,
                 Some(prefetched),
             )
         };
@@ -1593,8 +1615,11 @@ async fn handle_tunnel(
         return;
     }
 
-    let Ok(Ok(d_stream)) =
-        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&target_addr)).await
+    let Ok(Ok(d_stream)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::connect_direct_tcp(&host, port, phys_iface.as_deref()),
+    )
+    .await
     else {
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
         return;
@@ -1758,8 +1783,21 @@ async fn handle_plain_http(
     direct_head.push_str("Connection: close\r\n\r\n");
 
     let (use_proxy, effective_state, upstream) = mgr.decide_route(&host).await;
+    let phys_iface = state.guard.active_physical_iface();
     if effective_state == "bypass" {
-        send_plain_direct(mgr, &host, port, direct_head.as_bytes(), &body, can_buffer, c_r, c_w, true).await;
+        send_plain_direct(
+            mgr,
+            &host,
+            port,
+            direct_head.as_bytes(),
+            &body,
+            can_buffer,
+            c_r,
+            c_w,
+            true,
+            phys_iface.as_deref(),
+        )
+        .await;
         return;
     }
 
@@ -1846,7 +1884,19 @@ async fn handle_plain_http(
         return;
     }
 
-    let ok = send_plain_direct(mgr, &host, port, direct_head.as_bytes(), &body, can_buffer, c_r, c_w, false).await;
+    let ok = send_plain_direct(
+        mgr,
+        &host,
+        port,
+        direct_head.as_bytes(),
+        &body,
+        can_buffer,
+        c_r,
+        c_w,
+        false,
+        phys_iface.as_deref(),
+    )
+    .await;
     if ok && upstream_failed && !upstream_refused && !is_ai_host {
         mgr.record_fallback_direct_success(&host, effective_state, upstream);
     }
@@ -1863,10 +1913,13 @@ async fn send_plain_direct(
     c_r: OwnedReadHalf,
     mut c_w: OwnedWriteHalf,
     is_bypass: bool,
+    physical_iface: Option<&str>,
 ) -> bool {
-    let addr = format_host_port(host, port);
-    let Ok(Ok(d_stream)) =
-        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await
+    let Ok(Ok(d_stream)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::connect_direct_tcp(host, port, physical_iface),
+    )
+    .await
     else {
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
         let _ = c_w

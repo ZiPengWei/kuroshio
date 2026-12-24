@@ -241,7 +241,66 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertLess(proxy_rs_pos, cncidr_rs_pos, "RULE-SET,proxy must precede RULE-SET,cncidr")
 
             self.assertIn("sniffer:\n  enable: true", yaml_txt)
+            self.assertIn("    TLS:\n      ports: [443, 8443]\n      override-destination: true", yaml_txt)
             self.assertIn(f"+.{cfg['domains']['base_domain']}", yaml_txt)
+            skip_pos = yaml_txt.find("  skip-domain:\n")
+            dns_pos = yaml_txt.find("\ndns:\n")
+            self.assertNotEqual(skip_pos, -1, "Missing sniffer skip-domain")
+            self.assertIn(f'    - "+.{cfg["domains"]["base_domain"]}"', yaml_txt[skip_pos:dns_pos])
+            learned_direct_pos = yaml_txt.find("  - RULE-SET,learned-ai-direct,DIRECT")
+            for antiloop_rule in (
+                "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT",
+                "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,verge-mihomo)),DIRECT",
+                "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo)),DIRECT",
+            ):
+                ar_pos = yaml_txt.find(antiloop_rule)
+                self.assertNotEqual(ar_pos, -1, f"Missing TUN anti-loop rule: {antiloop_rule}")
+                self.assertLess(ar_pos, learned_direct_pos, f"{antiloop_rule} must precede learned-ai-direct")
+            tun_hdr_pos = yaml_txt.find("tun:\n")
+            sniffer_pos = yaml_txt.find("\nsniffer:\n")
+            tun_blk = yaml_txt[tun_hdr_pos:sniffer_pos]
+            for ip in (cfg["landing"]["public_ipv4"], cfg["relays"][0]["public_ipv4"]):
+                self.assertIn(f"    - {ip}/32", tun_blk, f"Missing node IP exclude in tun: {ip}")
+                self.assertIn(f"  - IP-CIDR,{ip}/32,DIRECT,no-resolve", yaml_txt, f"Missing node IP DIRECT rule: {ip}")
+            push_pos = yaml_txt.find("  - DOMAIN-SUFFIX,push.apple.com,DIRECT")
+            self.assertNotEqual(push_pos, -1, "Missing push.apple.com direct rule")
+            self.assertLess(push_pos, direct_rs_pos, "push.apple.com rule must precede RULE-SET,direct,DIRECT")
+            for tun_snippet in (
+                "tun:\n  enable: false",
+                "  stack: mixed",
+                "  auto-route: true",
+                "  strict-route: false",
+                "    - any:53",
+                "    - tcp://any:53",
+                "    - 10.0.0.0/8",
+                "    - 192.168.0.0/16",
+                "    - fc00::/7",
+            ):
+                self.assertIn(tun_snippet, yaml_txt, f"Missing TUN snippet: {tun_snippet}")
+            for fip_dom in (
+                "stun.*.*.*",
+                "+.turn.*.*",
+                "+.turns.goog",
+                "stun.l.google.com",
+                "dns.alidns.com",
+                "doh.pub",
+            ):
+                self.assertIn(f'    - "{fip_dom}"', yaml_txt, f"Missing fake-ip-filter entry: {fip_dom}")
+            self.assertIn("  endpoint-independent-nat: true", tun_blk)
+            self.assertIn("  - DOMAIN-SUFFIX,turns.goog,🤖 AI 服务", yaml_txt)
+            self.assertIn("  - DOMAIN,stun.l.google.com,🤖 AI 服务", yaml_txt)
+            client_cfg = json.loads((out / "client/client-config.json").read_text(encoding="utf-8"))
+            self.assertFalse(client_cfg["tun_enable"])
+
+            cfg_tun = normalize_and_validate({**raw, "client": {**raw.get("client", {}), "tun_enable": True}})
+            with tempfile.TemporaryDirectory() as td_tun:
+                out_tun = Path(td_tun)
+                render_all(cfg_tun, out_tun)
+                yaml_tun = (out_tun / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+                cli_tun = json.loads((out_tun / "client/client-config.json").read_text(encoding="utf-8"))
+                self.assertIn("tun:\n  enable: true", yaml_tun)
+                self.assertTrue(cli_tun["tun_enable"])
+
             self.assertIn("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", yaml_txt)
             self.assertIn("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtube.com)),REJECT", yaml_txt)
             self.assertNotIn("AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,telegramcidr))", yaml_txt)
@@ -343,7 +402,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -351,7 +410,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:

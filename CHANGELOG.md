@@ -5,6 +5,66 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.3] - 2026-12-24
+
+### 简体中文
+
+#### ✨ 核心更新
+- **混合智能 TUN 自动分流（Hybrid Smart-TUN）与零自环防护**：
+  - `schema.py` 与 `renderer.py` 新增可选 `client.tun_enable`（默认 `false` 兼容旧部署），渲染生产级 `tun:` 配置（`stack: mixed`、`auto-route: true`、`strict-route: false`、`endpoint-independent-nat: true`、`dns-hijack: [any:53, tcp://any:53]`），并在 `route-exclude-address` 中内置 7 条私网/链路本地 CIDR 与动态收集的全部落地/中转节点 IPv4 `/32`、IPv6 `/128`。
+  - 在 `rules:` 顶部新增 `kuroshio-gatewayd`、`verge-mihomo`、`mihomo` 三条 `AND,((IN-TYPE,TUN),(PROCESS-NAME,...)),DIRECT` 防自环规则及全部节点 `IP-CIDR` / `IP-CIDR6` 直连规则，彻底杜绝 Hysteria2 UDP 跳跃端口自环。
+  - 新增 WebRTC/TURN 零 CF 专属路由（`turns.goog`、`stun.l.google.com` -> `🤖 AI 服务`）；`apple_direct_suffixes` 补充 `push.apple.com`；`TLS` 嗅探开启 `override-destination: true`（`skip-domain` 补充 `+.{base_domain}`）；`fake-ip-filter` 补充 `+.turns.goog`、`stun.l.google.com`、`stun.*.*.*`、`turn.*.*`、`dns.alidns.com`、`doh.pub`、`dns.google`、`cloudflare-dns.com`。
+- **Rust 本地网关引擎（`kuroshio-gatewayd`）混合 TUN 与物理网卡直连升级**：
+  - 新增持久化 TUN 偏好（`tun-mode.json`）及 `POST /__kuroshio_gateway/action/toggle-tun`、`tun-on`、`tun-off` 接口；订阅热重载与动态切换自动合并保留模板节点 IP 与 `proxies:` 中的实时 CF 优选 IP 排除列表；60 秒看门狗与切网自愈自动对齐 TUN 状态并忽略 `utun*` 虚拟网卡。
+  - 新增 macOS `IP_BOUND_IF` / `IPV6_BOUND_IF` 物理网卡直连绑定（`connect_direct_tcp`），让国内直连与 CF 种子探测直接走物理网卡、免经 `utun` 二次转发；大流量自动学习白名单补充 `turns.goog` 与 `googleapis.com`；`mihomo.rs` 新增实时 `tun_active_connections` 统计。
+- **macOS 原生菜单栏 App（`Kuroshio Gateway.app`）升级**：
+  - 菜单栏图标升级为白底圆角徽章 + 深海黑潮蓝海浪（`.original` 原色渲染，深浅色菜单栏均清晰锐利）；
+  - 新增「开启混合 TUN / 关闭混合 TUN」一键切换与「代理对齐」入口，策略组标题旁实时展示 TUN 连接数，且仅在实际状态与偏好不一致时告警。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Hybrid Smart-TUN Auto-Routing & Zero Self-Loop Protection**:
+  - Added optional `client.tun_enable` (defaults to `false`) in `schema.py` and `renderer.py` rendering a production `tun:` block (`stack: mixed`, `auto-route: true`, `strict-route: false`, `endpoint-independent-nat: true`, `dns-hijack: [any:53, tcp://any:53]`) with `route-exclude-address` combining 7 private/link-local CIDRs and dynamically collected landing/relay IPv4 `/32` and IPv6 `/128` entries.
+  - Added top-level `AND,((IN-TYPE,TUN),(PROCESS-NAME,...)),DIRECT` anti-loop rules for `kuroshio-gatewayd`, `verge-mihomo`, and `mihomo` plus direct `IP-CIDR`/`IP-CIDR6` rules for all cluster node IPs to eliminate Hysteria2 UDP port-hopping loops.
+  - Added zero-CF routing for WebRTC/TURN (`turns.goog`, `stun.l.google.com` -> `🤖 AI 服务`), added `push.apple.com` to `apple_direct_suffixes`, enabled `override-destination: true` for `TLS` sniffing (skipping `+.{base_domain}`), and extended `fake-ip-filter` with `+.turns.goog`, `stun.l.google.com`, `stun.*.*.*`, `turn.*.*`, `dns.alidns.com`, `doh.pub`, `dns.google`, and `cloudflare-dns.com`.
+- **Rust Local Gateway (`kuroshio-gatewayd`) Hybrid TUN & Physical Interface Binding**:
+  - Added persisted TUN preference (`tun-mode.json`) and `POST /__kuroshio_gateway/action/toggle-tun`, `tun-on`, and `tun-off` endpoints; subscription reloads and dynamic toggles preserve node CIDRs and live `proxies:` CF preferred IPs; the 60s watchdog and network-switch healer keep TUN aligned while ignoring `utun*` interfaces.
+  - Added macOS `IP_BOUND_IF` / `IPV6_BOUND_IF` binding (`connect_direct_tcp`) so direct outbound connections and CF seed probes bypass `utun` entirely; added `turns.goog` and `googleapis.com` to `BULK_SKIP_HOST_SUFFIXES`; added live `tun_active_connections` reporting in `mihomo.rs`.
+- **Native macOS Menu Bar App (`Kuroshio Gateway.app`)**:
+  - Upgraded the menu bar icon to a white rounded badge with deep Kuroshio navy waves (`.original` rendering, crisp on both light and dark menu bars).
+  - Added one-click Hybrid TUN toggle, a compact proxy-alignment trigger, live TUN connection counts beside the policy group header, and mismatch-only warning badges.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.2] - 2026-12-23
 
 ### 简体中文

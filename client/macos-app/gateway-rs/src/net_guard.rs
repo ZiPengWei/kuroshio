@@ -16,7 +16,6 @@ use rustls_pki_types::ServerName;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_rustls::TlsConnector;
@@ -39,6 +38,8 @@ static LAST_SMART_PORT: AtomicU16 = AtomicU16::new(7898);
 
 const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
     "google.com",
+    "googleapis.com",
+    "turns.goog",
     "gstatic.com",
     "googleusercontent.com",
     "github.com",
@@ -145,8 +146,165 @@ const PROTECTED_STREAM_GROUPS: &[&str] = &[
     "🛡️ AI 中转直出容灾",
 ];
 
+const TUN_ROUTE_EXCLUDE_CIDRS: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
 fn state_dir() -> PathBuf {
     expand_home("~/.local/state/kuroshio-net-guard")
+}
+
+fn tun_mode_state_path() -> PathBuf {
+    state_dir().join("tun-mode.json")
+}
+
+fn load_persisted_tun_mode() -> Option<bool> {
+    let txt = fs::read_to_string(tun_mode_state_path()).ok()?;
+    let v = serde_json::from_str::<Value>(&txt).ok()?;
+    v.get("enabled").and_then(|b| b.as_bool())
+}
+
+fn save_persisted_tun_mode(enabled: bool) {
+    let payload = json!({ "enabled": enabled });
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) {
+        bytes.push(b'\n');
+        let _ = atomic_write_bytes(&tun_mode_state_path(), &bytes, 0o600);
+    }
+}
+
+fn extract_extra_tun_excludes(yaml: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |item: String| {
+        if !item.is_empty() && !out.iter().any(|x| x == &item) {
+            out.push(item);
+        }
+    };
+    for &cidr in TUN_ROUTE_EXCLUDE_CIDRS {
+        push_unique(cidr.to_string());
+    }
+
+    // 1. Preserve existing valid CIDRs/IPs under tun.route-exclude-address
+    let re_tun_block = Regex::new(r"(?m)^tun:[ \t]*(?:\n(?:[ \t]+[^\n]*|[ \t]*))*").unwrap();
+    if let Some(m) = re_tun_block.find(yaml) {
+        let mut in_exclude = false;
+        for ln in m.as_str().lines() {
+            let trimmed = ln.trim();
+            if trimmed.starts_with("route-exclude-address:") {
+                in_exclude = true;
+                continue;
+            }
+            if in_exclude {
+                if let Some(rest) = trimmed.strip_prefix('-') {
+                    let val = rest
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_string();
+                    let ip_part = val.split('/').next().unwrap_or("");
+                    if ip_part.parse::<IpAddr>().is_ok() {
+                        push_unique(val);
+                    }
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    in_exclude = false;
+                }
+            }
+        }
+    }
+
+    // 2. Include literal IPv4/IPv6 servers from proxies: (covers dynamic CF preferred IPs)
+    if let Some(p_idx) = yaml.find("\nproxies:\n").or_else(|| yaml.starts_with("proxies:\n").then_some(0)) {
+        let after = &yaml[p_idx..];
+        let end = after[1..]
+            .find("\nproxy-groups:")
+            .or_else(|| after[1..].find("\nrule-providers:"))
+            .or_else(|| after[1..].find("\nrules:"))
+            .map(|i| i + 1)
+            .unwrap_or(after.len());
+        let proxies_sec = &after[..end];
+        let re_srv = Regex::new(r#"(?m)\bserver:\s*['"]?([^'",\s\}\]]+)"#).unwrap();
+        for cap in re_srv.captures_iter(proxies_sec) {
+            let host = cap[1].trim();
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                push_unique(format!("{}/32", ip));
+            } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                push_unique(format!("{}/128", ip));
+            }
+        }
+    }
+
+    out
+}
+
+fn render_tun_yaml_block(enable: bool, excludes: &[String]) -> String {
+    let en = if enable { "true" } else { "false" };
+    let mut out = format!(
+        "tun:\n  enable: {}\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: false\n  endpoint-independent-nat: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n  route-exclude-address:\n",
+        en
+    );
+    for cidr in excludes {
+        out.push_str(&format!("    - {}\n", cidr));
+    }
+    out
+}
+
+fn replace_or_insert_tun_block(yaml: &str, enable: bool) -> String {
+    let excludes = extract_extra_tun_excludes(yaml);
+    let block = render_tun_yaml_block(enable, &excludes);
+    let re_tun_block = Regex::new(r"(?m)^tun:[ \t]*(?:\n(?:[ \t]+[^\n]*|[ \t]*))*\n?").unwrap();
+    if re_tun_block.is_match(yaml) {
+        re_tun_block.replace(yaml, NoExpand(&block)).into_owned()
+    } else {
+        format!("{}{}", block, yaml)
+    }
+}
+
+fn tun_patch_payload(enable: bool, excludes: &[String]) -> Value {
+    if enable {
+        json!({
+            "tun": {
+                "enable": true,
+                "stack": "mixed",
+                "auto-route": true,
+                "auto-detect-interface": true,
+                "strict-route": false,
+                "endpoint-independent-nat": true,
+                "dns-hijack": ["any:53", "tcp://any:53"],
+                "route-exclude-address": excludes,
+            }
+        })
+    } else {
+        json!({ "tun": { "enable": false } })
+    }
+}
+
+fn ensure_tun_antiloop_rule(yaml: &str) -> String {
+    let required = [
+        ("kuroshio-gatewayd", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT"),
+        ("verge-mihomo", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,verge-mihomo)),DIRECT"),
+        ("mihomo", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo)),DIRECT"),
+    ];
+    let mut missing: Vec<&str> = Vec::new();
+    for (proc_name, rule_line) in required {
+        let exact = format!("PROCESS-NAME,{}", proc_name);
+        if !yaml.contains(&exact) {
+            missing.push(rule_line);
+        }
+    }
+    if missing.is_empty() {
+        return yaml.to_string();
+    }
+    let re_rules = Regex::new(r"(?m)^rules:[ \t]*\n").unwrap();
+    if re_rules.is_match(yaml) {
+        let rep = format!("rules:\n{}\n", missing.join("\n"));
+        re_rules.replace(yaml, NoExpand(&rep)).into_owned()
+    } else {
+        yaml.to_string()
+    }
 }
 
 fn isp_state_path() -> PathBuf {
@@ -201,6 +359,7 @@ struct GuardInner {
     env_exported: bool,
     gemini_zero_tun_ok: bool,
     claude_accel_ok: bool,
+    tun_desired: bool,
     last_isp: String,
     last_relay_mode: String,
     last_slots: Vec<String>,
@@ -253,6 +412,7 @@ impl NetGuardState {
                 env_exported: false,
                 gemini_zero_tun_ok: check_gemini_prefs_ok(),
                 claude_accel_ok: check_claude_accel_ok(7899),
+                tun_desired: load_persisted_tun_mode().unwrap_or(false),
                 last_isp,
                 last_relay_mode,
                 last_slots,
@@ -296,6 +456,19 @@ impl NetGuardState {
         })
     }
 
+    pub fn active_physical_iface(&self) -> Option<String> {
+        let iface = self.inner.lock().last_net.iface.clone();
+        if !iface.is_empty()
+            && !iface.starts_with("utun")
+            && !iface.starts_with("lo")
+            && !iface.starts_with("bridge")
+        {
+            Some(iface)
+        } else {
+            None
+        }
+    }
+
     pub fn status_json(&self) -> Value {
         let port = self.accel_port.load(Ordering::Relaxed);
         let g_ok = check_gemini_prefs_ok();
@@ -308,6 +481,7 @@ impl NetGuardState {
             "gemini_installed": Path::new(GEMINI_APP_BUNDLE).exists(),
             "gemini_zero_tun_ok": g.gemini_zero_tun_ok,
             "claude_accel_ok": g.claude_accel_ok,
+            "tun_desired": g.tun_desired,
             "sync_in_progress": self.sync_in_progress.load(Ordering::Relaxed),
             "last_isp": g.last_isp,
             "last_relay_mode": g.last_relay_mode,
@@ -1033,7 +1207,12 @@ pub async fn query_network_state() -> NetworkState {
             kv.insert(c[1].to_string(), c[2].to_string());
         }
     }
-    let iface = kv.get("PrimaryInterface").cloned().unwrap_or_default();
+    let raw_iface = kv.get("PrimaryInterface").cloned().unwrap_or_default();
+    let iface = if raw_iface.starts_with("utun") {
+        String::new()
+    } else {
+        raw_iface
+    };
     let service = kv.get("PrimaryService").cloned().unwrap_or_default();
     let router = kv.get("Router").cloned().unwrap_or_default();
     if iface.is_empty() {
@@ -1130,7 +1309,12 @@ async fn probe_mihomo_groups(log: Arc<LogHub>, landing_host: String, verbose: bo
 }
 
 pub async fn heal_after_switch(state: &Arc<AppState>, reason: &str, ns: NetworkState) {
-    state.guard.inner.lock().last_net = ns.clone();
+    {
+        let mut g = state.guard.inner.lock();
+        if !ns.iface.is_empty() && !ns.iface.starts_with("utun") {
+            g.last_net = ns.clone();
+        }
+    }
     state.log.info(
         "net_guard",
         format!(
@@ -1149,6 +1333,8 @@ pub async fn heal_after_switch(state: &Arc<AppState>, reason: &str, ns: NetworkS
     if state.cfg.no_gui_env {
         return;
     }
+
+    ensure_tun_mode_aligned(state).await;
 
     let mut before_cnt = 0usize;
     let (st_get, body) = mihomo_request("GET", "/connections", None, 3.0).await;
@@ -1194,6 +1380,108 @@ pub async fn heal_after_switch(state: &Arc<AppState>, reason: &str, ns: NetworkS
     });
 }
 
+pub async fn set_tun_mode(state: &Arc<AppState>, enable: bool) -> Value {
+    {
+        let mut g = state.guard.inner.lock();
+        g.tun_desired = enable;
+    }
+    if !state.cfg.no_gui_env {
+        save_persisted_tun_mode(enable);
+    }
+
+    if state.cfg.no_gui_env {
+        return json!({
+            "ok": true,
+            "tun_enable": enable,
+            "tun_desired": enable,
+            "message": if enable { "已在隔离模式记录开启混合 TUN 偏好" } else { "已在隔离模式记录关闭混合 TUN 偏好" },
+        });
+    }
+
+    let rt_path = clash_verge_runtime_yaml();
+    let cur_rt_opt = fs::read_to_string(&rt_path).ok();
+    let excludes = cur_rt_opt
+        .as_deref()
+        .map(extract_extra_tun_excludes)
+        .unwrap_or_else(|| TUN_ROUTE_EXCLUDE_CIDRS.iter().map(|s| (*s).to_string()).collect());
+
+    let (ps, patch_body) = mihomo_request("PATCH", "/configs", Some(&tun_patch_payload(enable, &excludes)), 6.0).await;
+    let patch_ok = (200..300).contains(&ps);
+    state.log.info(
+        "net_guard",
+        format!(
+            "set_tun_mode(enable={}): PATCH /configs HTTP {} (excludes={}){}",
+            enable,
+            ps,
+            excludes.len(),
+            if patch_ok { String::new() } else { format!(" {}", patch_body.chars().take(120).collect::<String>()) }
+        ),
+    );
+
+    if let Some(cur_rt) = cur_rt_opt {
+        let mut updated = replace_or_insert_tun_block(&cur_rt, enable);
+        if enable {
+            updated = ensure_tun_antiloop_rule(&updated);
+        }
+        if updated != cur_rt {
+            if let Err(e) = atomic_write_bytes(&rt_path, updated.as_bytes(), 0o644) {
+                state.log.warn("net_guard", format!("Failed updating runtime YAML tun block: {}", e));
+            }
+        }
+    }
+
+    let (st, body) = mihomo_request("GET", "/configs", None, 3.0).await;
+    let actual_tun = if st == 200 {
+        serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let ok = patch_ok && actual_tun == enable;
+    let message = if ok {
+        if enable {
+            "混合 TUN 已开启（私网与 kuroshio-gatewayd 直连豁免）"
+        } else {
+            "已切换为免 TUN 模式"
+        }
+    } else if !patch_ok {
+        if enable {
+            "开启混合 TUN 失败：请确认 Clash Verge 服务模式已启用且具备管理员权限"
+        } else {
+            "关闭混合 TUN 失败，请检查 Mihomo 服务状态"
+        }
+    } else if enable {
+        "已提交开启请求，但 Mihomo TUN 未实际激活（请检查服务模式/日志）"
+    } else {
+        "已提交关闭请求，但 Mihomo TUN 仍处于开启状态"
+    };
+
+    json!({
+        "ok": ok,
+        "tun_enable": actual_tun,
+        "tun_desired": enable,
+        "message": message,
+    })
+}
+
+pub async fn toggle_tun_mode(state: &Arc<AppState>) -> Value {
+    let cur = {
+        let (st, body) = mihomo_request("GET", "/configs", None, 2.5).await;
+        if st == 200 {
+            serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|b| b.as_bool()))
+                .unwrap_or_else(|| state.guard.inner.lock().tun_desired)
+        } else {
+            state.guard.inner.lock().tun_desired
+        }
+    };
+    set_tun_mode(state, !cur).await
+}
+
 pub async fn fix_zero_tun_now(state: &Arc<AppState>) -> Value {
     let env_ok = export_gui_proxy_env(state).await;
     let gemini_ok = if state.cfg.no_gui_env {
@@ -1201,29 +1489,20 @@ pub async fn fix_zero_tun_now(state: &Arc<AppState>) -> Value {
     } else {
         ensure_gemini_app_zero_tun_prefs(&state.log)
     };
+    let desired_tun = state.guard.inner.lock().tun_desired;
 
-    let mut tun_disabled = true;
+    let mut tun_aligned = true;
     let (st, body) = mihomo_request("GET", "/configs", None, 3.0).await;
     if st == 200 {
         let cur_tun = serde_json::from_str::<Value>(&body)
             .ok()
             .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|b| b.as_bool()))
             .unwrap_or(false);
-        if cur_tun && !state.cfg.no_gui_env {
-            let (ps, _) = mihomo_request(
-                "PATCH",
-                "/configs",
-                Some(&json!({"tun": {"enable": false}})),
-                4.0,
-            )
-            .await;
-            tun_disabled = (200..300).contains(&ps);
-            state.log.info(
-                "net_guard",
-                format!("fix-zero-tun: patched Mihomo tun.enable=false (HTTP {})", ps),
-            );
-        } else if cur_tun {
-            tun_disabled = false;
+        if cur_tun != desired_tun && !state.cfg.no_gui_env {
+            let res = set_tun_mode(state, desired_tun).await;
+            tun_aligned = res.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+        } else if cur_tun != desired_tun {
+            tun_aligned = false;
         }
     }
 
@@ -1242,9 +1521,13 @@ pub async fn fix_zero_tun_now(state: &Arc<AppState>) -> Value {
         hedge_open = is_tcp_port_open("127.0.0.1", hedge_port, 250).await;
     }
 
-    let ok = env_ok && gemini_ok && tun_disabled;
+    let ok = env_ok && gemini_ok && tun_aligned;
     let msg = if ok {
-        "免 TUN 环境、Gemini 代理与 Mihomo 已对齐"
+        if desired_tun {
+            "代理环境、Gemini 代理与混合 TUN 已对齐"
+        } else {
+            "免 TUN 环境、Gemini 代理与 Mihomo 已对齐"
+        }
     } else {
         "部分修复项未通过，请查看日志"
     };
@@ -1253,7 +1536,9 @@ pub async fn fix_zero_tun_now(state: &Arc<AppState>) -> Value {
         "message": msg,
         "env_ok": env_ok,
         "gemini_ok": gemini_ok,
-        "tun_disabled": tun_disabled,
+        "tun_desired": desired_tun,
+        "tun_aligned": tun_aligned,
+        "tun_disabled": !desired_tun && tun_aligned,
         "hedge_open": hedge_open,
     })
 }
@@ -1591,6 +1876,7 @@ async fn merge_and_reload_subscription(
     profile_path: Option<&Path>,
     smart_port: u16,
     hedge_port: u16,
+    desired_tun: bool,
     landing_host: &str,
     log: &Arc<LogHub>,
 ) -> bool {
@@ -1640,14 +1926,8 @@ async fn merge_and_reload_subscription(
         merged = format!("unified-delay: true\n{}", merged);
     }
 
-    let re_tun_hdr = Regex::new(r"(?m)^tun:").unwrap();
-    if re_tun_hdr.is_match(&merged) {
-        let re_tun_en =
-            Regex::new(r"(?ms)(^tun:\n(?:[ \t]+[^\n]+\n)*?[ \t]+enable:\s*)true\b").unwrap();
-        merged = re_tun_en.replace_all(&merged, "${1}false").into_owned();
-    } else {
-        merged = format!("tun:\n  enable: false\n{}", merged);
-    }
+    merged = replace_or_insert_tun_block(&merged, desired_tun);
+    merged = ensure_tun_antiloop_rule(&merged);
 
     if !merged.contains("external-controller-unix:") {
         merged = format!("external-controller-unix: {}\n{}", sock_path.display(), merged);
@@ -1735,11 +2015,12 @@ async fn probe_single_cf_ip(
     host: String,
     probe_path: String,
     tls_cfg: Arc<rustls::ClientConfig>,
+    physical_iface: Option<String>,
 ) -> Option<(String, f64)> {
     let t0 = Instant::now();
     let tcp = tokio::time::timeout(
         Duration::from_millis(2200),
-        TcpStream::connect((ip.as_str(), 443)),
+        crate::connect_direct_tcp(&ip, 443, physical_iface.as_deref()),
     )
     .await
     .ok()?
@@ -1816,15 +2097,17 @@ async fn probe_and_report_cf_telemetry(state: &Arc<AppState>, isp: &str, sub_url
     }
 
     let sem = Arc::new(Semaphore::new(10));
+    let phys_iface = state.guard.active_physical_iface();
     let mut handles = Vec::new();
     for ip in seeds {
         let sem_c = Arc::clone(&sem);
         let eh = edge_host.to_string();
         let pp = probe_path.clone();
         let tls = Arc::clone(&state.guard.tls_http1);
+        let iface_c = phys_iface.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem_c.acquire().await.ok()?;
-            probe_single_cf_ip(ip, eh, pp, tls).await
+            probe_single_cf_ip(ip, eh, pp, tls, iface_c).await
         }));
     }
     let mut results: Vec<(String, f64)> = Vec::new();
@@ -2060,11 +2343,13 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         || content_changed
         || matches!(reason, "manual-cli" | "heal-hedge-listener" | "app-action-sync")
     {
+        let desired_tun = state.guard.inner.lock().tun_desired;
         merge_and_reload_subscription(
             &sub_txt,
             profile_path.as_deref(),
             state.cfg.smart_port,
             state.cfg.client.hedged_escape_port,
+            desired_tun,
             &state.cfg.client.landing_host,
             &state.log,
         )
@@ -2126,6 +2411,31 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
     true
 }
 
+pub async fn ensure_tun_mode_aligned(state: &Arc<AppState>) {
+    if state.cfg.no_gui_env {
+        return;
+    }
+    let desired = state.guard.inner.lock().tun_desired;
+    if !desired {
+        return;
+    }
+    let (st, body) = mihomo_request("GET", "/configs", None, 2.5).await;
+    if st != 200 {
+        return;
+    }
+    let cur_tun = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    if !cur_tun {
+        state.log.info(
+            "net_guard",
+            "Watchdog detected tun.enable=false while tun_desired=true; restoring Hybrid TUN",
+        );
+        let _ = set_tun_mode(state, true).await;
+    }
+}
+
 async fn ensure_hedge_listener_alive(state: &Arc<AppState>) {
     let port = state.cfg.client.hedged_escape_port;
     if port == 0 || is_tcp_port_open("127.0.0.1", port, 200).await {
@@ -2155,6 +2465,12 @@ pub async fn run(state: Arc<AppState>) {
     let mut last_state = query_network_state().await;
     state.guard.inner.lock().last_net = last_state.clone();
 
+    let desired_tun = load_persisted_tun_mode().unwrap_or(state.cfg.client.tun_enable);
+    {
+        let mut g = state.guard.inner.lock();
+        g.tun_desired = desired_tun;
+    }
+
     if state.cfg.no_gui_env {
         state.log.info(
             "net_guard",
@@ -2170,9 +2486,28 @@ pub async fn run(state: Arc<AppState>) {
         return;
     }
 
-    state
-        .log
-        .info("net_guard", "started (zero-TUN event-driven mode)");
+    state.log.info(
+        "net_guard",
+        format!(
+            "started (hybrid event-driven mode, tun_desired={})",
+            desired_tun
+        ),
+    );
+
+    if desired_tun {
+        let (st, body) = mihomo_request("GET", "/configs", None, 2.5).await;
+        let cur_tun = if st == 200 {
+            serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|b| b.as_bool()))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !cur_tun {
+            let _ = set_tun_mode(&state, true).await;
+        }
+    }
 
     // 5s startup ISP sync
     {
@@ -2205,6 +2540,7 @@ pub async fn run(state: Arc<AppState>) {
                     }
                     _ = ticker.tick() => {
                         ensure_macos_system_proxy(&st).await;
+                        ensure_tun_mode_aligned(&st).await;
                         ensure_hedge_listener_alive(&st).await;
                         ensure_gemini_app_zero_tun_prefs(&st.log);
                         if last_isp_sync.elapsed() >= PERIODIC_ISP_SYNC_SEC {
@@ -2339,7 +2675,7 @@ pub async fn run(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_bulk_host;
+    use super::{replace_or_insert_tun_block, should_skip_bulk_host};
 
     #[test]
     fn bulk_skip_protects_github_play_and_apple_cdns() {
@@ -2349,9 +2685,39 @@ mod tests {
             "edgedl.me.gvt1.com",
             "is1-ssl.mzstatic.com",
             "updates.cdn-apple.com",
+            "rt.turns.goog",
+            "daily-cloudcode-pa.googleapis.com",
         ] {
             assert!(should_skip_bulk_host(host, ""), "expected skip for {}", host);
         }
         assert!(!should_skip_bulk_host("downloads.example.org", ""));
+    }
+
+    #[test]
+    fn replace_or_insert_tun_block_avoids_duplicate_keys() {
+        let no_tun = "mixed-port: 7897\nmode: rule\n";
+        let with_on = replace_or_insert_tun_block(no_tun, true);
+        assert_eq!(with_on.matches("\ntun:").count() + usize::from(with_on.starts_with("tun:")), 1);
+        assert!(with_on.contains("  enable: true\n"));
+        assert!(with_on.contains("  stack: mixed\n"));
+        assert!(with_on.contains("  endpoint-independent-nat: true\n"));
+        assert!(with_on.contains("    - 10.0.0.0/8\n"));
+
+        let simple_off = "tun:\n  enable: false\nmixed-port: 7897\n";
+        let switched_on = replace_or_insert_tun_block(simple_off, true);
+        assert_eq!(switched_on.matches("tun:").count(), 1);
+        assert!(switched_on.contains("  enable: true\n"));
+        assert!(switched_on.contains("mixed-port: 7897\n"));
+
+        let multi_on = "mixed-port: 7897\ntun:\n  enable: true\n  stack: gvisor\n  route-exclude-address:\n    - 10.0.0.0/8\n    - 198.51.100.10/32\n    - 2001:db8::10/128\nproxies:\n  - { name: cf1, type: vless, server: 172.64.229.88, port: 443 }\n  - { name: relay1, type: vless, server: 198.51.100.10, port: 443 }\nproxy-groups:\n  - name: auto\nmode: rule\n";
+        let switched_off = replace_or_insert_tun_block(multi_on, false);
+        assert_eq!(switched_off.matches("\ntun:").count(), 1);
+        assert!(switched_off.contains("  enable: false\n"));
+        assert!(switched_off.contains("  stack: mixed\n"));
+        assert!(switched_off.contains("    - 198.51.100.10/32\n"));
+        assert!(switched_off.contains("    - 2001:db8::10/128\n"));
+        assert!(switched_off.contains("    - 172.64.229.88/32\nproxies:\n"), "got:\n{}", switched_off);
+        assert_eq!(switched_off.matches("    - 198.51.100.10/32").count(), 1);
+        assert!(switched_off.contains("mode: rule\n"));
     }
 }

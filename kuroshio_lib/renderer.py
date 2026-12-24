@@ -1152,6 +1152,25 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "rules:",
         f"  - DOMAIN-SUFFIX,{dom['base_domain']},DIRECT",
     ]
+    node_v4_ips = list(dict.fromkeys(
+        str(n.get("public_ipv4") or "").strip()
+        for n in [cfg["landing"]] + list(cfg.get("relays") or [])
+        if str(n.get("public_ipv4") or "").strip()
+    ))
+    node_v6_ips = list(dict.fromkeys(
+        str(n.get("public_ipv6") or "").strip()
+        for n in [cfg["landing"]] + list(cfg.get("relays") or [])
+        if str(n.get("public_ipv6") or "").strip()
+    ))
+    rules_lines.extend([
+        "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT",
+        "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,verge-mihomo)),DIRECT",
+        "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo)),DIRECT",
+    ])
+    for ip in node_v4_ips:
+        rules_lines.append(f"  - IP-CIDR,{ip}/32,DIRECT,no-resolve")
+    for ip in node_v6_ips:
+        rules_lines.append(f"  - IP-CIDR6,{ip}/128,DIRECT,no-resolve")
     for d in routing.get("direct_bypass_domains") or []:
         rules_lines.append(f"  - DOMAIN-SUFFIX,{d},DIRECT")
     rules_lines.extend([
@@ -1283,6 +1302,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - DOMAIN-SUFFIX,claude.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务",
+        "  - DOMAIN-SUFFIX,turns.goog,🤖 AI 服务",
+        "  - DOMAIN,stun.l.google.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,gemini.google.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务",
@@ -1325,6 +1346,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
         rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🚀 节点选择")
     apple_direct_suffixes = (
+        "push.apple.com",
         "itunes.apple.com",
         "apps.apple.com",
         "mzstatic.com",
@@ -1361,9 +1383,25 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     listen: 127.0.0.1
     proxy: "🛡️ AI 异构逃生专组"
 """
+    tun_enable = bool((cfg.get("client") or {}).get("tun_enable", False))
+    tun_enable_yaml = "true" if tun_enable else "false"
+    tun_excludes = list(dict.fromkeys(
+        [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ]
+        + [f"{ip}/32" for ip in node_v4_ips]
+        + [f"{ip}/128" for ip in node_v6_ips]
+    ))
+    tun_excludes_yaml = "\n".join(f"    - {cidr}" for cidr in tun_excludes)
     bypass_plus = [f"+.{d.lstrip('.')}" for d in (routing.get("direct_bypass_domains") or []) if d]
     lan_plus = [f"+.{s.lstrip('.')}" for s in (routing.get("extra_lan_suffixes") or []) if s]
-    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com"] + bypass_plus))
+    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com", f"+.{dom['base_domain']}"] + bypass_plus))
     fake_ip_filters = list(dict.fromkeys(
         ["+.lan", "+.local", "time.*.com", "ntp.*.com", f"+.{dom['base_domain']}"]
         + bypass_plus
@@ -1376,6 +1414,17 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "+.stun.*.*",
             "+.stun.*.*.*",
             "stun.*.*",
+            "stun.*.*.*",
+            "turn.*.*",
+            "turn.*.*.*",
+            "+.turn.*.*",
+            "+.turn.*.*.*",
+            "+.turns.goog",
+            "stun.l.google.com",
+            "dns.alidns.com",
+            "doh.pub",
+            "dns.google",
+            "cloudflare-dns.com",
             "localhost.ptlogin2.qq.com",
         ]
     ))
@@ -1407,6 +1456,18 @@ keep-alive-interval: 10
 geodata-loader: memconservative
 quic-go-disable-ecn: true
 quic-go-disable-gso: true
+tun:
+  enable: {tun_enable_yaml}
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: false
+  endpoint-independent-nat: true
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+  route-exclude-address:
+{tun_excludes_yaml}
 {listeners_block}
 sniffer:
   enable: true
@@ -1418,6 +1479,7 @@ sniffer:
       override-destination: true
     TLS:
       ports: [443, 8443]
+      override-destination: true
     QUIC:
       ports: [443, 8443]
   skip-domain:
@@ -1851,6 +1913,7 @@ def render_client_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "ai_accel_port": cli["ai_accel_port"],
         "hedged_escape_port": cli["hedged_escape_port"],
         "hedge_delay_sec": cli["hedge_delay_sec"],
+        "tun_enable": bool(cli.get("tun_enable", False)),
         "upstream_ports": cli["upstream_ports"],
         "extra_no_proxy": cli["extra_no_proxy"],
         "route_aliases": dict(cli.get("route_aliases") or {

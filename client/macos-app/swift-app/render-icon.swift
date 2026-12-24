@@ -268,9 +268,49 @@ func renderStatusBarPng(px: Int) -> Data? {
     ctx.interpolationQuality = .high
     ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
 
+    let badgeInset = max(0.75, size * 0.06)
+    let strokeW = max(0.6, size * 0.028)
+    let badgeRect = CGRect(x: badgeInset, y: badgeInset, width: size - badgeInset * 2, height: size - badgeInset * 2)
+    let badgeRadius = badgeRect.width * 0.25
+    let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: badgeRadius, cornerHeight: badgeRadius, transform: nil)
+    ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+    ctx.addPath(badgePath)
+    ctx.fillPath()
+    ctx.setStrokeColor(CGColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.18))
+    ctx.setLineWidth(strokeW)
+    ctx.addPath(badgePath)
+    ctx.strokePath()
+
     if let (maskImg, fromRect) = cachedWaveMask512 {
+        let waveInset = badgeRect.width * 0.12
+        let waveRect = badgeRect.insetBy(dx: waveInset, dy: waveInset)
+        ctx.saveGState()
+        ctx.addPath(badgePath)
+        ctx.clip()
+
+        guard let tmpRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: px * 4,
+            bitsPerPixel: 32
+        ), let tmpGctx = NSGraphicsContext(bitmapImageRep: tmpRep) else {
+            ctx.restoreGState()
+            NSGraphicsContext.restoreGraphicsState()
+            return nil
+        }
+        tmpRep.size = NSSize(width: size, height: size)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = tmpGctx
+        tmpGctx.imageInterpolation = .high
+        tmpGctx.cgContext.clear(CGRect(x: 0, y: 0, width: size, height: size))
         maskImg.draw(
-            in: NSRect(x: 0, y: 0, width: size, height: size),
+            in: waveRect,
             from: fromRect,
             operation: .sourceOver,
             fraction: 1.0,
@@ -279,32 +319,45 @@ func renderStatusBarPng(px: Int) -> Data? {
         )
         NSGraphicsContext.restoreGraphicsState()
 
-        if let ptr = outRep.bitmapData {
-            let bpr = outRep.bytesPerRow
+        // Tint wave in deep Kuroshio navy (#0A2A52) with proper premultiplied RGBA
+        if let ptr = tmpRep.bitmapData {
+            let bpr = tmpRep.bytesPerRow
             for y in 0..<px {
                 let row = y * bpr
                 for x in 0..<px {
                     let o = row + x * 4
                     let rawA = Int(ptr[o + 3])
-                    let boosted = min(255, max(0, Int(Double(rawA - 26) * 1.48)))
-                    ptr[o] = 0
-                    ptr[o + 1] = 0
-                    ptr[o + 2] = 0
+                    let boosted = min(255, max(0, Int(Double(rawA - 28) * 1.65)))
+                    ptr[o] = UInt8((10 * boosted) / 255)
+                    ptr[o + 1] = UInt8((42 * boosted) / 255)
+                    ptr[o + 2] = UInt8((82 * boosted) / 255)
                     ptr[o + 3] = UInt8(boosted)
                 }
             }
         }
+        let tintedImg = NSImage(size: NSSize(width: size, height: size))
+        tintedImg.addRepresentation(tmpRep)
+        tintedImg.draw(
+            in: NSRect(x: 0, y: 0, width: size, height: size),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0,
+            respectFlipped: false,
+            hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
+        )
+        ctx.restoreGState()
+        NSGraphicsContext.restoreGraphicsState()
         return outRep.representation(using: .png, properties: [:])
     }
 
-    // Fallback monochrome wave-crest stencil when logo.png is unavailable
-    ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+    // Fallback navy wave-crest stencil on white rounded badge when logo.png is unavailable
+    ctx.setStrokeColor(CGColor(red: 10.0 / 255.0, green: 42.0 / 255.0, blue: 82.0 / 255.0, alpha: 1))
     ctx.setLineCap(.round)
-    ctx.setLineWidth(size * 0.14)
-    ctx.addArc(center: CGPoint(x: size * 0.50, y: size * 0.46), radius: size * 0.34, startAngle: 0.25, endAngle: 2.85, clockwise: false)
+    ctx.setLineWidth(size * 0.12)
+    ctx.addArc(center: CGPoint(x: size * 0.50, y: size * 0.46), radius: size * 0.27, startAngle: 0.25, endAngle: 2.85, clockwise: false)
     ctx.strokePath()
-    ctx.setLineWidth(size * 0.11)
-    ctx.addArc(center: CGPoint(x: size * 0.48, y: size * 0.26), radius: size * 0.30, startAngle: 0.35, endAngle: 2.55, clockwise: false)
+    ctx.setLineWidth(size * 0.095)
+    ctx.addArc(center: CGPoint(x: size * 0.48, y: size * 0.29), radius: size * 0.23, startAngle: 0.35, endAngle: 2.55, clockwise: false)
     ctx.strokePath()
     NSGraphicsContext.restoreGraphicsState()
     return outRep.representation(using: .png, properties: [:])
