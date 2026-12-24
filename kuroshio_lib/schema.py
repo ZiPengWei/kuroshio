@@ -430,6 +430,8 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
                 "throttle_enter_mbps": 8.0,
                 "throttle_exit_mbps": 15.0,
                 "throttled_probe_interval_sec": 1800,
+                "loss_enter_pct": 15.0,
+                "loss_exit_pct": 5.0,
             }
             for idx, item in enumerate(raw_relays):
                 if not isinstance(item, dict):

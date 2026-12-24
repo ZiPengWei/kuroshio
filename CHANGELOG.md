@@ -5,6 +5,60 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.4] - 2026-12-24
+
+### 简体中文
+
+#### ✨ 核心更新
+- **混合智能 TUN 公网直连域名 DNS/嗅探自愈净化**：
+  - `renderer.py` 在生成 Clash 模板时将 `routing.direct_bypass_domains` 拆分为公网直连域名与单标签内网后缀，仅将基础域名与内网后缀保留在 `sniffer.skip-domain` / `dns.fake-ip-filter` 中，并为公网直连域名在 `dns.nameserver-policy` 自动下发国内加密 DoH（`dns.alidns.com` / `doh.pub`），解决 TUN 模式下公网直连域名解析与嗅探异常。
+  - `gateway-rs/src/net_guard.rs` 新增 `sanitize_tun_direct_bypass_domains`，在启用 TUN 与订阅热重载合并时自动清理运行时 YAML 中历史残留的公网直连域名跳过项，并在配置发生净化改写时自动通过 `PUT /configs?force=true` 热重载（失败回退 `PATCH /configs`）。
+- **中转看门狗跨海丢包与低带宽分层熔断**：
+  - `schema.py` 与 `renderer.py` 新增并透传 `relays[].loss_enter_pct`（默认 `15.0`）与 `relays[].loss_exit_pct`（默认 `5.0`）至 `cluster-runtime.json`。
+  - `server/landing/relay-watchdog.py` 将跨海 ICMP 丢包采样由 8 包升级为 10 包（10% 精度步进）并收紧二次复核阈值为 `15% / 5%`；在 `_relay_kind_blocked` 中仅针对日常网页通道（`relay`）新增「丢包 `≥ 10%` 且实测带宽 `< max(throttle_enter_mbps * 1.6, 5.0)`」联合熔断，严格隔离保护 `ai` 与 `hedge` 通道不受波及。
+- **测试覆盖**：补充 Python 与 Rust 单元测试，覆盖 TUN 公网直连域名净化与看门狗跨海丢包分层熔断逻辑。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Hybrid Smart-TUN Public Direct-Bypass DNS/Sniffer Self-Healing**:
+  - `renderer.py` now splits `routing.direct_bypass_domains` into public domains vs single-label intranet suffixes, keeping only `base_domain` and intranet suffixes in `sniffer.skip-domain` / `dns.fake-ip-filter`, while routing public direct-bypass domains to domestic encrypted DoH (`dns.alidns.com` / `doh.pub`) via `dns.nameserver-policy` to eliminate TUN resolution and sniffing anomalies.
+  - Added `sanitize_tun_direct_bypass_domains` in `gateway-rs/src/net_guard.rs` to purge legacy public direct-bypass entries from runtime YAML skip/fake-ip lists during TUN enablement and subscription reloads, triggering `PUT /configs?force=true` when sanitized (falling back to `PATCH /configs`).
+- **Tiered Cross-Sea Packet-Loss & Low-Bandwidth Relay Watchdog Circuit Breaker**:
+  - Added and forwarded `relays[].loss_enter_pct` (default `15.0`) and `relays[].loss_exit_pct` (default `5.0`) in `schema.py` and `renderer.py` into `cluster-runtime.json`.
+  - Upgraded ICMP probes in `server/landing/relay-watchdog.py` from 8 to 10 packets (10% resolution) with tighter `15% / 5%` dual-check hysteresis, and added a combined `loss >= 10% && bw < max(throttle_enter_mbps * 1.6, 5.0)` circuit breaker in `_relay_kind_blocked` strictly for `relay` (general browsing) while keeping `ai` and `hedge` lanes isolated.
+- **Tests**: Added Python and Rust unit tests covering TUN direct-bypass sanitization and tiered watchdog circuit-breaking.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.3] - 2026-12-24
 
 ### 简体中文

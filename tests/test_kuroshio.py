@@ -292,7 +292,14 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             client_cfg = json.loads((out / "client/client-config.json").read_text(encoding="utf-8"))
             self.assertFalse(client_cfg["tun_enable"])
 
-            cfg_tun = normalize_and_validate({**raw, "client": {**raw.get("client", {}), "tun_enable": True}})
+            cfg_tun = normalize_and_validate({
+                **raw,
+                "client": {**raw.get("client", {}), "tun_enable": True},
+                "routing": {
+                    **raw.get("routing", {}),
+                    "direct_bypass_domains": ["corp.example.cn", "intranet", "portal.example.com", "git.example.net"],
+                },
+            })
             with tempfile.TemporaryDirectory() as td_tun:
                 out_tun = Path(td_tun)
                 render_all(cfg_tun, out_tun)
@@ -300,6 +307,32 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
                 cli_tun = json.loads((out_tun / "client/client-config.json").read_text(encoding="utf-8"))
                 self.assertIn("tun:\n  enable: true", yaml_tun)
                 self.assertTrue(cli_tun["tun_enable"])
+
+                hyb_rule_pos = yaml_tun.find("  - DOMAIN-SUFFIX,portal.example.com,DIRECT")
+                tun_learned_direct_pos = yaml_tun.find("  - RULE-SET,learned-ai-direct,DIRECT")
+                self.assertNotEqual(hyb_rule_pos, -1, "Missing DIRECT rule for portal.example.com")
+                self.assertLess(hyb_rule_pos, tun_learned_direct_pos, "portal.example.com DIRECT rule must precede learned-ai-direct")
+
+                tun_skip_pos = yaml_tun.find("  skip-domain:\n")
+                tun_dns_pos = yaml_tun.find("\ndns:\n")
+                tun_skip_blk = yaml_tun[tun_skip_pos:tun_dns_pos]
+                self.assertIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_skip_blk)
+                for pub_dom in ("+.portal.example.com", "+.corp.example.cn", "+.git.example.net"):
+                    self.assertNotIn(f'    - "{pub_dom}"', tun_skip_blk, f"Public bypass domain must not be in skip-domain: {pub_dom}")
+
+                tun_fip_pos = yaml_tun.find("  fake-ip-filter:\n")
+                tun_proxies_pos = yaml_tun.find("\nproxies:\n")
+                tun_fip_blk = yaml_tun[tun_fip_pos:tun_proxies_pos]
+                self.assertIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_fip_blk)
+                self.assertIn('    - "+.intranet"', tun_fip_blk)
+                for pub_dom in ("+.portal.example.com", "+.corp.example.cn", "+.git.example.net"):
+                    self.assertNotIn(f'    - "{pub_dom}"', tun_fip_blk, f"Public bypass domain must not be in fake-ip-filter: {pub_dom}")
+
+                tun_nsp_pos = yaml_tun.find("  nameserver-policy:\n")
+                tun_nsp_blk = yaml_tun[tun_nsp_pos:tun_fip_pos]
+                self.assertIn('    "+.portal.example.com":\n      - https://dns.alidns.com/dns-query', tun_nsp_blk)
+                self.assertIn('    "+.corp.example.cn":\n      - https://dns.alidns.com/dns-query', tun_nsp_blk)
+                self.assertNotIn('    "+.intranet":', tun_nsp_blk)
 
             self.assertIn("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", yaml_txt)
             self.assertIn("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtube.com)),REJECT", yaml_txt)
@@ -402,7 +435,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -410,7 +443,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:
@@ -485,6 +518,17 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertTrue(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 30.0}, "relay"))
             self.assertFalse(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 30.0}, "ai"))
             self.assertTrue(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 50.0}, "ai"))
+            self.assertTrue(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 18.0}, "relay"))
+            self.assertFalse(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 18.0}, "ai"))
+            self.assertFalse(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 18.0}, "hedge"))
+            hk3_relay = {"throttle_enter_mbps": 3.0}
+            degraded_st = {"ok": True, "throttled": False, "high_loss": False, "effective_loss_pct": 12.5, "bw_mbps": 4.23}
+            self.assertTrue(mod._relay_kind_blocked(hk3_relay, degraded_st, "relay"))
+            self.assertFalse(mod._relay_kind_blocked(hk3_relay, degraded_st, "ai"))
+            self.assertFalse(mod._relay_kind_blocked(hk3_relay, degraded_st, "hedge"))
+            clean_narrow_st = {"ok": True, "throttled": False, "high_loss": False, "effective_loss_pct": 0.0, "bw_mbps": 4.23}
+            self.assertFalse(mod._relay_kind_blocked(hk3_relay, clean_narrow_st, "relay"))
+            self.assertFalse(mod._relay_kind_blocked(hk3_relay, clean_narrow_st, "ai"))
 
     def test_update_cf_sub_prefers_client_verified_ips_over_origin_seeds(self) -> None:
         spec = importlib.util.spec_from_file_location(

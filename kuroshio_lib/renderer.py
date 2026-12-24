@@ -58,6 +58,8 @@ def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "reset_hour": r["reset_hour"],
             "throttle_enter_mbps": r["throttle_enter_mbps"],
             "throttle_exit_mbps": r["throttle_exit_mbps"],
+            "loss_enter_pct": float(r.get("loss_enter_pct", 15.0)),
+            "loss_exit_pct": float(r.get("loss_exit_pct", 5.0)),
             "throttled_bw_sec": r["throttled_probe_interval_sec"],
             "quic_http_fallback": r["network_mode"] == "ipv4_nat_bridge",
             "probe_port": 9450 + idx,
@@ -1401,10 +1403,23 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     tun_excludes_yaml = "\n".join(f"    - {cidr}" for cidr in tun_excludes)
     bypass_plus = [f"+.{d.lstrip('.')}" for d in (routing.get("direct_bypass_domains") or []) if d]
     lan_plus = [f"+.{s.lstrip('.')}" for s in (routing.get("extra_lan_suffixes") or []) if s]
-    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com", f"+.{dom['base_domain']}"] + bypass_plus))
+    base_plus = f"+.{dom['base_domain']}"
+    lan_set = {s.lower() for s in lan_plus}
+    public_bypass_plus: List[str] = []
+    lan_bypass_plus: List[str] = []
+    for entry in bypass_plus:
+        entry_low = entry.lower()
+        if entry_low == base_plus.lower() or entry_low in lan_set:
+            continue
+        bare = entry[2:]
+        if "." in bare:
+            public_bypass_plus.append(entry)
+        else:
+            lan_bypass_plus.append(entry)
+    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com", base_plus]))
     fake_ip_filters = list(dict.fromkeys(
-        ["+.lan", "+.local", "time.*.com", "ntp.*.com", f"+.{dom['base_domain']}"]
-        + bypass_plus
+        ["+.lan", "+.local", "time.*.com", "ntp.*.com", base_plus]
+        + lan_bypass_plus
         + lan_plus
         + [
             "+.msftconnecttest.com",
@@ -1434,7 +1449,11 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         f'    "+.{d}":\n      - https://1.1.1.1/dns-query\n      - https://8.8.8.8/dns-query'
         for d in google_play_proxy_suffixes
     ]
-    ns_policy_keys = ["rule-set:apple", "rule-set:direct"] + [f"+.{d}" for d in apple_direct_suffixes]
+    ns_policy_keys = list(dict.fromkeys(
+        ["rule-set:apple", "rule-set:direct"]
+        + [f"+.{d}" for d in apple_direct_suffixes]
+        + public_bypass_plus
+    ))
     ns_policy_domestic_lines = [
         f'    "{k}":\n      - https://dns.alidns.com/dns-query\n      - https://doh.pub/dns-query'
         for k in ns_policy_keys

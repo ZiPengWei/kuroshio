@@ -307,6 +307,95 @@ fn ensure_tun_antiloop_rule(yaml: &str) -> String {
     }
 }
 
+fn sanitize_tun_direct_bypass_domains(yaml: &str, base_domain: &str, extra_no_proxy: &[String]) -> String {
+    let base = base_domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches("+.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let lan_suffixes = [".local", ".lan", ".internal", ".home.arpa", ".corp", ".intranet", ".arpa"];
+    let mut targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in extra_no_proxy {
+        let dom = raw
+            .trim()
+            .trim_start_matches("*.")
+            .trim_start_matches("+.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if dom.is_empty() || (!base.is_empty() && dom == base) || !dom.contains('.') {
+            continue;
+        }
+        if lan_suffixes.iter().any(|suf| dom.ends_with(suf) || dom == suf.trim_start_matches('.')) {
+            continue;
+        }
+        targets.insert(dom);
+    }
+    if targets.is_empty() {
+        return yaml.to_string();
+    }
+
+    let mut out = String::with_capacity(yaml.len());
+    let mut top_section: Option<&str> = None;
+    let mut in_target_list = false;
+    let mut list_indent = 0usize;
+
+    for segment in yaml.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if trimmed.starts_with("sniffer:") {
+                top_section = Some("sniffer");
+            } else if trimmed.starts_with("dns:") {
+                top_section = Some("dns");
+            } else {
+                top_section = None;
+            }
+            in_target_list = false;
+        } else if let Some(sec) = top_section {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if in_target_list {
+                    if indent <= list_indent && !trimmed.starts_with('-') {
+                        in_target_list = false;
+                    } else if let Some(rest) = trimmed.strip_prefix('-') {
+                        let val = rest
+                            .trim()
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .to_ascii_lowercase();
+                        let bare = val
+                            .strip_prefix("+.")
+                            .or_else(|| val.strip_prefix("*."))
+                            .unwrap_or(&val);
+                        if targets.contains(bare) {
+                            continue;
+                        }
+                    }
+                }
+                if !in_target_list {
+                    let is_skip = sec == "sniffer" && trimmed.starts_with("skip-domain:");
+                    let is_fip = sec == "dns" && trimmed.starts_with("fake-ip-filter:");
+                    if is_skip || is_fip {
+                        in_target_list = true;
+                        list_indent = indent;
+                    }
+                }
+            }
+        }
+
+        out.push_str(line);
+        out.push_str(nl);
+    }
+
+    out
+}
+
 fn isp_state_path() -> PathBuf {
     state_dir().join("isp-state.json")
 }
@@ -1405,30 +1494,67 @@ pub async fn set_tun_mode(state: &Arc<AppState>, enable: bool) -> Value {
         .map(extract_extra_tun_excludes)
         .unwrap_or_else(|| TUN_ROUTE_EXCLUDE_CIDRS.iter().map(|s| (*s).to_string()).collect());
 
-    let (ps, patch_body) = mihomo_request("PATCH", "/configs", Some(&tun_patch_payload(enable, &excludes)), 6.0).await;
-    let patch_ok = (200..300).contains(&ps);
-    state.log.info(
-        "net_guard",
-        format!(
-            "set_tun_mode(enable={}): PATCH /configs HTTP {} (excludes={}){}",
-            enable,
-            ps,
-            excludes.len(),
-            if patch_ok { String::new() } else { format!(" {}", patch_body.chars().take(120).collect::<String>()) }
-        ),
-    );
-
+    let mut sanitized_changed = false;
+    let mut updated_yaml_opt: Option<String> = None;
     if let Some(cur_rt) = cur_rt_opt {
         let mut updated = replace_or_insert_tun_block(&cur_rt, enable);
         if enable {
             updated = ensure_tun_antiloop_rule(&updated);
+            let sanitized = sanitize_tun_direct_bypass_domains(
+                &updated,
+                &state.cfg.client.base_domain,
+                &state.cfg.client.extra_no_proxy,
+            );
+            if sanitized != updated {
+                sanitized_changed = true;
+                updated = sanitized;
+            }
         }
         if updated != cur_rt {
             if let Err(e) = atomic_write_bytes(&rt_path, updated.as_bytes(), 0o644) {
                 state.log.warn("net_guard", format!("Failed updating runtime YAML tun block: {}", e));
             }
         }
+        updated_yaml_opt = Some(updated);
     }
+
+    let (ps, patch_body) = if enable && sanitized_changed {
+        let payload = updated_yaml_opt.as_deref().unwrap_or("");
+        let (put_st, put_body) = mihomo_request(
+            "PUT",
+            "/configs?force=true",
+            Some(&json!({"payload": payload})),
+            12.0,
+        )
+        .await;
+        if (200..300).contains(&put_st) {
+            (put_st, put_body)
+        } else {
+            state.log.warn(
+                "net_guard",
+                format!(
+                    "set_tun_mode(enable=true): PUT /configs?force=true failed (HTTP {}), falling back to PATCH",
+                    put_st
+                ),
+            );
+            mihomo_request("PATCH", "/configs", Some(&tun_patch_payload(enable, &excludes)), 6.0).await
+        }
+    } else {
+        mihomo_request("PATCH", "/configs", Some(&tun_patch_payload(enable, &excludes)), 6.0).await
+    };
+    let patch_ok = (200..300).contains(&ps);
+    state.log.info(
+        "net_guard",
+        format!(
+            "set_tun_mode(enable={}): {} HTTP {} (excludes={}, sanitized={}){}",
+            enable,
+            if enable && sanitized_changed { "PUT/PATCH" } else { "PATCH" },
+            ps,
+            excludes.len(),
+            sanitized_changed,
+            if patch_ok { String::new() } else { format!(" {}", patch_body.chars().take(120).collect::<String>()) }
+        ),
+    );
 
     let (st, body) = mihomo_request("GET", "/configs", None, 3.0).await;
     let actual_tun = if st == 200 {
@@ -1878,6 +2004,8 @@ async fn merge_and_reload_subscription(
     hedge_port: u16,
     desired_tun: bool,
     landing_host: &str,
+    base_domain: &str,
+    extra_no_proxy: &[String],
     log: &Arc<LogHub>,
 ) -> bool {
     let Some(sock_path) = find_mihomo_socket() else {
@@ -1928,6 +2056,7 @@ async fn merge_and_reload_subscription(
 
     merged = replace_or_insert_tun_block(&merged, desired_tun);
     merged = ensure_tun_antiloop_rule(&merged);
+    merged = sanitize_tun_direct_bypass_domains(&merged, base_domain, extra_no_proxy);
 
     if !merged.contains("external-controller-unix:") {
         merged = format!("external-controller-unix: {}\n{}", sock_path.display(), merged);
@@ -2351,6 +2480,8 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
             state.cfg.client.hedged_escape_port,
             desired_tun,
             &state.cfg.client.landing_host,
+            &state.cfg.client.base_domain,
+            &state.cfg.client.extra_no_proxy,
             &state.log,
         )
         .await;
@@ -2675,7 +2806,9 @@ pub async fn run(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{replace_or_insert_tun_block, should_skip_bulk_host};
+    use super::{
+        replace_or_insert_tun_block, sanitize_tun_direct_bypass_domains, should_skip_bulk_host,
+    };
 
     #[test]
     fn bulk_skip_protects_github_play_and_apple_cdns() {
@@ -2719,5 +2852,77 @@ mod tests {
         assert!(switched_off.contains("    - 172.64.229.88/32\nproxies:\n"), "got:\n{}", switched_off);
         assert_eq!(switched_off.matches("    - 198.51.100.10/32").count(), 1);
         assert!(switched_off.contains("mode: rule\n"));
+    }
+
+    #[test]
+    fn sanitize_tun_direct_bypass_domains_cleans_only_public_skip_and_fake_ip() {
+        let sample = "\
+sniffer:
+  enable: true
+  skip-domain:
+    - \"Mijia Cloud\"
+    - \"+.push.apple.com\"
+    - \"+.example.org\"
+    - \"+.corp.example.cn\"
+    - \"+.intranet\"
+    - \"+.portal.example.com\"
+    - \"+.git.example.net\"
+
+dns:
+  enable: true
+  nameserver-policy:
+    \"+.portal.example.com\":
+      - https://dns.alidns.com/dns-query
+  fake-ip-filter:
+    - \"+.lan\"
+    - \"+.local\"
+    - \"+.example.org\"
+    - \"+.corp.example.cn\"
+    - \"+.intranet\"
+    - \"+.portal.example.com\"
+    - \"*.git.example.net\"
+    - \"+.turns.goog\"
+
+rules:
+  - DOMAIN-SUFFIX,portal.example.com,DIRECT
+  - DOMAIN-SUFFIX,corp.example.cn,DIRECT
+  - DOMAIN-SUFFIX,git.example.net,DIRECT
+";
+        let extra = vec![
+            ".corp.example.cn".to_string(),
+            ".intranet".to_string(),
+            ".portal.example.com".to_string(),
+            ".git.example.net".to_string(),
+            ".example.org".to_string(),
+            ".internal.local".to_string(),
+        ];
+        let cleaned = sanitize_tun_direct_bypass_domains(sample, "example.org", &extra);
+        let skip_start = cleaned.find("  skip-domain:\n").unwrap();
+        let dns_start = cleaned.find("\ndns:\n").unwrap();
+        let skip_blk = &cleaned[skip_start..dns_start];
+        assert!(skip_blk.contains("\"Mijia Cloud\""));
+        assert!(skip_blk.contains("\"+.push.apple.com\""));
+        assert!(skip_blk.contains("\"+.example.org\""));
+        assert!(!skip_blk.contains("portal.example.com"));
+        assert!(!skip_blk.contains("corp.example.cn"));
+        assert!(!skip_blk.contains("git.example.net"));
+        assert!(skip_blk.contains("\"+.intranet\""));
+
+        let fip_start = cleaned.find("  fake-ip-filter:\n").unwrap();
+        let rules_start = cleaned.find("\nrules:\n").unwrap();
+        let fip_blk = &cleaned[fip_start..rules_start];
+        assert!(fip_blk.contains("\"+.lan\""));
+        assert!(fip_blk.contains("\"+.local\""));
+        assert!(fip_blk.contains("\"+.example.org\""));
+        assert!(fip_blk.contains("\"+.intranet\""));
+        assert!(fip_blk.contains("\"+.turns.goog\""));
+        assert!(!fip_blk.contains("portal.example.com"));
+        assert!(!fip_blk.contains("corp.example.cn"));
+        assert!(!fip_blk.contains("git.example.net"));
+
+        assert!(cleaned.contains("\"+.portal.example.com\":\n      - https://dns.alidns.com/dns-query"));
+        assert!(cleaned.contains("  - DOMAIN-SUFFIX,portal.example.com,DIRECT"));
+        assert!(cleaned.contains("  - DOMAIN-SUFFIX,corp.example.cn,DIRECT"));
+        assert!(cleaned.contains("  - DOMAIN-SUFFIX,git.example.net,DIRECT"));
     }
 }

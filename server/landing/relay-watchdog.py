@@ -365,6 +365,18 @@ def _relay_kind_blocked(relay: Dict[str, Any], st: Dict[str, Any], kind: str) ->
         eff = st.get("effective_loss_pct")
         if kind == "ai" and eff is not None and float(eff) >= 45.0:
             return True
+    if kind == "relay":
+        eff = st.get("effective_loss_pct")
+        bw = st.get("bw_mbps")
+        t_enter = float(relay.get("throttle_enter_mbps", st.get("throttle_enter_mbps", 3.0)) or 3.0)
+        degrade_bw = max(t_enter * 1.6, 5.0)
+        if (
+            eff is not None
+            and float(eff) >= 10.0
+            and bw is not None
+            and 0.0 < float(bw) < degrade_bw
+        ):
+            return True
     return False
 
 
@@ -519,11 +531,11 @@ def main() -> int:
             except Exception:
                 netstat = {}
 
-        icmp_v4_ms, loss_v4_pct = icmp_probe(r.get("ipv4") or "", ipv6=False, count=8)
-        icmp_v6_ms, loss_v6_pct = icmp_probe(r.get("ipv6") or "", ipv6=True, count=8)
+        icmp_v4_ms, loss_v4_pct = icmp_probe(r.get("ipv4") or "", ipv6=False, count=10)
+        icmp_v6_ms, loss_v6_pct = icmp_probe(r.get("ipv6") or "", ipv6=True, count=10)
 
-        loss_enter = float(r.get("loss_enter_pct", 25.0))
-        loss_exit = float(r.get("loss_exit_pct", 12.0))
+        loss_enter = float(r.get("loss_enter_pct", 15.0))
+        loss_exit = float(r.get("loss_exit_pct", 5.0))
         prev_high_loss = bool(prev_r.get("high_loss", False))
         use_v6_for_loss = bool(r.get("ipv6")) and icmp_v6_ms is not None and loss_v6_pct is not None
         if use_v6_for_loss:
@@ -535,17 +547,20 @@ def main() -> int:
             if not prev_high_loss and eff_loss >= loss_enter:
                 if egress_ok():
                     c_host = (r.get("ipv6") if use_v6_for_loss else r.get("ipv4")) or ""
-                    _, c_loss = icmp_probe(c_host, ipv6=use_v6_for_loss, count=8)
+                    _, c_loss = icmp_probe(c_host, ipv6=use_v6_for_loss, count=10)
                     if c_loss is not None:
-                        eff_loss = round((eff_loss + float(c_loss)) / 2.0, 1)
-                        if float(c_loss) >= loss_enter:
+                        avg_loss = round((eff_loss + float(c_loss)) / 2.0, 1)
+                        eff_loss = avg_loss
+                        if avg_loss >= loss_enter and float(c_loss) >= max(10.0, loss_enter * 0.6):
                             high_loss = True
             elif prev_high_loss and eff_loss <= loss_exit:
                 c_host = (r.get("ipv6") if use_v6_for_loss else r.get("ipv4")) or ""
-                _, c_loss = icmp_probe(c_host, ipv6=use_v6_for_loss, count=8)
-                if c_loss is not None and max(eff_loss, float(c_loss)) <= loss_exit:
-                    eff_loss = round((eff_loss + float(c_loss)) / 2.0, 1)
-                    high_loss = False
+                _, c_loss = icmp_probe(c_host, ipv6=use_v6_for_loss, count=10)
+                if c_loss is not None:
+                    avg_loss = round((eff_loss + float(c_loss)) / 2.0, 1)
+                    if avg_loss <= loss_exit and float(c_loss) <= max(loss_exit, 10.0):
+                        eff_loss = avg_loss
+                        high_loss = False
 
         ok = tcp443_ok and tcp_dir_ok
 
