@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   verify:
@@ -63,11 +64,24 @@ jobs:
           ./client/macos-app/build-app.sh --no-install --package
           codesign --verify --deep --strict "dist/macos-app/Kuroshio Gateway.app"
           test -f dist/macos-app/Kuroshio-Gateway-macOS-arm64.dmg
+          test -f dist/macos-app/Kuroshio-Gateway-macOS-arm64.dmg.sha256
           test -f dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip
+          test -f dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip.sha256
           ls -lh dist/macos-app/Kuroshio-Gateway-macOS-*
 
+      - name: Upload macOS installer artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-macos-arm64
+          path: |
+            dist/macos-app/Kuroshio-Gateway-macOS-arm64.dmg
+            dist/macos-app/Kuroshio-Gateway-macOS-arm64.dmg.sha256
+            dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip
+            dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip.sha256
+
   build-musl:
-    needs: [verify, verify-macos-app]
+    needs: [verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     strategy:
@@ -99,33 +113,8 @@ jobs:
             kuroshio-console-linux-${{ matrix.arch }}
             kuroshio-console-linux-${{ matrix.arch }}.sha256
 
-  build-macos-app:
-    needs: [verify, verify-macos-app]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build & package macOS DMG/ZIP installers
-        run: |
-          chmod +x client/macos-app/build-app.sh
-          ./client/macos-app/build-app.sh --no-install --package
-          codesign --verify --deep --strict "dist/macos-app/Kuroshio Gateway.app"
-
-      - name: Upload macOS installer artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gateway-macos-arm64
-          path: |
-            dist/macos-app/Kuroshio-Gateway-macOS-arm64.dmg
-            dist/macos-app/Kuroshio-Gateway-macOS-arm64.dmg.sha256
-            dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip
-            dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip.sha256
-
   build-server-bundle:
-    needs: [verify, verify-macos-app]
+    needs: [verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -154,7 +143,7 @@ jobs:
             kuroshio-server-bundle.tar.gz.sha256
 
   publish-release:
-    needs: [build-musl, build-macos-app, build-server-bundle]
+    needs: [verify, verify-macos-app, build-musl, build-server-bundle]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
