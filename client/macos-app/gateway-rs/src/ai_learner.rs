@@ -190,9 +190,9 @@ fn neg_cache_path() -> PathBuf {
 
 #[derive(Clone, Debug)]
 struct LearnerConfig {
+    cluster_id: String,
     console_urls: Vec<String>,
     bearer_token: String,
-    base_domain: String,
     proxy_url: String,
 }
 
@@ -398,10 +398,12 @@ fn normalize_domain(raw: &str) -> Option<String> {
     Some(s)
 }
 
-fn should_skip_domain(host: &str, base_domain: &str) -> bool {
-    let base = base_domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    if !base.is_empty() && (host == base || host.ends_with(&format!(".{}", base))) {
-        return true;
+fn should_skip_domain(host: &str, base_domains: &[String]) -> bool {
+    for raw_base in base_domains {
+        let base = crate::normalize_domain_bare(raw_base);
+        if !base.is_empty() && (host == base || host.ends_with(&format!(".{}", base))) {
+            return true;
+        }
     }
     for &suf in SKIP_SUFFIXES {
         if let Some(bare) = suf.strip_prefix('.') {
@@ -722,7 +724,10 @@ fn file_mtime(path: &Path) -> Option<f64> {
         .map(|d| d.as_secs_f64())
 }
 
-fn discover_local_env_seeds(learner: &Arc<LearnerState>, base_domain: &str) -> Vec<(String, String)> {
+fn discover_local_env_seeds(
+    learner: &Arc<LearnerState>,
+    base_domains: &[String],
+) -> Vec<(String, String)> {
     static RE_URL: OnceLock<Regex> = OnceLock::new();
     let re_url = RE_URL.get_or_init(|| Regex::new(r"https?://([a-zA-Z0-9.-]+(?::\d+)?)").unwrap());
     let mut seeds = Vec::new();
@@ -755,7 +760,7 @@ fn discover_local_env_seeds(learner: &Arc<LearnerState>, base_domain: &str) -> V
                 {
                     for cap in re_url.captures_iter(s) {
                         if let Some(dom) = normalize_domain(&cap[1]) {
-                            if !should_skip_domain(&dom, base_domain)
+                            if !should_skip_domain(&dom, base_domains)
                                 && seen.insert((dom.clone(), tag.to_string()))
                             {
                                 seeds.push((dom, tag.to_string()));
@@ -770,7 +775,12 @@ fn discover_local_env_seeds(learner: &Arc<LearnerState>, base_domain: &str) -> V
     seeds
 }
 
-async fn handle_candidate(learner: &Arc<LearnerState>, cfg: &LearnerConfig, cand: Candidate) {
+async fn handle_candidate(
+    learner: &Arc<LearnerState>,
+    active_cfg: &Arc<Mutex<Option<LearnerConfig>>>,
+    cfg: &LearnerConfig,
+    cand: Candidate,
+) {
     if !learner.is_profile_active().await {
         return;
     }
@@ -806,6 +816,22 @@ async fn handle_candidate(learner: &Arc<LearnerState>, cfg: &LearnerConfig, cand
         (None, None) => ("landing_first", 0.0),
     };
 
+    let still_same_cluster = active_cfg
+        .lock()
+        .as_ref()
+        .map(|c| c.cluster_id == cfg.cluster_id)
+        .unwrap_or(false);
+    if !still_same_cluster || !learner.is_profile_active().await {
+        learner.log.info(
+            "ai_learner",
+            format!(
+                "Skipping AI route report for {} because active cluster changed",
+                cand.host
+            ),
+        );
+        return;
+    }
+
     learner.log.info(
         "ai_learner",
         format!(
@@ -815,6 +841,21 @@ async fn handle_candidate(learner: &Arc<LearnerState>, cfg: &LearnerConfig, cand
     );
 
     if let Some(_cnt) = report_route_to_console(cfg, &cand.host, route, rtt_ms).await {
+        let still_same_after_report = active_cfg
+            .lock()
+            .as_ref()
+            .map(|c| c.cluster_id == cfg.cluster_id)
+            .unwrap_or(false);
+        if !still_same_after_report {
+            learner.log.info(
+                "ai_learner",
+                format!(
+                    "Ignoring post-report state update for {} because active cluster changed",
+                    cand.host
+                ),
+            );
+            return;
+        }
         {
             let mut g = learner.inner.lock();
             g.known_domains.insert(cand.host.clone());
@@ -833,7 +874,7 @@ async fn handle_candidate(learner: &Arc<LearnerState>, cfg: &LearnerConfig, cand
 
 async fn poll_mihomo_connections(
     learner: &Arc<LearnerState>,
-    cfg: &LearnerConfig,
+    base_domains: &[String],
     tx: &mpsc::Sender<Candidate>,
 ) {
     if !learner.is_profile_active().await {
@@ -881,7 +922,7 @@ async fn poll_mihomo_connections(
         let Some(host) = normalize_domain(raw_host) else {
             continue;
         };
-        if should_skip_domain(&host, &cfg.base_domain) {
+        if should_skip_domain(&host, base_domains) {
             continue;
         }
         let proc_name: String = md
@@ -896,16 +937,37 @@ async fn poll_mihomo_connections(
     }
 }
 
+fn build_learner_cfg_for_cluster(
+    cluster: &crate::ClusterProfile,
+    proxy_url: &str,
+) -> Option<LearnerConfig> {
+    let console_urls = cluster.effective_console_urls();
+    let bearer_token = cluster.api_bearer_token.trim().to_string();
+    if console_urls.is_empty() || bearer_token.is_empty() {
+        return None;
+    }
+    Some(LearnerConfig {
+        cluster_id: cluster.id.clone(),
+        console_urls,
+        bearer_token,
+        proxy_url: proxy_url.to_string(),
+    })
+}
+
 pub async fn run(state: Arc<AppState>) {
-    let console_urls = state.cfg.client.effective_console_urls();
-    let bearer_token = state.cfg.client.api_bearer_token.trim().to_string();
-    if console_urls.is_empty() || bearer_token.is_empty() || state.cfg.no_gui_env {
+    let has_any_configured = state
+        .cfg
+        .client
+        .all_clusters()
+        .iter()
+        .any(|c| !c.effective_console_urls().is_empty() && !c.api_bearer_token.trim().is_empty());
+    if !has_any_configured || state.cfg.no_gui_env {
         state.log.info(
             "ai_learner",
             if state.cfg.no_gui_env {
                 "standing by in isolated --no-gui-env mode"
             } else {
-                "console_urls or api_bearer_token not configured; standing by gracefully"
+                "console_urls or api_bearer_token not configured for any cluster; standing by gracefully"
             },
         );
         let mut rx = state.shutdown_rx.clone();
@@ -918,12 +980,9 @@ pub async fn run(state: Arc<AppState>) {
     }
 
     let upstream_port = state.cfg.client.upstream_ports.first().copied().unwrap_or(7897);
-    let cfg = LearnerConfig {
-        console_urls,
-        bearer_token,
-        base_domain: state.cfg.client.base_domain.clone(),
-        proxy_url: format!("http://127.0.0.1:{}", upstream_port),
-    };
+    let proxy_url = format!("http://127.0.0.1:{}", upstream_port);
+    let all_base_domains = state.cfg.client.all_base_domains();
+    let active_cfg: Arc<Mutex<Option<LearnerConfig>>> = Arc::new(Mutex::new(None));
 
     {
         let mut g = state.learner.inner.lock();
@@ -933,13 +992,13 @@ pub async fn run(state: Arc<AppState>) {
 
     state
         .log
-        .info("ai_learner", "started (out-of-band zero-blocking mode)");
+        .info("ai_learner", "started (multi-cluster out-of-band zero-blocking mode)");
     let (tx, rx_q) = mpsc::channel::<Candidate>(128);
     let shared_rx = Arc::new(AsyncMutex::new(rx_q));
 
     for _ in 0..2 {
         let l = Arc::clone(&state.learner);
-        let c = cfg.clone();
+        let ac = Arc::clone(&active_cfg);
         let q = Arc::clone(&shared_rx);
         let mut srx = state.shutdown_rx.clone();
         tokio::spawn(async move {
@@ -953,21 +1012,84 @@ pub async fn run(state: Arc<AppState>) {
                 };
                 let Some(cand) = item else { break };
                 let host = cand.host.clone();
-                handle_candidate(&l, &c, cand).await;
+                let cfg_opt = ac.lock().clone();
+                if let Some(cfg) = cfg_opt {
+                    handle_candidate(&l, &ac, &cfg, cand).await;
+                }
                 l.inner.lock().in_flight.remove(&host);
             }
         });
     }
 
+    let mut last_cluster_key = String::new();
     let mut last_seed_scan = Instant::now() - Duration::from_secs(60);
     let mut srx = state.shutdown_rx.clone();
     while !*srx.borrow() {
-        poll_mihomo_connections(&state.learner, &cfg, &tx).await;
-        if last_seed_scan.elapsed() >= Duration::from_secs(15) {
-            for (dom, tag) in discover_local_env_seeds(&state.learner, &cfg.base_domain) {
-                state.learner.enqueue(&tx, dom, tag, true);
+        let res = state.guard.active_cluster_snapshot(&state.cfg.client);
+        let (next_key, next_cfg, status_desc) = match res {
+            crate::net_guard::ActiveClusterResolution::Matched { cluster, .. } => {
+                let key = format!("matched:{}", cluster.id);
+                let cfg_opt = build_learner_cfg_for_cluster(&cluster, &proxy_url);
+                let desc = if cfg_opt.is_some() {
+                    format!("switched to cluster {} ({})", cluster.label, cluster.base_domain)
+                } else {
+                    format!(
+                        "paused on cluster {} ({}): missing console_urls or api_bearer_token",
+                        cluster.label, cluster.base_domain
+                    )
+                };
+                (key, cfg_opt, desc)
             }
-            last_seed_scan = Instant::now();
+            crate::net_guard::ActiveClusterResolution::ExternalProfile { profile_name, .. } => (
+                format!("external:{}", profile_name),
+                None,
+                format!("paused for external Clash profile ({})", profile_name),
+            ),
+            crate::net_guard::ActiveClusterResolution::UnavailableFallback(opt) => {
+                if let Some(cluster) = opt {
+                    let key = format!("fallback:{}", cluster.id);
+                    let cfg_opt = build_learner_cfg_for_cluster(&cluster, &proxy_url);
+                    let desc = if cfg_opt.is_some() {
+                        format!("fallback cluster {} ({})", cluster.label, cluster.base_domain)
+                    } else {
+                        format!("fallback cluster {} missing token; paused", cluster.label)
+                    };
+                    (key, cfg_opt, desc)
+                } else {
+                    ("fallback:none".to_string(), None, "no cluster available; paused".to_string())
+                }
+            }
+        };
+
+        if next_key != last_cluster_key {
+            let had_cfg = next_cfg.is_some();
+            *active_cfg.lock() = next_cfg;
+            {
+                let mut g = state.learner.inner.lock();
+                g.known_domains.clear();
+                g.seed_mtimes.clear();
+                g.seed_fail_cache.clear();
+                g.profile_fail_streak = 0;
+                if had_cfg {
+                    g.profile_checked_at = None;
+                } else {
+                    g.profile_active = Some(false);
+                    g.profile_checked_at = Some(Instant::now());
+                }
+            }
+            last_seed_scan = Instant::now() - Duration::from_secs(60);
+            last_cluster_key = next_key;
+            state.log.info("ai_learner", format!("AI learner {}", status_desc));
+        }
+
+        if active_cfg.lock().is_some() {
+            poll_mihomo_connections(&state.learner, &all_base_domains, &tx).await;
+            if last_seed_scan.elapsed() >= Duration::from_secs(15) {
+                for (dom, tag) in discover_local_env_seeds(&state.learner, &all_base_domains) {
+                    state.learner.enqueue(&tx, dom, tag, true);
+                }
+                last_seed_scan = Instant::now();
+            }
         }
         tokio::select! {
             _ = srx.changed() => {

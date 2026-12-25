@@ -566,7 +566,7 @@ final class GatewayStore {
               !raw.isEmpty,
               let url = URL(string: raw)
         else {
-            showToast("未配置运维管制台地址", isError: true)
+            showToast("当前订阅未关联 Kuroshio 管制台", isError: true)
             return
         }
         NSWorkspace.shared.open(url)

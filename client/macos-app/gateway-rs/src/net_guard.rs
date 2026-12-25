@@ -24,7 +24,7 @@ use url::Url;
 use crate::mihomo::{find_mihomo_socket, mihomo_request};
 use crate::{
     atomic_write_bytes, build_strict_tls_config, expand_home, find_header_end, is_tcp_port_open,
-    unix_now_secs, AppState, ClientConfigFile, LogHub,
+    normalize_domain_bare, unix_now_secs, AppState, ClientConfigFile, ClusterProfile, LogHub,
 };
 
 const GEMINI_APP_BUNDLE: &str = "/Applications/Gemini.app";
@@ -81,25 +81,7 @@ const BASE_NO_PROXY: &[&str] = &[
     ".local",
     ".lan",
     ".internal",
-    ".qq.com",
-    ".wechat.com",
-    ".weixin.qq.com",
-    ".dingtalk.com",
-    ".aliyun.com",
-    ".aliyuncs.com",
-    ".alibabacloud.com",
-    ".feishu.cn",
-    ".feishucdn.com",
-    ".bytedance.com",
-    ".baidu.com",
-    ".taobao.com",
-    ".tmall.com",
-    ".alipay.com",
-    ".jd.com",
-    ".163.com",
-    ".126.net",
-    ".bilibili.com",
-    ".hdslb.com",
+    ".home.arpa",
 ];
 
 const PROXY_ENV_KEYS: &[&str] = &[
@@ -311,25 +293,24 @@ fn ensure_tun_antiloop_rule(yaml: &str) -> String {
     }
 }
 
-fn sanitize_tun_direct_bypass_domains(yaml: &str, base_domain: &str, extra_no_proxy: &[String]) -> String {
-    let base = base_domain
-        .trim()
-        .trim_start_matches("*.")
-        .trim_start_matches("+.")
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+fn sanitize_tun_direct_bypass_domains(
+    yaml: &str,
+    base_domains: &[String],
+    extra_no_proxy: &[String],
+) -> String {
+    let base_set: HashSet<String> = base_domains
+        .iter()
+        .map(|d| normalize_domain_bare(d))
+        .filter(|d| !d.is_empty())
+        .collect();
     let lan_suffixes = [".local", ".lan", ".internal", ".home.arpa", ".corp", ".intranet", ".arpa"];
     let mut targets: std::collections::HashSet<String> = std::collections::HashSet::new();
     for raw in extra_no_proxy {
-        let dom = raw
-            .trim()
-            .trim_start_matches("*.")
-            .trim_start_matches("+.")
-            .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if dom.is_empty() || (!base.is_empty() && dom == base) || !dom.contains('.') {
+        let dom = normalize_domain_bare(raw);
+        let in_cluster = base_set
+            .iter()
+            .any(|b| dom == *b || dom.ends_with(&format!(".{}", b)));
+        if dom.is_empty() || in_cluster || !dom.contains('.') {
             continue;
         }
         if lan_suffixes.iter().any(|suf| dom.ends_with(suf) || dom == suf.trim_start_matches('.')) {
@@ -447,12 +428,363 @@ impl NetworkState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveClashProfile {
+    pub uid: String,
+    pub name: String,
+    pub url: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum ActiveClusterResolution {
+    Matched {
+        cluster: ClusterProfile,
+        profile_uid: String,
+        profile_name: String,
+        profile_url: String,
+        profile_path: Option<PathBuf>,
+    },
+    ExternalProfile {
+        profile_uid: String,
+        profile_name: String,
+        profile_url: String,
+    },
+    UnavailableFallback(Option<ClusterProfile>),
+}
+
+impl ActiveClusterResolution {
+    pub fn cache_key(&self) -> String {
+        match self {
+            ActiveClusterResolution::Matched {
+                cluster,
+                profile_uid,
+                ..
+            } => format!("matched:{}:{}", cluster.id, profile_uid),
+            ActiveClusterResolution::ExternalProfile { profile_uid, .. } => {
+                format!("external:{}", profile_uid)
+            }
+            ActiveClusterResolution::UnavailableFallback(Some(c)) => {
+                format!("fallback:{}", c.id)
+            }
+            ActiveClusterResolution::UnavailableFallback(None) => "fallback:none".to_string(),
+        }
+    }
+
+    pub fn cluster(&self) -> Option<&ClusterProfile> {
+        match self {
+            ActiveClusterResolution::Matched { cluster, .. } => Some(cluster),
+            ActiveClusterResolution::ExternalProfile { .. } => None,
+            ActiveClusterResolution::UnavailableFallback(opt) => opt.as_ref(),
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, ActiveClusterResolution::ExternalProfile { .. })
+    }
+}
+
+fn strip_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let val = if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.rfind('"') {
+            rest[..end].replace("\\\"", "\"").replace("\\\\", "\\")
+        } else {
+            trimmed.to_string()
+        }
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        if let Some(end) = rest.rfind('\'') {
+            rest[..end].replace("''", "'")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        let mut cut = trimmed.len();
+        for (idx, ch) in trimmed.char_indices() {
+            if ch == '#' && idx > 0 && trimmed.as_bytes()[idx - 1].is_ascii_whitespace() {
+                cut = idx;
+                break;
+            }
+        }
+        trimmed[..cut].trim().to_string()
+    };
+    if val.is_empty() || val == "~" || val.eq_ignore_ascii_case("null") {
+        String::new()
+    } else {
+        val
+    }
+}
+
+/// 缩进感知解析 Clash Verge `profiles.yaml` 当前激活订阅；
+/// 仅提取与 `uid` 同级缩进的 `name`/`file`/`url`，严格跳过 `selected:` 等嵌套列表子项。
+pub fn parse_clash_verge_active_profile(yaml_txt: &str) -> Option<ActiveClashProfile> {
+    let mut current_uid = String::new();
+    for line in yaml_txt.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let trimmed = line.trim();
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some(rest) = trimmed.strip_prefix("current:") {
+                current_uid = strip_yaml_scalar(rest);
+                break;
+            }
+        }
+    }
+    if current_uid.is_empty() {
+        return None;
+    }
+
+    let mut in_items = false;
+    let mut item_indent: Option<usize> = None;
+    let mut field_indent: Option<usize> = None;
+    let mut cur_fields: HashMap<String, String> = HashMap::new();
+
+    let flush_item = |fields: &HashMap<String, String>| -> Option<ActiveClashProfile> {
+        let uid = fields.get("uid")?.trim();
+        if uid == current_uid {
+            Some(ActiveClashProfile {
+                uid: uid.to_string(),
+                name: fields.get("name").cloned().unwrap_or_default(),
+                url: fields.get("url").cloned().unwrap_or_default(),
+                file: fields.get("file").cloned().unwrap_or_default(),
+            })
+        } else {
+            None
+        }
+    };
+
+    for line in yaml_txt.lines() {
+        let trimmed_end = line.trim_end();
+        let trimmed = trimmed_end.trim_start_matches(' ');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = trimmed_end.len() - trimmed.len();
+        if !in_items {
+            if indent == 0 && trimmed.starts_with("items:") {
+                in_items = true;
+            }
+            continue;
+        }
+        if indent == 0 && !trimmed.starts_with('-') {
+            if let Some(hit) = flush_item(&cur_fields) {
+                return Some(hit);
+            }
+            break;
+        }
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            let rest = trimmed.strip_prefix('-').unwrap_or("");
+            let is_item_start = match item_indent {
+                None => true,
+                Some(ii) => indent == ii,
+            };
+            if is_item_start {
+                if let Some(hit) = flush_item(&cur_fields) {
+                    return Some(hit);
+                }
+                cur_fields.clear();
+                item_indent = Some(indent);
+                let after_dash = rest.trim_start_matches(' ');
+                if !after_dash.is_empty() {
+                    let dash_gap = rest.len() - after_dash.len();
+                    field_indent = Some(indent + 1 + dash_gap);
+                    if let Some((k, v)) = after_dash.split_once(':') {
+                        let key = k.trim();
+                        if matches!(key, "uid" | "name" | "file" | "url" | "type") {
+                            cur_fields.insert(key.to_string(), strip_yaml_scalar(v));
+                        }
+                    }
+                } else {
+                    field_indent = None;
+                }
+            }
+            continue;
+        }
+        if field_indent.is_none() && item_indent.map(|ii| indent > ii).unwrap_or(false) {
+            field_indent = Some(indent);
+        }
+        if field_indent == Some(indent) {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                if matches!(key, "uid" | "name" | "file" | "url" | "type") {
+                    cur_fields.insert(key.to_string(), strip_yaml_scalar(v));
+                }
+            }
+        }
+    }
+
+    flush_item(&cur_fields)
+}
+
+fn strip_url_query(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = Url::parse(s) {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let port_part = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
+        return format!("{}://{}{}{}", parsed.scheme().to_ascii_lowercase(), host, port_part, parsed.path());
+    }
+    s.split('#')
+        .next()
+        .unwrap_or(s)
+        .split('?')
+        .next()
+        .unwrap_or(s)
+        .to_string()
+}
+
+fn matches_local_profile_content(content: &str, c: &ClusterProfile) -> bool {
+    let low = content.to_ascii_lowercase();
+    if !c.base_domain.is_empty() {
+        let pat = format!("domain-suffix,{},direct", normalize_domain_bare(&c.base_domain));
+        if low.contains(&pat) {
+            return true;
+        }
+    }
+    if !c.landing_host.is_empty() {
+        let lh = c.landing_host.trim().to_ascii_lowercase();
+        if low.contains(&format!("server: {}", lh))
+            || low.contains(&format!("server: \"{}\"", lh))
+            || low.contains(&format!("server: '{}'", lh))
+        {
+            return true;
+        }
+    }
+    if !c.edge_host.is_empty() {
+        let eh = c.edge_host.trim().to_ascii_lowercase();
+        if low.contains(&format!("host: {}", eh))
+            || low.contains(&format!("host: \"{}\"", eh))
+            || low.contains(&format!("host: '{}'", eh))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_active_cluster_from_yaml(
+    client: &ClientConfigFile,
+    profiles_yaml_txt: Option<&str>,
+    profiles_dir: Option<&Path>,
+) -> ActiveClusterResolution {
+    let clusters = client.all_clusters();
+    let Some(yaml_txt) = profiles_yaml_txt else {
+        return ActiveClusterResolution::UnavailableFallback(clusters.into_iter().next());
+    };
+    let Some(active) = parse_clash_verge_active_profile(yaml_txt) else {
+        return ActiveClusterResolution::UnavailableFallback(clusters.into_iter().next());
+    };
+    let profile_name = if active.name.trim().is_empty() {
+        active.uid.clone()
+    } else {
+        active.name.trim().to_string()
+    };
+    let resolve_profile_path = |dir: &Path| -> Option<PathBuf> {
+        if !active.file.trim().is_empty() {
+            let p = dir.join(active.file.trim());
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let by_uid = dir.join(format!("{}.yaml", active.uid));
+        if by_uid.exists() {
+            Some(by_uid)
+        } else {
+            None
+        }
+    };
+
+    if !active.url.trim().is_empty() {
+        let clean_active = strip_url_query(&active.url);
+        for c in clusters {
+            let matched = url_matches_base_domain(&active.url, &c.base_domain)
+                || (!c.sub_url_cf.trim().is_empty()
+                    && clean_active == strip_url_query(&c.sub_url_cf))
+                || (!c.sub_url_direct.trim().is_empty()
+                    && clean_active == strip_url_query(&c.sub_url_direct));
+            if matched {
+                let profile_path = profiles_dir.and_then(resolve_profile_path);
+                return ActiveClusterResolution::Matched {
+                    cluster: c,
+                    profile_uid: active.uid,
+                    profile_name,
+                    profile_url: active.url,
+                    profile_path,
+                };
+            }
+        }
+        return ActiveClusterResolution::ExternalProfile {
+            profile_uid: active.uid,
+            profile_name,
+            profile_url: active.url,
+        };
+    }
+
+    // Local profile (empty URL): match by profile YAML content fingerprints.
+    let profile_path = profiles_dir.and_then(resolve_profile_path);
+    if let Some(ref pp) = profile_path {
+        if let Ok(content) = fs::read_to_string(pp) {
+            for c in clusters {
+                if matches_local_profile_content(&content, &c) {
+                    return ActiveClusterResolution::Matched {
+                        cluster: c,
+                        profile_uid: active.uid,
+                        profile_name,
+                        profile_url: String::new(),
+                        profile_path: Some(pp.clone()),
+                    };
+                }
+            }
+        }
+    }
+    ActiveClusterResolution::ExternalProfile {
+        profile_uid: active.uid,
+        profile_name,
+        profile_url: String::new(),
+    }
+}
+
+pub fn resolve_active_cluster(client: &ClientConfigFile) -> ActiveClusterResolution {
+    let prof_yaml = fs::read_to_string(clash_verge_profiles_yaml()).ok();
+    let prof_dir = clash_verge_dir().join("profiles");
+    resolve_active_cluster_from_yaml(
+        client,
+        prof_yaml.as_deref(),
+        prof_dir.is_dir().then_some(prof_dir.as_path()),
+    )
+}
+
+fn read_current_profile_uid() -> Option<String> {
+    let txt = fs::read_to_string(clash_verge_profiles_yaml()).ok()?;
+    parse_clash_verge_active_profile(&txt).map(|p| p.uid)
+}
+
+fn profiles_yaml_fingerprint() -> Option<(std::time::SystemTime, u64)> {
+    let meta = fs::metadata(clash_verge_profiles_yaml()).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+pub fn sync_isp_precheck_external(state: &Arc<AppState>) -> Option<String> {
+    let res = resolve_active_cluster(&state.cfg.client);
+    state.guard.inner.lock().active_cluster = Some(res.clone());
+    match res {
+        ActiveClusterResolution::ExternalProfile { profile_name, .. } => Some(profile_name),
+        _ => None,
+    }
+}
+
 struct GuardInner {
     last_net: NetworkState,
     env_exported: bool,
     gemini_zero_tun_ok: bool,
     claude_accel_ok: bool,
     tun_desired: bool,
+    active_cluster: Option<ActiveClusterResolution>,
     last_isp: String,
     last_relay_mode: String,
     last_slots: Vec<String>,
@@ -471,33 +803,6 @@ pub struct NetGuardState {
 
 impl NetGuardState {
     pub fn new(log: Arc<LogHub>) -> Self {
-        let isp_st = load_isp_state();
-        let last_isp = isp_st
-            .get("last_isp")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let last_relay_mode = {
-            let rt = current_runtime_relay_mode();
-            if rt != "unknown" {
-                rt
-            } else {
-                isp_st
-                    .get("last_relay_mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string()
-            }
-        };
-        let last_slots = isp_st
-            .get("last_slots")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
         Self {
             _log: log,
             inner: Mutex::new(GuardInner {
@@ -506,9 +811,10 @@ impl NetGuardState {
                 gemini_zero_tun_ok: check_gemini_prefs_ok(),
                 claude_accel_ok: check_claude_accel_ok(7899),
                 tun_desired: load_persisted_tun_mode().unwrap_or(false),
-                last_isp,
-                last_relay_mode,
-                last_slots,
+                active_cluster: None,
+                last_isp: String::new(),
+                last_relay_mode: "unknown".to_string(),
+                last_slots: Vec::new(),
                 last_sync_at: String::new(),
                 bulk_domains: load_learned_bulk(),
             }),
@@ -517,6 +823,21 @@ impl NetGuardState {
             accel_port: AtomicU16::new(7899),
             tls_http1: build_strict_tls_config(true),
         }
+    }
+
+    pub fn active_cluster_snapshot(&self, client: &ClientConfigFile) -> ActiveClusterResolution {
+        if let Some(cached) = self.inner.lock().active_cluster.clone() {
+            return cached;
+        }
+        let fresh = resolve_active_cluster(client);
+        let isp_state = load_isp_state();
+        let legacy_id = legacy_cluster_id(client);
+        let mut g = self.inner.lock();
+        if g.active_cluster.is_none() {
+            apply_cluster_state_to_inner(&mut g, &fresh, &isp_state, &legacy_id, true);
+            g.active_cluster = Some(fresh.clone());
+        }
+        g.active_cluster.clone().unwrap_or(fresh)
     }
 
     pub async fn current_network_json(&self) -> Value {
@@ -530,13 +851,27 @@ impl NetGuardState {
         } else {
             cached
         };
-        let rt_mode = current_runtime_relay_mode();
-        let (isp, stored_mode) = {
+        let is_external = self
+            .inner
+            .lock()
+            .active_cluster
+            .as_ref()
+            .map(|r| r.is_external())
+            .unwrap_or(false);
+        let (isp, relay_mode) = if is_external {
+            (String::new(), String::new())
+        } else {
+            let rt_mode = current_runtime_relay_mode();
             let mut g = self.inner.lock();
             if rt_mode != "unknown" {
                 g.last_relay_mode = rt_mode.clone();
             }
-            (g.last_isp.clone(), g.last_relay_mode.clone())
+            let mode = if rt_mode != "unknown" {
+                rt_mode
+            } else {
+                g.last_relay_mode.clone()
+            };
+            (g.last_isp.clone(), mode)
         };
         json!({
             "iface": ns.iface,
@@ -545,7 +880,7 @@ impl NetGuardState {
             "ip": ns.ip,
             "router": ns.router,
             "isp": isp,
-            "relay_mode": if rt_mode != "unknown" { rt_mode } else { stored_mode },
+            "relay_mode": relay_mode,
         })
     }
 
@@ -623,7 +958,7 @@ fn load_learned_bulk() -> HashMap<String, f64> {
     if let Some(obj) = v.get("domains").and_then(|d| d.as_object()) {
         for (k, val) in obj {
             if let (Some(dom), Some(ts)) = (normalize_bulk_host(k), val.as_f64()) {
-                if now - ts < BULK_LEARN_TTL_SEC && !should_skip_bulk_host(&dom, "") {
+                if now - ts < BULK_LEARN_TTL_SEC && !should_skip_bulk_host(&dom, &[]) {
                     out.insert(dom, ts);
                 }
             }
@@ -660,10 +995,12 @@ fn normalize_bulk_host(raw: &str) -> Option<String> {
     Some(s)
 }
 
-fn should_skip_bulk_host(host: &str, base_domain: &str) -> bool {
-    let base = base_domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    if !base.is_empty() && (host == base || host.ends_with(&format!(".{}", base))) {
-        return true;
+fn should_skip_bulk_host(host: &str, base_domains: &[String]) -> bool {
+    for raw_base in base_domains {
+        let base = normalize_domain_bare(raw_base);
+        if !base.is_empty() && (host == base || host.ends_with(&format!(".{}", base))) {
+            return true;
+        }
     }
     BULK_SKIP_HOST_SUFFIXES
         .iter()
@@ -672,6 +1009,13 @@ fn should_skip_bulk_host(host: &str, base_domain: &str) -> bool {
 
 async fn monitor_and_learn_bulk_downloads(state: &Arc<AppState>) {
     if state.cfg.no_gui_env {
+        return;
+    }
+    if state
+        .guard
+        .active_cluster_snapshot(&state.cfg.client)
+        .is_external()
+    {
         return;
     }
     let (st, body) = mihomo_request("GET", "/connections", None, 2.5).await;
@@ -685,7 +1029,7 @@ async fn monitor_and_learn_bulk_downloads(state: &Arc<AppState>) {
         return;
     };
 
-    let base_domain = &state.cfg.client.base_domain;
+    let base_domains = state.cfg.client.all_base_domains();
     let mut host_dl: HashMap<String, u64> = HashMap::new();
     for cn in conns {
         let dl = cn.get("download").and_then(|d| d.as_u64()).unwrap_or(0);
@@ -715,7 +1059,7 @@ async fn monitor_and_learn_bulk_downloads(state: &Arc<AppState>) {
         let Some(host) = normalize_bulk_host(raw_host) else {
             continue;
         };
-        if should_skip_bulk_host(&host, base_domain) {
+        if should_skip_bulk_host(&host, &base_domains) {
             continue;
         }
         *host_dl.entry(host).or_insert(0) += dl;
@@ -796,25 +1140,15 @@ fn try_acquire_flock(path: &Path) -> Option<FlockGuard> {
     }
 }
 
-fn build_no_proxy(client: &ClientConfigFile) -> String {
+/// 仅写入本机回环、私网 CIDR 与本地后缀防自环；所有业务域名与集群域名均跟随当前激活订阅分流。
+fn build_no_proxy(_client: &ClientConfigFile) -> String {
     let mut seen: HashSet<String> = HashSet::new();
     let mut items: Vec<String> = Vec::new();
-    let mut push = |raw: &str| {
-        let s = raw.trim().to_string();
+    for &entry in BASE_NO_PROXY {
+        let s = entry.trim().to_string();
         if !s.is_empty() && seen.insert(s.to_ascii_lowercase()) {
             items.push(s);
         }
-    };
-    for &entry in BASE_NO_PROXY {
-        push(entry);
-    }
-    let base = client.base_domain.trim().trim_start_matches('.');
-    if !base.is_empty() {
-        push(base);
-        push(&format!(".{}", base));
-    }
-    for extra in &client.extra_no_proxy {
-        push(extra);
     }
     items.join(",")
 }
@@ -1099,32 +1433,41 @@ pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
     let all_managed = (!http_en || is_managed_port(http_port))
         && (!https_en || is_managed_port(https_port))
         && (!socks_en || is_managed_port(socks_port));
-    if !any_upstream || !all_managed {
+    if !all_managed {
         return;
     }
     let Some(service) = resolve_active_network_service().await else {
         return;
     };
 
-    // Merge base_domain & extra_no_proxy into macOS bypass domains to avoid loops
-    let mut required_bypass: Vec<String> = Vec::new();
-    let base = state.cfg.client.base_domain.trim().trim_start_matches('.');
-    if !base.is_empty() {
-        required_bypass.push(format!("*.{}", base));
-        required_bypass.push(base.to_string());
+    // Subscription-first: proactively remove legacy cluster base domains & extra_no_proxy
+    // from macOS system proxy bypass list so every public domain routes through the active subscription.
+    let mut stale_bypass: HashSet<String> = HashSet::new();
+    for base in state.cfg.client.all_base_domains() {
+        let b = base.trim().to_ascii_lowercase();
+        if !b.is_empty() {
+            stale_bypass.insert(format!("*.{}", b));
+            stale_bypass.insert(format!(".{}", b));
+            stale_bypass.insert(b);
+        }
     }
     for raw in &state.cfg.client.extra_no_proxy {
-        let s = raw.trim();
+        let s = raw.trim().to_ascii_lowercase();
         if s.is_empty() {
             continue;
         }
-        if let Some(stripped) = s.strip_prefix('.') {
-            required_bypass.push(format!("*.{}", stripped));
-        } else {
-            required_bypass.push(s.to_string());
+        let bare = s.trim_start_matches("*.").trim_start_matches('.');
+        if matches!(bare, "localhost" | "127.0.0.1" | "::1" | "local" | "lan" | "internal" | "home.arpa")
+            || bare.contains('/')
+        {
+            continue;
         }
+        stale_bypass.insert(s.clone());
+        stale_bypass.insert(bare.to_string());
+        stale_bypass.insert(format!("*.{}", bare));
+        stale_bypass.insert(format!(".{}", bare));
     }
-    if !required_bypass.is_empty() {
+    if !stale_bypass.is_empty() {
         if let Ok(Ok(o)) = tokio::time::timeout(
             Duration::from_secs(3),
             Command::new("/usr/sbin/networksetup")
@@ -1135,25 +1478,41 @@ pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
         )
         .await
         {
-            let mut cur: Vec<String> = String::from_utf8_lossy(&o.stdout)
+            let cur: Vec<String> = String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.starts_with("There aren't any"))
                 .map(str::to_string)
                 .collect();
-            let mut changed = false;
-            for req in &required_bypass {
-                if !cur.iter().any(|c| c.eq_ignore_ascii_case(req)) {
-                    cur.push(req.clone());
-                    changed = true;
-                }
-            }
-            if changed {
+            let cleaned: Vec<String> = cur
+                .iter()
+                .filter(|c| !stale_bypass.contains(&c.to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            if cleaned.len() != cur.len() {
+                let removed_cnt = cur.len() - cleaned.len();
                 let mut args = vec!["-setproxybypassdomains".to_string(), service.clone()];
-                args.extend(cur);
+                if cleaned.is_empty() {
+                    args.push("*.local".to_string());
+                    args.push("169.254/16".to_string());
+                } else {
+                    args.extend(cleaned);
+                }
                 let _ = run_networksetup(&args).await;
+                state.log.info(
+                    "net_guard",
+                    format!(
+                        "Cleaned {} legacy bypass domain(s) from macOS System Proxy ({}); all public domains now follow subscription",
+                        removed_cnt,
+                        service
+                    ),
+                );
             }
         }
+    }
+
+    if !any_upstream {
+        return;
     }
 
     let port_s = smart_port.to_string();
@@ -1376,14 +1735,43 @@ fn group_probe_url(grp: &str, relay_mode: &str, landing_host: &str) -> String {
 
 async fn probe_mihomo_groups(log: Arc<LogHub>, landing_host: String, verbose: bool) {
     let mode = current_runtime_relay_mode();
+    let mut target_groups: Vec<String> = Vec::new();
+    let (st_px, body_px) = mihomo_request("GET", "/proxies", None, 2.0).await;
+    if st_px == 200 {
+        if let Ok(v) = serde_json::from_str::<Value>(&body_px) {
+            if let Some(pmap) = v.get("proxies").and_then(|p| p.as_object()) {
+                for &grp in PROBE_GROUPS {
+                    if pmap.contains_key(grp) {
+                        target_groups.push(grp.to_string());
+                    }
+                }
+                if target_groups.is_empty() {
+                    for (name, info) in pmap {
+                        let ty = info.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if matches!(ty, "URLTest" | "Fallback")
+                            && !matches!(name.as_str(), "GLOBAL" | "DIRECT" | "REJECT")
+                        {
+                            target_groups.push(name.clone());
+                            if target_groups.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if target_groups.is_empty() {
+        return;
+    }
     let mut handles = Vec::new();
-    for &grp in PROBE_GROUPS {
+    for grp in target_groups {
         let m = mode.clone();
         let lh = landing_host.clone();
         let l = Arc::clone(&log);
         handles.push(tokio::spawn(async move {
-            let q = urlencoding::encode(grp);
-            let probe = group_probe_url(grp, &m, &lh);
+            let q = urlencoding::encode(&grp);
+            let probe = group_probe_url(&grp, &m, &lh);
             let u = urlencoding::encode(&probe);
             let path = format!("/group/{}/delay?url={}&timeout=4000", q, u);
             let (st, body) = mihomo_request("GET", &path, None, 6.5).await;
@@ -1458,7 +1846,14 @@ pub async fn heal_after_switch(state: &Arc<AppState>, reason: &str, ns: NetworkS
     }
 
     let log_clone = Arc::clone(&state.log);
-    let lh = state.cfg.client.landing_host.clone();
+    let active_res = state.guard.active_cluster_snapshot(&state.cfg.client);
+    let lh = match active_res {
+        ActiveClusterResolution::ExternalProfile { .. } => String::new(),
+        other => other
+            .cluster()
+            .map(|c| c.landing_host.clone())
+            .unwrap_or_default(),
+    };
     tokio::spawn(async move {
         probe_mihomo_groups(log_clone, lh, true).await;
     });
@@ -1504,9 +1899,10 @@ pub async fn set_tun_mode(state: &Arc<AppState>, enable: bool) -> Value {
         let mut updated = replace_or_insert_tun_block(&cur_rt, enable);
         if enable {
             updated = ensure_tun_antiloop_rule(&updated);
+            let base_domains = state.cfg.client.all_base_domains();
             let sanitized = sanitize_tun_direct_bypass_domains(
                 &updated,
-                &state.cfg.client.base_domain,
+                &base_domains,
                 &state.cfg.client.extra_no_proxy,
             );
             if sanitized != updated {
@@ -1687,6 +2083,32 @@ pub fn trigger_isp_sync_async(state: Arc<AppState>, reason: &str, force_telemetr
     true
 }
 
+const LEGACY_ISP_KEYS: &[&str] = &[
+    "last_isp",
+    "last_relay_mode",
+    "last_slots",
+    "last_sub_digest",
+    "last_telemetry_ts_by_isp",
+];
+
+fn legacy_cluster_id(client: &ClientConfigFile) -> String {
+    let top = normalize_domain_bare(&client.base_domain);
+    if !top.is_empty() {
+        top
+    } else {
+        client
+            .all_clusters()
+            .into_iter()
+            .next()
+            .map(|c| c.id)
+            .unwrap_or_default()
+    }
+}
+
+fn default_cluster_isp_entry() -> Value {
+    json!({"last_isp": "", "last_relay_mode": "unknown", "last_slots": [], "last_telemetry_ts_by_isp": {}})
+}
+
 fn load_isp_state() -> Value {
     let p = isp_state_path();
     if let Ok(txt) = fs::read_to_string(&p) {
@@ -1696,7 +2118,128 @@ fn load_isp_state() -> Value {
             }
         }
     }
-    json!({"last_isp": "", "last_relay_mode": "unknown", "last_slots": [], "last_telemetry_ts_by_isp": {}})
+    json!({"clusters": {}})
+}
+
+fn migrate_legacy_isp_state(state: &mut Value, legacy_id: &str) -> bool {
+    if !state.is_object() {
+        *state = json!({"clusters": {}});
+        return true;
+    }
+    let root = state.as_object_mut().unwrap();
+    let has_legacy = LEGACY_ISP_KEYS.iter().any(|k| root.contains_key(*k));
+    if !has_legacy {
+        if !root.get("clusters").map(|v| v.is_object()).unwrap_or(false) {
+            root.insert("clusters".to_string(), json!({}));
+            return true;
+        }
+        return false;
+    }
+    let mut legacy_entry = default_cluster_isp_entry();
+    if let Some(obj) = legacy_entry.as_object_mut() {
+        for &k in LEGACY_ISP_KEYS {
+            if let Some(v) = root.remove(k) {
+                obj.insert(k.to_string(), v);
+            }
+        }
+    }
+    if !root.get("clusters").map(|v| v.is_object()).unwrap_or(false) {
+        root.insert("clusters".to_string(), json!({}));
+    }
+    if !legacy_id.is_empty() {
+        if let Some(clusters) = root.get_mut("clusters").and_then(|v| v.as_object_mut()) {
+            clusters.entry(legacy_id.to_string()).or_insert(legacy_entry);
+        }
+    }
+    true
+}
+
+fn read_cluster_isp_entry(state: &Value, cluster_id: &str, legacy_id: &str) -> Value {
+    if let Some(clusters) = state.get("clusters").and_then(|v| v.as_object()) {
+        if let Some(entry) = clusters.get(cluster_id) {
+            if entry.is_object() {
+                return entry.clone();
+            }
+        }
+    }
+    // 仅允许旧单集群归属 `legacy_id` 定向回退读取旧顶层字段，严禁串给其他新集群。
+    let has_legacy = LEGACY_ISP_KEYS.iter().any(|k| state.get(*k).is_some());
+    if has_legacy && !legacy_id.is_empty() && cluster_id == legacy_id {
+        let mut entry = default_cluster_isp_entry();
+        if let Some(obj) = entry.as_object_mut() {
+            for &k in LEGACY_ISP_KEYS {
+                if let Some(v) = state.get(k) {
+                    obj.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        return entry;
+    }
+    default_cluster_isp_entry()
+}
+
+fn write_cluster_isp_entry(state: &mut Value, cluster_id: &str, legacy_id: &str, entry: Value) {
+    migrate_legacy_isp_state(state, legacy_id);
+    if let Some(clusters) = state.get_mut("clusters").and_then(|v| v.as_object_mut()) {
+        clusters.insert(cluster_id.to_string(), entry);
+    }
+}
+
+fn apply_cluster_state_to_inner(
+    g: &mut GuardInner,
+    res: &ActiveClusterResolution,
+    isp_state: &Value,
+    legacy_id: &str,
+    check_runtime_mode: bool,
+) {
+    match res {
+        ActiveClusterResolution::ExternalProfile { .. } => {
+            g.last_isp.clear();
+            g.last_relay_mode.clear();
+            g.last_slots.clear();
+            g.last_sync_at.clear();
+        }
+        other => {
+            let Some(cluster) = other.cluster() else {
+                g.last_isp.clear();
+                g.last_relay_mode = "unknown".to_string();
+                g.last_slots.clear();
+                g.last_sync_at.clear();
+                return;
+            };
+            let entry = read_cluster_isp_entry(isp_state, &cluster.id, legacy_id);
+            g.last_isp = entry
+                .get("last_isp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let stored_mode = entry
+                .get("last_relay_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            g.last_relay_mode = if check_runtime_mode {
+                let rt = current_runtime_relay_mode();
+                if rt != "unknown" {
+                    rt
+                } else {
+                    stored_mode
+                }
+            } else {
+                stored_mode
+            };
+            g.last_slots = entry
+                .get("last_slots")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            g.last_sync_at.clear();
+        }
+    }
 }
 
 fn save_isp_state(val: &Value) {
@@ -1706,7 +2249,7 @@ fn save_isp_state(val: &Value) {
 }
 
 fn url_matches_base_domain(raw_url: &str, base_domain: &str) -> bool {
-    let base = base_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let base = normalize_domain_bare(base_domain);
     if base.is_empty() {
         return false;
     }
@@ -1720,46 +2263,6 @@ fn url_matches_base_domain(raw_url: &str, base_domain: &str) -> bool {
     (h == base || h.ends_with(&format!(".{}", base)))
         && parsed.path().contains("/sub/")
         && parsed.path().contains("clash")
-}
-
-fn discover_sub_and_profile(client: &ClientConfigFile) -> (String, Option<PathBuf>) {
-    static RE_URL: OnceLock<Regex> = OnceLock::new();
-    let re_url = RE_URL.get_or_init(|| Regex::new(r"(?m)^\s*url:\s*(https?://[^\s]+)").unwrap());
-
-    let mut sub_url = client.sub_url_cf.trim().to_string();
-    if sub_url.is_empty() {
-        sub_url = client.sub_url_direct.trim().to_string();
-    }
-    let mut profile_path = None;
-    let base = client.base_domain.trim();
-    if !base.is_empty() {
-        let prof_yaml = clash_verge_profiles_yaml();
-        if let Ok(txt) = fs::read_to_string(&prof_yaml) {
-            let re_blk = Regex::new(r"(?m)^-\s+uid:\s*").unwrap();
-            for blk in re_blk.split(&txt).skip(1) {
-                let uid = blk
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'');
-                if let Some(c) = re_url.captures(blk) {
-                    let u = c[1].trim().trim_matches(|ch| ch == '"' || ch == '\'');
-                    if url_matches_base_domain(u, base) {
-                        if sub_url.is_empty() {
-                            sub_url = u.to_string();
-                        }
-                        let cand = clash_verge_dir().join("profiles").join(format!("{}.yaml", uid));
-                        if cand.exists() {
-                            profile_path = Some(cand);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    (sub_url, profile_path)
 }
 
 fn extract_cf_slots(yaml_txt: &str) -> Vec<String> {
@@ -1925,7 +2428,10 @@ fn is_protected_ai_stream(cn: &Value) -> bool {
     if let Some(chains) = cn.get("chains").and_then(|c| c.as_array()) {
         for ch in chains {
             if let Some(s) = ch.as_str() {
-                if PROTECTED_STREAM_GROUPS.contains(&s) {
+                if PROTECTED_STREAM_GROUPS.contains(&s)
+                    || s.contains("实时远程")
+                    || s.to_ascii_lowercase().contains("ai")
+                {
                     return true;
                 }
             }
@@ -2001,14 +2507,16 @@ async fn close_stale_relay_connections(log: &Arc<LogHub>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn merge_and_reload_subscription(
     sub_txt: &str,
     profile_path: Option<&Path>,
+    expected_profile_uid: Option<&str>,
     smart_port: u16,
     hedge_port: u16,
     desired_tun: bool,
     landing_host: &str,
-    base_domain: &str,
+    base_domains: &[String],
     extra_no_proxy: &[String],
     log: &Arc<LogHub>,
 ) -> bool {
@@ -2060,7 +2568,7 @@ async fn merge_and_reload_subscription(
 
     merged = replace_or_insert_tun_block(&merged, desired_tun);
     merged = ensure_tun_antiloop_rule(&merged);
-    merged = sanitize_tun_direct_bypass_domains(&merged, base_domain, extra_no_proxy);
+    merged = sanitize_tun_direct_bypass_domains(&merged, base_domains, extra_no_proxy);
 
     if !merged.contains("external-controller-unix:") {
         merged = format!("external-controller-unix: {}\n{}", sock_path.display(), merged);
@@ -2106,6 +2614,21 @@ async fn merge_and_reload_subscription(
             merged = re_cf_rule
                 .replace(&merged, "${1}  - RULE-SET,learned-bulk,📺 视频与大流量分流\n")
                 .into_owned();
+        }
+    }
+
+    if let Some(expected_uid) = expected_profile_uid {
+        let cur_uid = read_current_profile_uid();
+        if cur_uid.as_deref() != Some(expected_uid) {
+            log.warn(
+                "net_guard",
+                format!(
+                    "Aborted subscription write/reload: active Clash profile switched ({} -> {})",
+                    expected_uid,
+                    cur_uid.as_deref().unwrap_or("none")
+                ),
+            );
+            return false;
         }
     }
 
@@ -2195,15 +2718,19 @@ async fn probe_single_cf_ip(
     Some((ip, rtt_ms))
 }
 
-async fn probe_and_report_cf_telemetry(state: &Arc<AppState>, isp: &str, sub_url: &str) -> bool {
-    let client = &state.cfg.client;
-    let console_urls = client.effective_console_urls();
-    let bearer_token = client.api_bearer_token.trim();
-    let edge_host = client.edge_host.trim();
+async fn probe_and_report_cf_telemetry(
+    state: &Arc<AppState>,
+    cluster: &ClusterProfile,
+    isp: &str,
+    sub_url: &str,
+) -> bool {
+    let console_urls = cluster.effective_console_urls();
+    let bearer_token = cluster.api_bearer_token.trim();
+    let edge_host = cluster.edge_host.trim();
     if console_urls.is_empty()
         || bearer_token.is_empty()
         || edge_host.is_empty()
-        || client.cf_probe_seeds.is_empty()
+        || cluster.cf_probe_seeds.is_empty()
     {
         return false;
     }
@@ -2216,7 +2743,7 @@ async fn probe_and_report_cf_telemetry(state: &Arc<AppState>, isp: &str, sub_url
 
     let mut seen = HashSet::new();
     let mut seeds = Vec::new();
-    for s in &client.cf_probe_seeds {
+    for s in &cluster.cf_probe_seeds {
         let ip = s.trim();
         if ip.parse::<Ipv4Addr>().is_ok() && seen.insert(ip.to_string()) {
             seeds.push(ip.to_string());
@@ -2339,32 +2866,87 @@ pub async fn sync_isp_subscription_and_telemetry(
 }
 
 async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bool) -> bool {
-    let (sub_url, profile_path) = discover_sub_and_profile(&state.cfg.client);
+    let active = resolve_active_cluster(&state.cfg.client);
+    {
+        let mut g = state.guard.inner.lock();
+        g.active_cluster = Some(active.clone());
+    }
+
+    let (cluster, profile_uid, profile_url, profile_path) = match active {
+        ActiveClusterResolution::ExternalProfile { profile_name, .. } => {
+            state.log.info(
+                "net_guard",
+                format!(
+                    "ISP sync skipped ({}): active Clash profile is external ({})",
+                    reason, profile_name
+                ),
+            );
+            let mut g = state.guard.inner.lock();
+            g.last_isp.clear();
+            g.last_relay_mode.clear();
+            g.last_slots.clear();
+            g.last_sync_at.clear();
+            return false;
+        }
+        ActiveClusterResolution::Matched {
+            cluster,
+            profile_uid,
+            profile_url,
+            profile_path,
+            ..
+        } => (cluster, Some(profile_uid), profile_url, profile_path),
+        ActiveClusterResolution::UnavailableFallback(Some(cluster)) => {
+            (cluster, None, String::new(), None)
+        }
+        ActiveClusterResolution::UnavailableFallback(None) => {
+            state.log.info(
+                "net_guard",
+                format!("ISP sync skipped ({}): no cluster configured", reason),
+            );
+            return false;
+        }
+    };
+
+    let cluster_id = cluster.id.clone();
+    let legacy_id = legacy_cluster_id(&state.cfg.client);
+    let mut sub_url = cluster.sub_url_cf.trim().to_string();
+    if sub_url.is_empty() {
+        sub_url = cluster.sub_url_direct.trim().to_string();
+    }
+    if sub_url.is_empty() {
+        sub_url = profile_url.trim().to_string();
+    }
     if sub_url.is_empty() {
         state.log.info(
             "net_guard",
-            format!("ISP sync skipped ({}): subscription URL not configured", reason),
+            format!(
+                "ISP sync skipped ({}): subscription URL not configured for cluster {}",
+                reason, cluster.base_domain
+            ),
         );
         return false;
     }
 
     let mut candidates = vec![sub_url.clone()];
-    let direct_alt = state.cfg.client.sub_url_direct.trim().to_string();
+    let direct_alt = cluster.sub_url_direct.trim().to_string();
     if !direct_alt.is_empty() && direct_alt != sub_url {
         candidates.push(direct_alt);
     }
 
     if force_telemetry {
-        let isp_hint = load_isp_state()
+        let isp_state_pre = load_isp_state();
+        let entry_pre = read_cluster_isp_entry(&isp_state_pre, &cluster_id, &legacy_id);
+        let isp_hint = entry_pre
             .get("last_isp")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_string();
-        if probe_and_report_cf_telemetry(state, &isp_hint, &sub_url).await {
+        if probe_and_report_cf_telemetry(state, &cluster, &isp_hint, &sub_url).await {
             let mut st_pre = load_isp_state();
-            if let Some(obj) = st_pre.as_object_mut() {
+            let mut entry = read_cluster_isp_entry(&st_pre, &cluster_id, &legacy_id);
+            if let Some(obj) = entry.as_object_mut() {
                 if !obj
                     .get("last_telemetry_ts_by_isp")
                     .map(|v| v.is_object())
@@ -2379,6 +2961,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
                     tm.insert(isp_hint, json!(unix_now_secs()));
                 }
             }
+            write_cluster_isp_entry(&mut st_pre, &cluster_id, &legacy_id, entry);
             save_isp_state(&st_pre);
         }
     }
@@ -2433,13 +3016,14 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
     let new_mode = extract_relay_mode(&sub_txt);
     let new_digest = normalized_sub_digest(&sub_txt);
 
-    let mut isp_state = load_isp_state();
-    let prev_isp = isp_state
+    let mut isp_root = load_isp_state();
+    let mut cluster_state = read_cluster_isp_entry(&isp_root, &cluster_id, &legacy_id);
+    let prev_isp = cluster_state
         .get("last_isp")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let prev_digest = isp_state
+    let prev_digest = cluster_state
         .get("last_sub_digest")
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -2476,8 +3060,9 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
     state.log.info(
         "net_guard",
         format!(
-            "ISP check ({}): isp={} (prev={}), relay_mode={} (prev={}), content_changed={} (missing_inject={})",
+            "ISP check ({}, cluster={}): isp={} (prev={}), relay_mode={} (prev={}), content_changed={} (missing_inject={})",
             reason,
+            cluster.base_domain,
             detected_isp,
             if prev_isp.is_empty() { "none" } else { &prev_isp },
             new_mode,
@@ -2491,28 +3076,52 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         || isp_changed
         || mode_changed
         || content_changed
-        || matches!(reason, "manual-cli" | "heal-hedge-listener" | "app-action-sync");
+        || matches!(
+            reason,
+            "manual-cli" | "heal-hedge-listener" | "app-action-sync" | "profile-switch"
+        );
     let mut reload_ok = true;
     if should_reload {
+        if let Some(ref expected_uid) = profile_uid {
+            let cur_uid = read_current_profile_uid();
+            if cur_uid.as_deref() != Some(expected_uid.as_str()) {
+                state.log.warn(
+                    "net_guard",
+                    format!(
+                        "ISP sync aborted before merge ({}): active Clash profile changed ({} -> {})",
+                        reason,
+                        expected_uid,
+                        cur_uid.as_deref().unwrap_or("none")
+                    ),
+                );
+                return false;
+            }
+        }
         let desired_tun = state.guard.inner.lock().tun_desired;
+        let all_base_domains = state.cfg.client.all_base_domains();
         reload_ok = merge_and_reload_subscription(
             &sub_txt,
             profile_path.as_deref(),
+            profile_uid.as_deref(),
             state.cfg.smart_port,
             state.cfg.client.hedged_escape_port,
             desired_tun,
-            &state.cfg.client.landing_host,
-            &state.cfg.client.base_domain,
+            &cluster.landing_host,
+            &all_base_domains,
             &state.cfg.client.extra_no_proxy,
             &state.log,
         )
         .await;
-        if reload_ok && mode_changed && cur_mode != "unknown" {
-            close_stale_relay_connections(&state.log).await;
+        if reload_ok {
+            state.smart.invalidate_subscription_rules();
+            state.smart.refresh_subscription_rules().await;
+            if mode_changed && cur_mode != "unknown" {
+                close_stale_relay_connections(&state.log).await;
+            }
         }
     }
 
-    let last_tele_ts = isp_state
+    let last_tele_ts = cluster_state
         .get("last_telemetry_ts_by_isp")
         .and_then(|m| m.get(&detected_isp))
         .and_then(|v| v.as_f64())
@@ -2522,7 +3131,23 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         || (matches!(detected_isp.as_str(), "ct" | "cmcc" | "cu" | "default")
             && (isp_changed || (now_ts - last_tele_ts >= TELEMETRY_INTERVAL_SEC)));
 
-    if let Some(obj) = isp_state.as_object_mut() {
+    if let Some(ref expected_uid) = profile_uid {
+        let cur_uid = read_current_profile_uid();
+        if cur_uid.as_deref() != Some(expected_uid.as_str()) {
+            state.log.warn(
+                "net_guard",
+                format!(
+                    "ISP sync skipped final state update ({}): active Clash profile changed ({} -> {})",
+                    reason,
+                    expected_uid,
+                    cur_uid.as_deref().unwrap_or("none")
+                ),
+            );
+            return false;
+        }
+    }
+
+    if let Some(obj) = cluster_state.as_object_mut() {
         obj.insert("last_isp".to_string(), Value::String(detected_isp.clone()));
         obj.insert(
             "last_relay_mode".to_string(),
@@ -2543,7 +3168,8 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
             obj.insert("last_telemetry_ts_by_isp".to_string(), json!({}));
         }
     }
-    save_isp_state(&isp_state);
+    write_cluster_isp_entry(&mut isp_root, &cluster_id, &legacy_id, cluster_state.clone());
+    save_isp_state(&isp_root);
 
     {
         let mut g = state.guard.inner.lock();
@@ -2554,14 +3180,20 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
     }
 
     if should_probe && !force_telemetry {
-        if probe_and_report_cf_telemetry(state, &detected_isp, &sub_url).await {
-            if let Some(tm) = isp_state
+        if let Some(ref expected_uid) = profile_uid {
+            if read_current_profile_uid().as_deref() != Some(expected_uid.as_str()) {
+                return false;
+            }
+        }
+        if probe_and_report_cf_telemetry(state, &cluster, &detected_isp, &sub_url).await {
+            if let Some(tm) = cluster_state
                 .get_mut("last_telemetry_ts_by_isp")
                 .and_then(|v| v.as_object_mut())
             {
                 tm.insert(detected_isp, json!(unix_now_secs()));
             }
-            save_isp_state(&isp_state);
+            write_cluster_isp_entry(&mut isp_root, &cluster_id, &legacy_id, cluster_state);
+            save_isp_state(&isp_root);
         }
     }
     true
@@ -2593,6 +3225,13 @@ pub async fn ensure_tun_mode_aligned(state: &Arc<AppState>) {
 }
 
 async fn ensure_hedge_listener_alive(state: &Arc<AppState>) {
+    if state
+        .guard
+        .active_cluster_snapshot(&state.cfg.client)
+        .is_external()
+    {
+        return;
+    }
     let port = state.cfg.client.hedged_escape_port;
     if port == 0 || is_tcp_port_open("127.0.0.1", port, 200).await {
         return;
@@ -2622,9 +3261,52 @@ pub async fn run(state: Arc<AppState>) {
     state.guard.inner.lock().last_net = last_state.clone();
 
     let desired_tun = load_persisted_tun_mode().unwrap_or(state.cfg.client.tun_enable);
+    let initial_cluster = resolve_active_cluster(&state.cfg.client);
+    let mut initial_isp_state = load_isp_state();
+    let legacy_id = legacy_cluster_id(&state.cfg.client);
+    if migrate_legacy_isp_state(&mut initial_isp_state, &legacy_id) && !state.cfg.no_gui_env {
+        save_isp_state(&initial_isp_state);
+    }
     {
         let mut g = state.guard.inner.lock();
         g.tun_desired = desired_tun;
+        apply_cluster_state_to_inner(&mut g, &initial_cluster, &initial_isp_state, &legacy_id, true);
+        g.active_cluster = Some(initial_cluster.clone());
+    }
+    match &initial_cluster {
+        ActiveClusterResolution::Matched {
+            cluster,
+            profile_name,
+            ..
+        } => {
+            state.log.info(
+                "net_guard",
+                format!(
+                    "Active Clash profile matched cluster {} ({}, profile={})",
+                    cluster.label, cluster.base_domain, profile_name
+                ),
+            );
+        }
+        ActiveClusterResolution::ExternalProfile { profile_name, .. } => {
+            state.log.info(
+                "net_guard",
+                format!(
+                    "Active Clash profile is external ({}); Kuroshio ISP sync & AI learning paused",
+                    profile_name
+                ),
+            );
+        }
+        ActiveClusterResolution::UnavailableFallback(opt) => {
+            if let Some(c) = opt {
+                state.log.info(
+                    "net_guard",
+                    format!(
+                        "Clash profiles.yaml unavailable; fallback cluster {} ({})",
+                        c.label, c.base_domain
+                    ),
+                );
+            }
+        }
     }
 
     if state.cfg.no_gui_env {
@@ -2702,6 +3384,116 @@ pub async fn run(state: Arc<AppState>) {
                         if last_isp_sync.elapsed() >= PERIODIC_ISP_SYNC_SEC {
                             last_isp_sync = Instant::now();
                             let _ = trigger_isp_sync_async(Arc::clone(&st), "periodic-15m", false);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 2s lightweight Clash Verge profiles.yaml watcher (auto-follows active cluster)
+    {
+        let st = Arc::clone(&state);
+        let init_key = initial_cluster.cache_key();
+        tokio::spawn(async move {
+            let mut rx = st.shutdown_rx.clone();
+            let mut last_fp = profiles_yaml_fingerprint();
+            let mut last_key = init_key;
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        let cur_fp = profiles_yaml_fingerprint();
+                        if cur_fp == last_fp {
+                            continue;
+                        }
+                        last_fp = cur_fp;
+                        let next = resolve_active_cluster(&st.cfg.client);
+                        let next_key = next.cache_key();
+                        if next_key == last_key {
+                            st.guard.inner.lock().active_cluster = Some(next);
+                            continue;
+                        }
+                        let isp_root = load_isp_state();
+                        let legacy_id = legacy_cluster_id(&st.cfg.client);
+                        {
+                            let mut g = st.guard.inner.lock();
+                            apply_cluster_state_to_inner(&mut g, &next, &isp_root, &legacy_id, false);
+                            g.active_cluster = Some(next.clone());
+                        }
+                        last_key = next_key.clone();
+                        st.smart.invalidate_subscription_rules();
+                        let st_rules = Arc::clone(&st);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            st_rules.smart.refresh_subscription_rules().await;
+                        });
+                        match next {
+                            ActiveClusterResolution::Matched {
+                                cluster,
+                                profile_name,
+                                ..
+                            } => {
+                                st.log.info(
+                                    "net_guard",
+                                    format!(
+                                        "Active Clash profile switched to cluster {} ({}, profile={}); scheduling sync",
+                                        cluster.label, cluster.base_domain, profile_name
+                                    ),
+                                );
+                                let st_sync = Arc::clone(&st);
+                                let expected_key = next_key;
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                                    if st_sync.is_shutting_down() {
+                                        return;
+                                    }
+                                    let still_same = st_sync
+                                        .guard
+                                        .inner
+                                        .lock()
+                                        .active_cluster
+                                        .as_ref()
+                                        .map(|r| r.cache_key() == expected_key)
+                                        .unwrap_or(false);
+                                    if still_same {
+                                        let _ = trigger_isp_sync_async(
+                                            st_sync,
+                                            "profile-switch",
+                                            false,
+                                        );
+                                    }
+                                });
+                            }
+                            ActiveClusterResolution::ExternalProfile { profile_name, .. } => {
+                                st.log.info(
+                                    "net_guard",
+                                    format!(
+                                        "Active Clash profile switched to external ({}); pausing Kuroshio ISP sync & AI learning",
+                                        profile_name
+                                    ),
+                                );
+                            }
+                            ActiveClusterResolution::UnavailableFallback(opt) => {
+                                if let Some(c) = opt {
+                                    st.log.info(
+                                        "net_guard",
+                                        format!(
+                                            "Active Clash profile unavailable; fallback cluster {} ({})",
+                                            c.label, c.base_domain
+                                        ),
+                                    );
+                                } else {
+                                    st.log.info(
+                                        "net_guard",
+                                        "Active Clash profile unavailable; no fallback cluster",
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -2832,11 +3624,18 @@ pub async fn run(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        replace_or_insert_tun_block, sanitize_tun_direct_bypass_domains, should_skip_bulk_host,
+        parse_clash_verge_active_profile, read_cluster_isp_entry, replace_or_insert_tun_block,
+        resolve_active_cluster_from_yaml, sanitize_tun_direct_bypass_domains,
+        should_skip_bulk_host, write_cluster_isp_entry, ActiveClusterResolution,
     };
+    use crate::{ClientConfigFile, ClusterProfileConfig};
+    use serde_json::json;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn bulk_skip_protects_github_play_and_apple_cdns() {
+        let base_domains = vec!["example.com".to_string(), "example.org".to_string()];
         for host in [
             "release-assets.githubusercontent.com",
             "rr2---sn-oguelnsl.xn--ngstr-lra8j.com",
@@ -2845,10 +3644,16 @@ mod tests {
             "updates.cdn-apple.com",
             "rt.turns.goog",
             "daily-cloudcode-pa.googleapis.com",
+            "edge.example.com",
+            "lax.example.org",
         ] {
-            assert!(should_skip_bulk_host(host, ""), "expected skip for {}", host);
+            assert!(
+                should_skip_bulk_host(host, &base_domains),
+                "expected skip for {}",
+                host
+            );
         }
-        assert!(!should_skip_bulk_host("downloads.example.org", ""));
+        assert!(!should_skip_bulk_host("downloads.example.net", &base_domains));
     }
 
     #[test]
@@ -2921,7 +3726,8 @@ rules:
             ".example.org".to_string(),
             ".internal.local".to_string(),
         ];
-        let cleaned = sanitize_tun_direct_bypass_domains(sample, "example.org", &extra);
+        let base_domains = vec!["example.org".to_string(), "example.net".to_string()];
+        let cleaned = sanitize_tun_direct_bypass_domains(sample, &base_domains, &extra);
         let skip_start = cleaned.find("  skip-domain:\n").unwrap();
         let dns_start = cleaned.find("\ndns:\n").unwrap();
         let skip_blk = &cleaned[skip_start..dns_start];
@@ -2930,7 +3736,7 @@ rules:
         assert!(skip_blk.contains("\"+.example.org\""));
         assert!(!skip_blk.contains("portal.example.com"));
         assert!(!skip_blk.contains("corp.example.cn"));
-        assert!(!skip_blk.contains("git.example.net"));
+        assert!(skip_blk.contains("\"+.git.example.net\""));
         assert!(skip_blk.contains("\"+.intranet\""));
 
         let fip_start = cleaned.find("  fake-ip-filter:\n").unwrap();
@@ -2943,7 +3749,7 @@ rules:
         assert!(fip_blk.contains("\"+.turns.goog\""));
         assert!(!fip_blk.contains("portal.example.com"));
         assert!(!fip_blk.contains("corp.example.cn"));
-        assert!(!fip_blk.contains("git.example.net"));
+        assert!(fip_blk.contains("\"*.git.example.net\""));
 
         assert!(cleaned.contains("\"+.portal.example.com\":\n      - https://dns.alidns.com/dns-query"));
         assert!(cleaned.contains("  - DOMAIN-SUFFIX,portal.example.com,DIRECT"));
@@ -2958,5 +3764,233 @@ rules:
         let merged_rt = "proxies:\n  - name: test\n    type: vless\n    server: 198.51.100.10\nrule-providers:\n  learned-bulk:\n    type: http\nrules:\n  - RULE-SET,learned-bulk,DIRECT\n  - MATCH,DIRECT\n";
         assert_eq!(super::normalized_sub_digest(raw_sub), super::normalized_sub_digest(raw_sub_comment));
         assert_ne!(super::normalized_sub_digest(raw_sub), super::normalized_sub_digest(merged_rt));
+    }
+
+    #[test]
+    fn parse_clash_verge_active_profile_skips_nested_selected_names() {
+        let yaml = "\
+current: 'R_CUR'
+items:
+- uid: R_OTHER
+  type: remote
+  name: other.yaml
+  file: R_OTHER.yaml
+  url: https://other.example.net/sub/aaa/clash.yaml
+- uid: R_CUR
+  type: remote
+  name: Kuroshio-LAX.yaml
+  file: R_CUR.yaml
+  url: https://edge.example.org/sub/demo123/clash.yaml?flag=1
+  selected:
+  - name: 🚀 节点选择
+    now: US-1
+  - name: 🤖 AI 服务
+    now: US-2
+";
+        let active = parse_clash_verge_active_profile(yaml).expect("should parse current");
+        assert_eq!(active.uid, "R_CUR");
+        assert_eq!(active.name, "Kuroshio-LAX.yaml");
+        assert_eq!(active.file, "R_CUR.yaml");
+        assert_eq!(
+            active.url,
+            "https://edge.example.org/sub/demo123/clash.yaml?flag=1"
+        );
+        assert!(parse_clash_verge_active_profile("current: null\nitems: []\n").is_none());
+    }
+
+    #[test]
+    fn resolve_active_cluster_handles_remote_external_local_and_fallback() {
+        let client = ClientConfigFile {
+            base_domain: "example.com".to_string(),
+            cluster_label: "JP Cluster".to_string(),
+            edge_host: "edge.example.com".to_string(),
+            landing_host: "jp.example.com".to_string(),
+            sub_url_cf: "https://edge.example.com/sub/jp-tok/clash.yaml".to_string(),
+            clusters: vec![ClusterProfileConfig {
+                label: "US Cluster".to_string(),
+                base_domain: "example.org".to_string(),
+                edge_host: "edge.example.org".to_string(),
+                landing_host: "us.example.org".to_string(),
+                sub_url_cf: "https://edge.example.org/sub/us-tok/clash.yaml".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 1. No profiles.yaml -> UnavailableFallback
+        match resolve_active_cluster_from_yaml(&client, None, None) {
+            ActiveClusterResolution::UnavailableFallback(Some(c)) => {
+                assert_eq!(c.base_domain, "example.com");
+            }
+            other => panic!("expected fallback, got {:?}", other),
+        }
+
+        // 2. Remote matched second cluster (query stripped)
+        let remote_us = "\
+current: R_US
+items:
+- uid: R_US
+  type: remote
+  name: us.yaml
+  file: R_US.yaml
+  url: https://edge.example.org/sub/us-tok/clash.yaml?foo=bar
+";
+        match resolve_active_cluster_from_yaml(&client, Some(remote_us), None) {
+            ActiveClusterResolution::Matched { cluster, profile_name, .. } => {
+                assert_eq!(cluster.base_domain, "example.org");
+                assert_eq!(cluster.label, "US Cluster");
+                assert_eq!(profile_name, "us.yaml");
+            }
+            other => panic!("expected matched US, got {:?}", other),
+        }
+
+        // 3. Third-party remote subscription -> ExternalProfile
+        let remote_ext = "\
+current: R_EXT
+items:
+- uid: R_EXT
+  type: remote
+  name: third-party.yaml
+  file: R_EXT.yaml
+  url: https://provider.example.net/api/v1/subscribe?token=demo
+";
+        match resolve_active_cluster_from_yaml(&client, Some(remote_ext), None) {
+            ActiveClusterResolution::ExternalProfile { profile_name, .. } => {
+                assert_eq!(profile_name, "third-party.yaml");
+            }
+            other => panic!("expected external, got {:?}", other),
+        }
+
+        // 4. Local profile matched by file fingerprint
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("kuroshio-prof-test-{}", nanos));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(
+            tmp_dir.join("L_JP.yaml"),
+            "rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(tmp_dir.join("L_EXT.yaml"), "rules:\n  - MATCH,DIRECT\n").unwrap();
+
+        let local_jp = "\
+current: L_JP
+items:
+- uid: L_JP
+  type: local
+  name: local-jp.yaml
+  file: L_JP.yaml
+";
+        match resolve_active_cluster_from_yaml(&client, Some(local_jp), Some(&tmp_dir)) {
+            ActiveClusterResolution::Matched { cluster, profile_path, .. } => {
+                assert_eq!(cluster.base_domain, "example.com");
+                assert!(profile_path.is_some());
+            }
+            other => panic!("expected matched local JP, got {:?}", other),
+        }
+
+        let local_ext = "\
+current: L_EXT
+items:
+- uid: L_EXT
+  type: local
+  name: local-other.yaml
+  file: L_EXT.yaml
+";
+        match resolve_active_cluster_from_yaml(&client, Some(local_ext), Some(&tmp_dir)) {
+            ActiveClusterResolution::ExternalProfile { profile_name, .. } => {
+                assert_eq!(profile_name, "local-other.yaml");
+            }
+            other => panic!("expected external local, got {:?}", other),
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn isp_state_is_isolated_per_cluster_with_legacy_fallback() {
+        let mut legacy = json!({
+            "last_isp": "ct",
+            "last_relay_mode": "normal",
+            "last_slots": ["172.64.229.1"],
+            "last_sub_digest": "deadbeef",
+            "last_telemetry_ts_by_isp": {"ct": 1700000000.0}
+        });
+        // 新集群 example.org 绝不能继承旧单集群 example.com 的顶层状态。
+        let read_new = read_cluster_isp_entry(&legacy, "example.org", "example.com");
+        assert_eq!(read_new["last_isp"], "");
+        assert_eq!(read_new["last_relay_mode"], "unknown");
+        assert!(read_new["last_sub_digest"].is_null());
+        assert_eq!(read_new["last_telemetry_ts_by_isp"], json!({}));
+
+        // 旧归属集群 example.com 可定向读回旧顶层状态。
+        let read_legacy = read_cluster_isp_entry(&legacy, "example.com", "example.com");
+        assert_eq!(read_legacy["last_isp"], "ct");
+        assert_eq!(read_legacy["last_sub_digest"], "deadbeef");
+
+        // 首次写入新集群 example.org 时，自动把旧顶层迁入 clusters["example.com"] 并彻底清理根对象旧 5 字段。
+        write_cluster_isp_entry(
+            &mut legacy,
+            "example.org",
+            "example.com",
+            json!({
+                "last_isp": "cmcc",
+                "last_relay_mode": "solo",
+                "last_slots": [],
+                "last_sub_digest": "bbbb",
+                "last_telemetry_ts_by_isp": {"cmcc": 1700000100.0}
+            }),
+        );
+        for old_key in [
+            "last_isp",
+            "last_relay_mode",
+            "last_slots",
+            "last_sub_digest",
+            "last_telemetry_ts_by_isp",
+        ] {
+            assert!(
+                legacy.get(old_key).is_none(),
+                "expected legacy root key {} to be removed",
+                old_key
+            );
+        }
+        assert_eq!(
+            read_cluster_isp_entry(&legacy, "example.com", "example.com")["last_isp"],
+            "ct"
+        );
+        assert_eq!(
+            read_cluster_isp_entry(&legacy, "example.com", "example.com")["last_sub_digest"],
+            "deadbeef"
+        );
+        assert_eq!(
+            read_cluster_isp_entry(&legacy, "example.com", "example.com")["last_telemetry_ts_by_isp"]["ct"],
+            1700000000.0
+        );
+        assert_eq!(
+            read_cluster_isp_entry(&legacy, "example.org", "example.com")["last_isp"],
+            "cmcc"
+        );
+        assert!(
+            read_cluster_isp_entry(&legacy, "example.org", "example.com")["last_telemetry_ts_by_isp"]
+                .get("ct")
+                .is_none()
+        );
+        assert_eq!(
+            read_cluster_isp_entry(&legacy, "example.net", "example.com")["last_isp"],
+            ""
+        );
+    }
+
+    #[test]
+    fn build_no_proxy_contains_only_local_anti_loop_entries() {
+        let mut cfg = ClientConfigFile::default();
+        cfg.base_domain = "example.com".to_string();
+        cfg.extra_no_proxy = vec!["corp.example.cn".to_string(), ".taobao.com".to_string()];
+        let np = super::build_no_proxy(&cfg);
+        assert!(np.contains("localhost"));
+        assert!(np.contains("127.0.0.1"));
+        assert!(np.contains(".local"));
+        assert!(!np.contains("example.com"));
+        assert!(!np.contains("corp.example.cn"));
+        assert!(!np.contains(".qq.com"));
+        assert!(!np.contains(".taobao.com"));
     }
 }

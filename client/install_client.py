@@ -14,8 +14,10 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import Any, Dict, List
 
 CLIENT_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = Path.home() / ".config" / "kuroshio-client"
@@ -126,6 +128,185 @@ def _quit_macos_app() -> None:
         time.sleep(0.1)
 
 
+def _normalize_domain(raw: str) -> str:
+    return raw.strip().lstrip("*.").lstrip("+.").lstrip(".").rstrip(".").lower()
+
+
+def _normalize_cluster_entry(raw: Dict[str, Any], default_brand: str, label_override: str = "") -> Dict[str, Any]:
+    base_domain = _normalize_domain(str(raw.get("base_domain") or ""))
+    edge_host = str(raw.get("edge_host") or "").strip()
+    landing_host = str(raw.get("landing_host") or "").strip()
+    brand_name = str(raw.get("brand_name") or "").strip() or default_brand or "Kuroshio"
+    cid = str(raw.get("id") or "").strip().lower() or base_domain or landing_host.lower() or edge_host.lower()
+    label = (
+        label_override.strip()
+        or str(raw.get("label") or "").strip()
+        or str(raw.get("cluster_label") or "").strip()
+        or landing_host
+        or base_domain
+        or cid
+    )
+    console_base_url = str(raw.get("console_base_url") or "").strip()
+    console_urls = [str(u).strip() for u in (raw.get("console_urls") or []) if str(u).strip()]
+    return {
+        "id": cid,
+        "label": label,
+        "brand_name": brand_name,
+        "base_domain": base_domain,
+        "edge_host": edge_host,
+        "landing_host": landing_host,
+        "console_base_url": console_base_url,
+        "console_urls": console_urls,
+        "sub_url_cf": str(raw.get("sub_url_cf") or "").strip(),
+        "sub_url_direct": str(raw.get("sub_url_direct") or "").strip(),
+        "api_bearer_token": str(raw.get("api_bearer_token") or "").strip(),
+        "cf_probe_seeds": [str(s).strip() for s in (raw.get("cf_probe_seeds") or []) if str(s).strip()],
+    }
+
+
+def _cluster_dedup_key(entry: Dict[str, Any]) -> str:
+    dom = _normalize_domain(str(entry.get("base_domain") or ""))
+    if dom:
+        return dom
+    return str(entry.get("id") or "").strip().lower()
+
+
+def _has_cluster_endpoint(entry: Dict[str, Any]) -> bool:
+    return any(
+        bool(entry.get(k))
+        for k in ("base_domain", "edge_host", "landing_host", "sub_url_cf", "sub_url_direct", "console_base_url", "console_urls")
+    )
+
+
+def merge_cluster_config(
+    existing: Dict[str, Any],
+    incoming: Dict[str, Any],
+    label_override: str = "",
+) -> Dict[str, Any]:
+    """Idempotently merge a cluster config into an existing client config.
+
+    Preserves user-owned top-level settings (`extra_no_proxy`, `tun_enable`, ports,
+    `upstream_ports`, `route_aliases`). Migrates a legacy single-cluster top-level
+    entry into `clusters[0]` when `clusters` is absent or empty.
+    """
+    merged: Dict[str, Any] = dict(existing) if existing else dict(incoming)
+    default_brand = str(merged.get("brand_name") or incoming.get("brand_name") or "Kuroshio").strip() or "Kuroshio"
+
+    for key in (
+        "brand_name",
+        "smart_proxy_port",
+        "ai_accel_port",
+        "hedged_escape_port",
+        "hedge_delay_sec",
+        "tun_enable",
+        "upstream_ports",
+        "extra_no_proxy",
+        "route_aliases",
+    ):
+        if key not in merged and key in incoming:
+            merged[key] = incoming[key]
+
+    clusters: List[Dict[str, Any]] = []
+    raw_existing_clusters = merged.get("clusters")
+    if isinstance(raw_existing_clusters, list) and raw_existing_clusters:
+        for item in raw_existing_clusters:
+            if isinstance(item, dict):
+                norm = _normalize_cluster_entry(item, default_brand)
+                if _has_cluster_endpoint(norm):
+                    clusters.append(norm)
+    elif existing:
+        top_legacy = _normalize_cluster_entry(existing, default_brand)
+        if _has_cluster_endpoint(top_legacy):
+            clusters.append(top_legacy)
+
+    incoming_norm = _normalize_cluster_entry(
+        incoming,
+        str(incoming.get("brand_name") or default_brand),
+        label_override=label_override,
+    )
+    if _has_cluster_endpoint(incoming_norm):
+        in_key = _cluster_dedup_key(incoming_norm)
+        replaced = False
+        for idx, cur in enumerate(clusters):
+            if _cluster_dedup_key(cur) == in_key:
+                if not label_override.strip() and not str(incoming.get("label") or incoming.get("cluster_label") or "").strip():
+                    prev_label = str(cur.get("label") or "").strip()
+                    if prev_label and prev_label not in (cur.get("landing_host"), cur.get("base_domain"), cur.get("id")):
+                        incoming_norm["label"] = prev_label
+                clusters[idx] = incoming_norm
+                replaced = True
+                break
+        if not replaced:
+            clusters.append(incoming_norm)
+
+    top_key = _cluster_dedup_key(merged)
+    in_key = _cluster_dedup_key(incoming_norm)
+    if (not top_key or top_key == in_key) and _has_cluster_endpoint(incoming_norm):
+        merged["cluster_label"] = incoming_norm["label"]
+        merged["base_domain"] = incoming_norm["base_domain"]
+        merged["edge_host"] = incoming_norm["edge_host"]
+        merged["landing_host"] = incoming_norm["landing_host"]
+        merged["console_base_url"] = incoming_norm["console_base_url"]
+        merged["console_urls"] = incoming_norm["console_urls"]
+        merged["sub_url_cf"] = incoming_norm["sub_url_cf"]
+        merged["sub_url_direct"] = incoming_norm["sub_url_direct"]
+        merged["api_bearer_token"] = incoming_norm["api_bearer_token"]
+        merged["cf_probe_seeds"] = incoming_norm["cf_probe_seeds"]
+    elif not merged.get("cluster_label") and clusters:
+        merged["cluster_label"] = clusters[0]["label"]
+
+    merged["clusters"] = clusters
+    return merged
+
+
+def _atomic_write_json_0600(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _print_redacted_clusters(cfg: Dict[str, Any]) -> None:
+    clusters = cfg.get("clusters") or []
+    print(f"已登记集群 ({len(clusters)}):")
+    for idx, c in enumerate(clusters, 1):
+        print(
+            f"  {idx}. {c.get('label') or c.get('base_domain')} "
+            f"[domain={c.get('base_domain')}, edge={c.get('edge_host')}, landing={c.get('landing_host')}, "
+            f"sub_cf={'yes' if c.get('sub_url_cf') else 'no'}, "
+            f"sub_direct={'yes' if c.get('sub_url_direct') else 'no'}, "
+            f"token={'yes' if c.get('api_bearer_token') else 'no'}, "
+            f"seeds={len(c.get('cf_probe_seeds') or [])}]"
+        )
+
+
+def cmd_add_cluster(args: argparse.Namespace) -> int:
+    src_cfg = Path(args.config).expanduser().resolve()
+    if not src_cfg.is_file():
+        print(f"ERROR: cluster config not found: {src_cfg}", file=sys.stderr)
+        return 1
+    target_cfg = Path(args.target).expanduser() if getattr(args, "target", None) else CONFIG_FILE
+    incoming = json.loads(src_cfg.read_text(encoding="utf-8"))
+    existing = json.loads(target_cfg.read_text(encoding="utf-8")) if target_cfg.is_file() else {}
+    merged = merge_cluster_config(existing, incoming, label_override=args.label or "")
+    _atomic_write_json_0600(target_cfg, merged)
+    print(f"✅ 已合并写入多集群配置: {target_cfg} (权限 0600)")
+    _print_redacted_clusters(merged)
+    return 0
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     src_cfg = Path(args.config).expanduser().resolve()
     if not src_cfg.is_file():
@@ -134,8 +315,14 @@ def cmd_install(args: argparse.Namespace) -> int:
     cfg = json.loads(src_cfg.read_text(encoding="utf-8"))
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src_cfg, CONFIG_FILE)
-    os.chmod(CONFIG_FILE, 0o600)
+    if args.merge and CONFIG_FILE.is_file():
+        existing = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        cfg = merge_cluster_config(existing, cfg)
+        _atomic_write_json_0600(CONFIG_FILE, cfg)
+        print(f"✅ 已按多集群模式合并更新配置: {CONFIG_FILE} (权限 0600)")
+        _print_redacted_clusters(cfg)
+    else:
+        _atomic_write_json_0600(CONFIG_FILE, cfg)
 
     sys_name = platform.system()
     if sys_name == "Darwin":
@@ -173,7 +360,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     sp_port = int(cfg.get("smart_proxy_port", 7898))
     ac_port = int(cfg.get("ai_accel_port", 7899))
-    no_proxy = ",".join(["localhost", "127.0.0.1", "::1", ".local"] + list(cfg.get("extra_no_proxy") or []))
+    no_proxy = "localhost,127.0.0.1,::1,.local,.lan,.internal"
     print("\n请将以下环境变量追加到 ~/.zshrc 或 ~/.bashrc（可选，加速 Coding Agent 与终端工具）:")
     print(f'  export HTTP_PROXY="http://127.0.0.1:{sp_port}"')
     print(f'  export HTTPS_PROXY="http://127.0.0.1:{sp_port}"')
@@ -236,7 +423,13 @@ def main() -> int:
     p_in = sub.add_parser("install")
     p_in.add_argument("-c", "--config", required=True, help="Path to rendered client-config.json")
     p_in.add_argument("--mode", choices=("auto", "app", "launchd"), default="auto", help="macOS install mode (default: auto)")
+    p_in.add_argument("--merge", action="store_true", help="Merge into existing config.json as multi-cluster instead of overwriting")
     p_in.set_defaults(func=cmd_install)
+    p_add = sub.add_parser("add-cluster")
+    p_add.add_argument("-c", "--config", required=True, help="Path to cluster client-config.json")
+    p_add.add_argument("--label", default="", help="Custom display label for this cluster")
+    p_add.add_argument("--target", default="", help="Override target client config path (default: ~/.config/kuroshio-client/config.json)")
+    p_add.set_defaults(func=cmd_add_cluster)
     p_un = sub.add_parser("uninstall")
     p_un.set_defaults(func=cmd_uninstall)
     p_st = sub.add_parser("status")

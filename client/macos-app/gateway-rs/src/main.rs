@@ -25,9 +25,13 @@ pub mod smart_proxy;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct ClientConfigFile {
-    #[serde(default = "default_brand")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClusterProfileConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, alias = "cluster_label")]
+    pub label: String,
+    #[serde(default)]
     pub brand_name: String,
     #[serde(default)]
     pub base_domain: String,
@@ -45,6 +49,96 @@ pub struct ClientConfigFile {
     pub sub_url_direct: String,
     #[serde(default)]
     pub api_bearer_token: String,
+    #[serde(default)]
+    pub cf_probe_seeds: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterProfile {
+    pub id: String,
+    pub label: String,
+    pub brand_name: String,
+    pub base_domain: String,
+    pub edge_host: String,
+    pub landing_host: String,
+    pub console_base_url: String,
+    pub console_urls: Vec<String>,
+    pub sub_url_cf: String,
+    pub sub_url_direct: String,
+    pub api_bearer_token: String,
+    pub cf_probe_seeds: Vec<String>,
+}
+
+pub fn normalize_domain_bare(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("*.")
+        .trim_start_matches("+.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn collect_effective_console_urls(console_base_url: &str, console_urls: &[String]) -> Vec<String> {
+    let mut urls: Vec<String> = console_urls
+        .iter()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| u.starts_with("http"))
+        .collect();
+    let base = console_base_url.trim().trim_end_matches('/');
+    if base.starts_with("http") && !urls.iter().any(|u| u == base) {
+        urls.insert(0, base.to_string());
+    }
+    urls
+}
+
+impl ClusterProfile {
+    pub fn effective_console_urls(&self) -> Vec<String> {
+        collect_effective_console_urls(&self.console_base_url, &self.console_urls)
+    }
+
+    fn has_any_endpoint(&self) -> bool {
+        !self.base_domain.is_empty()
+            || !self.edge_host.is_empty()
+            || !self.landing_host.is_empty()
+            || !self.console_base_url.trim().is_empty()
+            || !self.console_urls.is_empty()
+            || !self.sub_url_cf.trim().is_empty()
+            || !self.sub_url_direct.trim().is_empty()
+    }
+
+    fn dedup_key(&self) -> String {
+        if !self.base_domain.is_empty() {
+            self.base_domain.clone()
+        } else {
+            self.id.to_ascii_lowercase()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ClientConfigFile {
+    #[serde(default = "default_brand")]
+    pub brand_name: String,
+    #[serde(default)]
+    pub cluster_label: String,
+    #[serde(default)]
+    pub base_domain: String,
+    #[serde(default)]
+    pub edge_host: String,
+    #[serde(default)]
+    pub landing_host: String,
+    #[serde(default)]
+    pub console_base_url: String,
+    #[serde(default)]
+    pub console_urls: Vec<String>,
+    #[serde(default)]
+    pub sub_url_cf: String,
+    #[serde(default)]
+    pub sub_url_direct: String,
+    #[serde(default)]
+    pub api_bearer_token: String,
+    #[serde(default)]
+    pub clusters: Vec<ClusterProfileConfig>,
     #[serde(default = "default_smart_port")]
     pub smart_proxy_port: u16,
     #[serde(default = "default_accel_port")]
@@ -91,6 +185,7 @@ impl Default for ClientConfigFile {
         aliases.insert("openai".to_string(), "api.openai.com:443".to_string());
         Self {
             brand_name: default_brand(),
+            cluster_label: String::new(),
             base_domain: String::new(),
             edge_host: String::new(),
             landing_host: String::new(),
@@ -99,6 +194,7 @@ impl Default for ClientConfigFile {
             sub_url_cf: String::new(),
             sub_url_direct: String::new(),
             api_bearer_token: String::new(),
+            clusters: Vec::new(),
             smart_proxy_port: default_smart_port(),
             ai_accel_port: default_accel_port(),
             hedged_escape_port: default_hedge_port(),
@@ -114,17 +210,113 @@ impl Default for ClientConfigFile {
 
 impl ClientConfigFile {
     pub fn effective_console_urls(&self) -> Vec<String> {
-        let mut urls: Vec<String> = self
-            .console_urls
-            .iter()
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| u.starts_with("http"))
-            .collect();
-        let base = self.console_base_url.trim().trim_end_matches('/');
-        if base.starts_with("http") && !urls.iter().any(|u| u == base) {
-            urls.insert(0, base.to_string());
+        collect_effective_console_urls(&self.console_base_url, &self.console_urls)
+    }
+
+    fn normalize_cluster(
+        raw: &ClusterProfileConfig,
+        fallback_brand: &str,
+        fallback_seeds: &[String],
+    ) -> ClusterProfile {
+        let base_domain = normalize_domain_bare(&raw.base_domain);
+        let edge_host = raw.edge_host.trim().to_string();
+        let landing_host = raw.landing_host.trim().to_string();
+        let brand_name = if raw.brand_name.trim().is_empty() {
+            if fallback_brand.trim().is_empty() {
+                default_brand()
+            } else {
+                fallback_brand.trim().to_string()
+            }
+        } else {
+            raw.brand_name.trim().to_string()
+        };
+        let id = if !raw.id.trim().is_empty() {
+            raw.id.trim().to_ascii_lowercase()
+        } else if !base_domain.is_empty() {
+            base_domain.clone()
+        } else if !landing_host.is_empty() {
+            landing_host.to_ascii_lowercase()
+        } else {
+            edge_host.to_ascii_lowercase()
+        };
+        let label = if !raw.label.trim().is_empty() {
+            raw.label.trim().to_string()
+        } else if !landing_host.is_empty() {
+            landing_host.clone()
+        } else if !base_domain.is_empty() {
+            base_domain.clone()
+        } else {
+            id.clone()
+        };
+        let cf_probe_seeds = if raw.cf_probe_seeds.is_empty() {
+            fallback_seeds.to_vec()
+        } else {
+            raw.cf_probe_seeds.clone()
+        };
+        ClusterProfile {
+            id,
+            label,
+            brand_name,
+            base_domain,
+            edge_host,
+            landing_host,
+            console_base_url: raw.console_base_url.trim().to_string(),
+            console_urls: raw.console_urls.clone(),
+            sub_url_cf: raw.sub_url_cf.trim().to_string(),
+            sub_url_direct: raw.sub_url_direct.trim().to_string(),
+            api_bearer_token: raw.api_bearer_token.trim().to_string(),
+            cf_probe_seeds,
         }
-        urls
+    }
+
+    /// 合并顶层单集群与 `clusters[]` 数组，返回去重且顺序稳定的集群列表；
+    /// `clusters[]` 中相同 `base_domain`（或 `id`）的条目覆盖顶层。
+    pub fn all_clusters(&self) -> Vec<ClusterProfile> {
+        let mut out: Vec<ClusterProfile> = Vec::new();
+        let top_cfg = ClusterProfileConfig {
+            id: String::new(),
+            label: self.cluster_label.clone(),
+            brand_name: self.brand_name.clone(),
+            base_domain: self.base_domain.clone(),
+            edge_host: self.edge_host.clone(),
+            landing_host: self.landing_host.clone(),
+            console_base_url: self.console_base_url.clone(),
+            console_urls: self.console_urls.clone(),
+            sub_url_cf: self.sub_url_cf.clone(),
+            sub_url_direct: self.sub_url_direct.clone(),
+            api_bearer_token: self.api_bearer_token.clone(),
+            cf_probe_seeds: self.cf_probe_seeds.clone(),
+        };
+        let top_prof = Self::normalize_cluster(&top_cfg, &self.brand_name, &self.cf_probe_seeds);
+        if top_prof.has_any_endpoint() {
+            out.push(top_prof);
+        }
+
+        for raw in &self.clusters {
+            let prof = Self::normalize_cluster(raw, &self.brand_name, &self.cf_probe_seeds);
+            if !prof.has_any_endpoint() {
+                continue;
+            }
+            let key = prof.dedup_key();
+            if let Some(existing) = out.iter_mut().find(|c| c.dedup_key() == key) {
+                *existing = prof;
+            } else {
+                out.push(prof);
+            }
+        }
+        out
+    }
+
+    /// 返回全部已登记集群去重、去前导点的小写基础域名列表。
+    pub fn all_base_domains(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in self.all_clusters() {
+            let d = normalize_domain_bare(&c.base_domain);
+            if !d.is_empty() && !out.iter().any(|x| x == &d) {
+                out.push(d);
+            }
+        }
+        out
     }
 }
 
@@ -702,18 +894,91 @@ impl AppState {
             m.insert("hedge_open".to_string(), Value::Bool(hedge_open));
         }
 
-        let console_url = self
-            .cfg
-            .client
-            .effective_console_urls()
-            .into_iter()
-            .next()
-            .map(|u| format!("{}/", u.trim_end_matches('/')))
-            .unwrap_or_default();
+        let configured_count = self.cfg.client.all_clusters().len();
+        let default_brand_str = if self.cfg.client.brand_name.trim().is_empty() {
+            "Kuroshio".to_string()
+        } else {
+            self.cfg.client.brand_name.trim().to_string()
+        };
+        let active_res = self.guard.active_cluster_snapshot(&self.cfg.client);
+        let (brand_name, console_url, active_cluster_json) = match active_res {
+            net_guard::ActiveClusterResolution::Matched {
+                cluster,
+                profile_name,
+                ..
+            } => {
+                let b = if cluster.brand_name.trim().is_empty() {
+                    default_brand_str.clone()
+                } else {
+                    cluster.brand_name.trim().to_string()
+                };
+                let cu = cluster
+                    .effective_console_urls()
+                    .into_iter()
+                    .next()
+                    .map(|u| format!("{}/", u.trim_end_matches('/')))
+                    .unwrap_or_default();
+                let ac = json!({
+                    "mode": "matched",
+                    "id": cluster.id,
+                    "label": cluster.label,
+                    "base_domain": cluster.base_domain,
+                    "profile_name": profile_name,
+                    "configured_count": configured_count,
+                });
+                (b, cu, ac)
+            }
+            net_guard::ActiveClusterResolution::ExternalProfile { profile_name, .. } => {
+                let ac = json!({
+                    "mode": "external",
+                    "id": "",
+                    "label": profile_name,
+                    "base_domain": "",
+                    "profile_name": profile_name,
+                    "configured_count": configured_count,
+                });
+                (default_brand_str.clone(), String::new(), ac)
+            }
+            net_guard::ActiveClusterResolution::UnavailableFallback(opt) => {
+                if let Some(cluster) = opt {
+                    let b = if cluster.brand_name.trim().is_empty() {
+                        default_brand_str.clone()
+                    } else {
+                        cluster.brand_name.trim().to_string()
+                    };
+                    let cu = cluster
+                        .effective_console_urls()
+                        .into_iter()
+                        .next()
+                        .map(|u| format!("{}/", u.trim_end_matches('/')))
+                        .unwrap_or_default();
+                    let ac = json!({
+                        "mode": "fallback",
+                        "id": cluster.id,
+                        "label": cluster.label,
+                        "base_domain": cluster.base_domain,
+                        "profile_name": "",
+                        "configured_count": configured_count,
+                    });
+                    (b, cu, ac)
+                } else {
+                    let ac = json!({
+                        "mode": "fallback",
+                        "id": "",
+                        "label": "",
+                        "base_domain": "",
+                        "profile_name": "",
+                        "configured_count": configured_count,
+                    });
+                    (default_brand_str.clone(), String::new(), ac)
+                }
+            }
+        };
 
         json!({
-            "brand_name": if self.cfg.client.brand_name.trim().is_empty() { "Kuroshio" } else { self.cfg.client.brand_name.trim() },
+            "brand_name": brand_name,
             "console_url": console_url,
+            "active_cluster": active_cluster_json,
             "engine": {
                 "pid": pid,
                 "uptime_sec": (self.started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0,
@@ -958,10 +1223,12 @@ async fn main() {
     if !cfg.no_gui_env && !cfg.no_log_file {
         write_pid_file();
     }
+    let loaded_clusters = cfg.client.all_clusters();
+    let loaded_domains: Vec<String> = cfg.client.all_base_domains();
     log.info(
         "core",
         format!(
-            "kuroshio-gatewayd v{} started (brand={}, pid={}, smart={}:{}, accel={}:{}, no_gui_env={})",
+            "kuroshio-gatewayd v{} started (brand={}, pid={}, smart={}:{}, accel={}:{}, no_gui_env={}, clusters={} [{}])",
             VERSION,
             cfg.client.brand_name,
             std::process::id(),
@@ -969,7 +1236,9 @@ async fn main() {
             cfg.smart_port,
             cfg.host,
             cfg.accel_port,
-            cfg.no_gui_env
+            cfg.no_gui_env,
+            loaded_clusters.len(),
+            loaded_domains.join(", ")
         ),
     );
 
@@ -1058,4 +1327,62 @@ async fn main() {
         }
     }
     log.info("core", "kuroshio-gatewayd stopped cleanly");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_clusters_merges_overrides_and_fallbacks() {
+        let cfg = ClientConfigFile {
+            brand_name: "TestBrand".to_string(),
+            cluster_label: "Top JP".to_string(),
+            base_domain: ".Example.COM.".to_string(),
+            edge_host: "edge.example.com".to_string(),
+            landing_host: "jp.example.com".to_string(),
+            console_base_url: "https://edge.example.com/ops".to_string(),
+            cf_probe_seeds: vec!["198.51.100.1".to_string()],
+            clusters: vec![
+                ClusterProfileConfig {
+                    label: "Override JP".to_string(),
+                    base_domain: "example.com".to_string(),
+                    edge_host: "edge2.example.com".to_string(),
+                    landing_host: "jp2.example.com".to_string(),
+                    console_urls: vec!["https://edge2.example.com/ops/".to_string()],
+                    ..Default::default()
+                },
+                ClusterProfileConfig {
+                    base_domain: "EXAMPLE.ORG".to_string(),
+                    edge_host: "edge.example.org".to_string(),
+                    landing_host: "us.example.org".to_string(),
+                    console_base_url: "https://edge.example.org/ops".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let list = cfg.all_clusters();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "example.com");
+        assert_eq!(list[0].label, "Override JP");
+        assert_eq!(list[0].edge_host, "edge2.example.com");
+        assert_eq!(list[0].brand_name, "TestBrand");
+        assert_eq!(list[0].cf_probe_seeds, vec!["198.51.100.1"]);
+        assert_eq!(
+            list[0].effective_console_urls(),
+            vec!["https://edge2.example.com/ops"]
+        );
+
+        assert_eq!(list[1].id, "example.org");
+        assert_eq!(list[1].label, "us.example.org");
+        assert_eq!(list[1].brand_name, "TestBrand");
+        assert_eq!(list[1].cf_probe_seeds, vec!["198.51.100.1"]);
+
+        assert_eq!(
+            cfg.all_base_domains(),
+            vec!["example.com".to_string(), "example.org".to_string()]
+        );
+    }
 }

@@ -5,6 +5,68 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.6] - 2026-12-25
+
+### 简体中文
+
+#### ✨ 核心更新
+- **订阅为唯一规则源（Subscription-First Gateway）**：
+  - `gateway-rs/src/smart_proxy.rs` 移除硬编码国内/业务直连名单（`STATIC_BYPASS_SUFFIXES`、`NEVER_BYPASS_AS_DOMESTIC`）、硬编码 AI 域名表（`NEVER_DIRECT_SUFFIXES`）以及 `extra_no_proxy` / 集群基础域名 / 系统 `ExceptionsList` 绕过拦截，仅保留 `localhost`、私网 IP、单标签内网名与 `.local/.lan/.internal/.home.arpa` 防自环护栏，所有公网流量 100% 交给上游 Mihomo 按当前激活订阅分流。
+  - 新增动态订阅规则快照（`SubscriptionRuleSnapshot`），从 Mihomo API（`GET /configs`、`GET /rules`、`GET /providers/rules`）及运行时配置中的小型域名规则集按原始顺序编译加载，并实时探测 `7895` 异构逃生端口是否开启——在切到 `direct` 模式或无 `7895` 的外部订阅时自动关闭对冲，在订阅切换、热重载和网络自愈时自动刷新。
+  - 修复 Mihomo 处于 `healthy` 健康状态时单站请求偶发失败越权写入 `host_direct_cache` 静默切直连绕过订阅的问题；仅在 `PortClosed` / `ProxyUnhealthy` 上游真故障时启用熔断直连保底。
+  - `gateway-rs/src/net_guard.rs` 与 `client/install_client.py` 瘦身 `BASE_NO_PROXY` / 提示 `NO_PROXY`（仅留本机与私网防自环项）；`steer_system_proxy()` 主动清理历史写入 macOS 系统代理绕过列表的集群基础域名与 `extra_no_proxy`；`probe_mihomo_groups()` 与 `mihomo.rs` 动态发现当前激活订阅的策略组（外部订阅自动展示最多 4 个顶层非隐藏策略组与实时延迟）。
+- **多集群自动跟随与外部订阅零侵入兼容**：
+  - `client/install_client.py` 支持多集群配置幂等合并（迁移旧单集群顶层配置并保留用户偏好）。
+  - `gateway-rs`（`main.rs`、`net_guard.rs`、`ai_learner.rs`）与 SwiftUI 菜单栏（`Models.swift`、`MenuBarView.swift`、`GatewayStore.swift`）自动识别 Clash Verge 当前激活集群并隔离 ISP 优选状态与 AI 自动学习，菜单栏实时显示“自动跟随 · N 集群”或外部订阅提示；切到外部订阅时自动暂停 Kuroshio 专属优选同步与上报。
+- **跨平台实时远程稳定性升级**：
+  - `kuroshio_lib/renderer.py` 将 `⚡ 实时远程直出` 第 1 顺位切换为 `Reality 极稳直出 (TCP:10443, xudp)`（`Hysteria2` 作为第 2 顺位备用），并为落地机（`vless-reality-in` / `hy2-in`）与中转机（`relay-reality-in` / `relay-hy2-in` 及桥接 inbound）统一补齐 `"udp_timeout": "5m"` 与 `"tcp_keep_alive": "15s"`，消除 Google TURN 每 2 分钟 `error 437` 断流与晚高峰建连抖动。
+- **测试覆盖**：补充订阅驱动绕过边界、动态规则快照顺序/规则集/`direct` 模式、`build_no_proxy` 瘦身及外部订阅策略组自动发现等 Rust 单元测试与 `v1.3.6` 双语发版说明校验。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Subscription-First Gateway (Single Source of Truth)**:
+  - Removed hardcoded domestic/business and AI host lists (`STATIC_BYPASS_SUFFIXES`, `NEVER_BYPASS_AS_DOMESTIC`, `NEVER_DIRECT_SUFFIXES`) plus `extra_no_proxy`, cluster base-domain, and macOS `ExceptionsList` bypass matching from `gateway-rs/src/smart_proxy.rs`. Only loopback, private IPs, single-label intranet hostnames, and `.local/.lan/.internal/.home.arpa` bypass Mihomo; all public domains strictly follow the active subscription.
+  - Added dynamic `SubscriptionRuleSnapshot` loading ordered rules from Mihomo (`GET /configs`, `GET /rules`, `GET /providers/rules`) and small domain rule-set files, checking live availability of the hedged listener (`7895`), automatically disabling hedging in `direct` mode or on external subscriptions, and refreshing on profile switch, hot-reload, and network healing.
+  - Stopped caching per-host `DIRECT` bypasses on isolated upstream failures while Mihomo is `healthy`; direct fallback now engages strictly when upstream is `PortClosed` / `ProxyUnhealthy`.
+  - Trimmed `BASE_NO_PROXY` and `install_client.py` `NO_PROXY` hints to anti-loop local entries only, proactively cleaned legacy cluster/custom bypass domains from macOS System Proxy settings in `steer_system_proxy()`, and made `probe_mihomo_groups()` plus `mihomo.rs` dynamically discover proxy groups for both Kuroshio and third-party external subscriptions.
+- **Multi-Cluster Auto-Follow & Zero-Intrusion External Profile Support**:
+  - `client/install_client.py` now idempotently merges multi-cluster client configs while migrating legacy single-cluster entries and preserving user preferences.
+  - `gateway-rs` and the SwiftUI menu bar app automatically detect the active Clash Verge cluster, isolate ISP state and AI learning per cluster, display multi-cluster/external-profile status badges, and automatically pause Kuroshio ISP sync and telemetry on external subscriptions.
+- **Cross-Platform Realtime Remote Stability**:
+  - Reordered `⚡ 实时远程直出` in `kuroshio_lib/renderer.py` to prefer `Reality TCP (xudp)` first (with `Hysteria2` as second fallback) and added `"udp_timeout": "5m"` plus `"tcp_keep_alive": "15s"` across landing and relay `sing-box` inbounds to eliminate 2-minute TURN `error 437` disconnects and peak-hour handshake spikes.
+- **Tests**: Added Rust unit tests covering subscription-only bypass boundaries, ordered rule snapshots/rule-sets/`direct` mode, minimal `build_no_proxy`, dynamic external-profile group discovery, and `v1.3.6` bilingual release notes.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.5] - 2026-12-24
 
 ### 简体中文

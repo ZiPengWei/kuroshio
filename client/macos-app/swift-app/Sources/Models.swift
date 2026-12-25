@@ -1,8 +1,25 @@
 import Foundation
 
+struct ActiveClusterInfo: Codable, Sendable {
+    let mode: String
+    let id: String
+    let label: String
+    let baseDomain: String
+    let profileName: String
+    let configuredCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case mode, id, label
+        case baseDomain = "base_domain"
+        case profileName = "profile_name"
+        case configuredCount = "configured_count"
+    }
+}
+
 struct GatewayOverview: Codable, Sendable {
     let brandName: String
     let consoleUrl: String
+    let activeCluster: ActiveClusterInfo?
     let engine: EngineInfo
     let network: NetworkInfo
     let smartProxy: SmartProxyInfo
@@ -16,11 +33,27 @@ struct GatewayOverview: Codable, Sendable {
         case engine, network, mihomo
         case brandName = "brand_name"
         case consoleUrl = "console_url"
+        case activeCluster = "active_cluster"
         case smartProxy = "smart_proxy"
         case aiAccel = "ai_accel"
         case netGuard = "net_guard"
         case aiLearner = "ai_learner"
         case recentLogs = "recent_logs"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        brandName = try c.decode(String.self, forKey: .brandName)
+        consoleUrl = try c.decode(String.self, forKey: .consoleUrl)
+        activeCluster = try c.decodeIfPresent(ActiveClusterInfo.self, forKey: .activeCluster)
+        engine = try c.decode(EngineInfo.self, forKey: .engine)
+        network = try c.decode(NetworkInfo.self, forKey: .network)
+        smartProxy = try c.decode(SmartProxyInfo.self, forKey: .smartProxy)
+        aiAccel = try c.decode(AiAccelInfo.self, forKey: .aiAccel)
+        netGuard = try c.decode(NetGuardInfo.self, forKey: .netGuard)
+        mihomo = try c.decode(MihomoInfo.self, forKey: .mihomo)
+        aiLearner = try c.decode(AiLearnerInfo.self, forKey: .aiLearner)
+        recentLogs = try c.decode([GatewayLogEntry].self, forKey: .recentLogs)
     }
 }
 

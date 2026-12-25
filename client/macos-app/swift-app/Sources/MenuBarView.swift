@@ -81,12 +81,73 @@ struct MenuBarView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                    if let ac = ov.activeCluster {
+                        activeClusterRow(ac)
+                    }
                 } else {
                     Text(store.lastError ?? "正在连接本地 Rust 网关引擎...")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func activeClusterRow(_ ac: ActiveClusterInfo) -> some View {
+        switch ac.mode {
+        case "matched":
+            let title = ac.label.isEmpty ? ac.baseDomain : ac.label
+            let displayTitle = (!ac.baseDomain.isEmpty && title.caseInsensitiveCompare(ac.baseDomain) != .orderedSame)
+                ? "\(title) (\(ac.baseDomain))"
+                : title
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.blue)
+                    .frame(width: 5.5, height: 5.5)
+                Text(displayTitle)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.82))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if ac.configuredCount > 1 {
+                    Text("自动跟随 · \(ac.configuredCount) 集群")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.11), in: Capsule())
+                        .fixedSize()
+                }
+            }
+        case "external":
+            let name = ac.profileName.isEmpty ? (ac.label.isEmpty ? "未知订阅" : ac.label) : ac.profileName
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 5.5, height: 5.5)
+                Text("外部订阅（\(name)）· 已自动暂停优选同步与 AI 上报")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        case "fallback":
+            let fallbackText = !ac.label.isEmpty ? ac.label : ac.baseDomain
+            if !fallbackText.isEmpty {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.secondary)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("兜底集群：\(fallbackText)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        default:
+            EmptyView()
         }
     }
 

@@ -17,96 +17,28 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use crate::mihomo::mihomo_request;
 use crate::{
     build_insecure_tls_config, expand_home, find_header_end, format_host_port, ip_in_cidr,
     is_private_ip, is_tcp_port_open, parse_host_port, tune_tcp_stream, AppState, LogHub,
     RuntimeConfig,
 };
 
-const NEVER_BYPASS_AS_DOMESTIC: &[&str] = &[
-    ".googleapis.cn",
-    ".gstatic.cn",
-    ".google.cn",
-    ".googlecnapps.cn",
-    ".googledownloads.cn",
-    ".gvt1-cn.com",
-    ".gvt2-cn.com",
-];
-
-const STATIC_BYPASS_SUFFIXES: &[&str] = &[
+const LOCAL_BYPASS_SUFFIXES: &[&str] = &[
     "localhost",
     ".local",
     ".lan",
     ".internal",
     ".home.arpa",
-    ".cn",
-    ".qq.com",
-    ".wechat.com",
-    ".weixin.qq.com",
-    ".dingtalk.com",
-    ".aliyun.com",
-    ".aliyuncs.com",
-    ".alibabacloud.com",
-    ".feishu.cn",
-    ".feishucdn.com",
-    ".doubao.com",
-    ".bytedance.com",
-    ".baidu.com",
-    ".taobao.com",
-    ".tmall.com",
-    ".alipay.com",
-    ".jd.com",
-    ".163.com",
-    ".126.net",
-    ".bilibili.com",
-    ".hdslb.com",
-    ".xiaohongshu.com",
 ];
 
-const NEVER_DIRECT_SUFFIXES: &[&str] = &[
-    ".googleapis.com",
-    ".google.com",
-    ".antigravity.google",
-    ".google.dev",
-    ".ai.dev",
-    ".deepmind.google",
-    ".labs.google",
-    ".notebooklm.google",
-    ".anthropic.com",
-    ".claude.ai",
-    ".claude.com",
-    ".claudeusercontent.com",
-    ".openai.com",
-    ".chatgpt.com",
-    ".oaistatic.com",
-    ".oaiusercontent.com",
-    ".sora.com",
-    ".x.ai",
-    ".grok.com",
-    ".openrouter.ai",
-    ".perplexity.ai",
-    ".pplx.ai",
-    ".cursor.sh",
-    ".cursor.com",
-    ".cursorapi.com",
-    ".cursor-cdn.com",
-    ".codeium.com",
-    ".windsurf.com",
-    ".githubcopilot.com",
-    ".groq.com",
-    ".mistral.ai",
-    ".cohere.com",
-    ".together.ai",
-    ".fireworks.ai",
-    ".cerebras.ai",
-    ".huggingface.co",
-    ".hf.co",
+const CLASH_RUNTIME_CANDIDATES: &[&str] = &[
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+    "~/.config/mihomo/config.yaml",
 ];
 
-const LEARNED_AI_RULESET_REL: &[&str] = &[
-    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset/kuroshio-ai-landing.yaml",
-    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset/kuroshio-ai-relay.yaml",
-];
+const MAX_RULESET_LOAD_COUNT: u64 = 5000;
+const SUB_RULES_CACHE_TTL: Duration = Duration::from_secs(30);
 
 const PROBE_TARGETS: &[(&str, u16)] = &[("cp.cloudflare.com", 443), ("www.gstatic.com", 443)];
 
@@ -127,11 +59,314 @@ const PORT_CLOSED_COOLDOWN: Duration = Duration::from_millis(1500);
 const PROXY_UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(10);
 const HOST_DIRECT_TTL: Duration = Duration::from_secs(120);
 const SCUTIL_CACHE_TTL: Duration = Duration::from_secs(15);
-const LEARNED_AI_CACHE_TTL: Duration = Duration::from_secs(60);
 
-struct LearnedAiCache {
-    hosts: HashSet<String>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuleTarget {
+    DirectOrReject,
+    AiGroup,
+    OtherProxy,
+}
+
+#[derive(Debug)]
+enum RuleMatcher {
+    Domain(String),
+    DomainSuffix(String),
+    DomainKeyword(String),
+    IpCidr(String),
+    DomainSet(HashSet<String>),
+}
+
+#[derive(Debug)]
+struct CompiledSubRule {
+    matcher: RuleMatcher,
+    target: RuleTarget,
+}
+
+#[derive(Clone, Debug)]
+struct SubscriptionRuleSnapshot {
+    loaded: bool,
     loaded_at: Option<Instant>,
+    mode: String,
+    hedge_listener_open: bool,
+    rules: Arc<Vec<CompiledSubRule>>,
+    ai_rule_count: usize,
+}
+
+impl Default for SubscriptionRuleSnapshot {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            loaded_at: None,
+            mode: "rule".to_string(),
+            hedge_listener_open: false,
+            rules: Arc::new(Vec::new()),
+            ai_rule_count: 0,
+        }
+    }
+}
+
+impl SubscriptionRuleSnapshot {
+    fn evaluate_host(&self, host: &str) -> RuleTarget {
+        if self.mode == "direct" {
+            return RuleTarget::DirectOrReject;
+        }
+        let h = normalize_host(host);
+        if h.is_empty() {
+            return RuleTarget::DirectOrReject;
+        }
+        let ip_opt = h.parse::<IpAddr>().ok();
+        for rule in self.rules.iter() {
+            let matched = match &rule.matcher {
+                RuleMatcher::Domain(d) => h == *d,
+                RuleMatcher::DomainSuffix(s) => h == *s || h.ends_with(&format!(".{}", s)),
+                RuleMatcher::DomainKeyword(kw) => !kw.is_empty() && h.contains(kw.as_str()),
+                RuleMatcher::IpCidr(cidr) => ip_opt.map(|ip| ip_in_cidr(ip, cidr)).unwrap_or(false),
+                RuleMatcher::DomainSet(set) => domain_matches_set(&h, set),
+            };
+            if matched {
+                return rule.target;
+            }
+        }
+        RuleTarget::OtherProxy
+    }
+}
+
+fn domain_matches_set(host: &str, set: &HashSet<String>) -> bool {
+    if set.contains(host) {
+        return true;
+    }
+    let mut rest = host;
+    while let Some(dot) = rest.find('.') {
+        rest = &rest[dot + 1..];
+        if !rest.contains('.') && !set.contains(rest) {
+            break;
+        }
+        if set.contains(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_proxy_target(proxy: &str) -> RuleTarget {
+    let p = proxy.trim();
+    let up = p.to_ascii_uppercase();
+    if matches!(up.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS") {
+        return RuleTarget::DirectOrReject;
+    }
+    let low = p.to_ascii_lowercase();
+    for hint in [
+        "ai 服务",
+        "ai 零丢包",
+        "ai 异构",
+        "ai 中转",
+        "openai",
+        "claude",
+        "gemini",
+        "chatgpt",
+        "anthropic",
+        "aigc",
+    ] {
+        if low.contains(hint) {
+            return RuleTarget::AiGroup;
+        }
+    }
+    if low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "ai")
+    {
+        return RuleTarget::AiGroup;
+    }
+    RuleTarget::OtherProxy
+}
+
+fn parse_rule_provider_paths(yaml_txt: &str, base_dir: &std::path::Path) -> HashMap<String, std::path::PathBuf> {
+    let mut out = HashMap::new();
+    let mut in_providers = false;
+    let mut cur_name: Option<String> = None;
+    let mut name_indent: Option<usize> = None;
+
+    for raw in yaml_txt.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if indent == 0 {
+            if trimmed == "rule-providers:" || trimmed.starts_with("rule-providers:") {
+                in_providers = true;
+                cur_name = None;
+                name_indent = None;
+            } else if in_providers {
+                break;
+            }
+            continue;
+        }
+        if !in_providers {
+            continue;
+        }
+        if trimmed.ends_with(':') && !trimmed.contains(' ') {
+            let key = trimmed
+                .trim_end_matches(':')
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string();
+            if name_indent.is_none() || name_indent == Some(indent) {
+                name_indent = Some(indent);
+                cur_name = Some(key);
+                continue;
+            }
+        }
+        if let Some(ref name) = cur_name {
+            if let Some(rest) = trimmed.strip_prefix("path:") {
+                let p_raw = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !p_raw.is_empty() {
+                    let pb = std::path::PathBuf::from(p_raw);
+                    let full = if pb.is_absolute() {
+                        pb
+                    } else {
+                        base_dir.join(pb)
+                    };
+                    out.insert(name.clone(), full);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_domain_ruleset_file(path: &std::path::Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(txt) = fs::read_to_string(path) else {
+        return set;
+    };
+    for ln in txt.lines() {
+        let s = ln.trim();
+        let Some(rest) = s.strip_prefix("- ") else {
+            continue;
+        };
+        let dom = rest
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim_start_matches("+.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !dom.is_empty() && dom.contains('.') && !dom.ends_with(".local") {
+            set.insert(dom);
+        }
+    }
+    set
+}
+
+fn compile_subscription_snapshot(
+    mode: &str,
+    hedge_listener_open: bool,
+    rules_json: &Value,
+    providers_json: Option<&Value>,
+    provider_paths: &HashMap<String, std::path::PathBuf>,
+) -> SubscriptionRuleSnapshot {
+    let norm_mode = {
+        let m = mode.trim().to_ascii_lowercase();
+        if m.is_empty() { "rule".to_string() } else { m }
+    };
+    let mut provider_meta: HashMap<String, (String, u64)> = HashMap::new();
+    if let Some(pmap) = providers_json
+        .and_then(|v| v.get("providers"))
+        .and_then(|v| v.as_object())
+    {
+        for (name, info) in pmap {
+            let behavior = info
+                .get("behavior")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let count = info.get("ruleCount").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+            provider_meta.insert(name.clone(), (behavior, count));
+        }
+    }
+
+    let mut rules = Vec::new();
+    let mut ai_rule_count = 0usize;
+    let mut loaded_sets: HashMap<String, HashSet<String>> = HashMap::new();
+
+    if let Some(arr) = rules_json.get("rules").and_then(|v| v.as_array()) {
+        for item in arr {
+            let rtype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = item.get("payload").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let proxy = item.get("proxy").and_then(|v| v.as_str()).unwrap_or("");
+            if payload.is_empty() {
+                continue;
+            }
+            let target = classify_proxy_target(proxy);
+            let matcher = match rtype {
+                "Domain" => Some(RuleMatcher::Domain(normalize_host(payload))),
+                "DomainSuffix" => Some(RuleMatcher::DomainSuffix(
+                    normalize_host(payload).trim_start_matches('.').to_string(),
+                )),
+                "DomainKeyword" => Some(RuleMatcher::DomainKeyword(payload.to_ascii_lowercase())),
+                "IPCIDR" | "IPCIDR6" => Some(RuleMatcher::IpCidr(payload.to_string())),
+                "RuleSet" => {
+                    if !matches!(target, RuleTarget::AiGroup | RuleTarget::DirectOrReject) {
+                        None
+                    } else {
+                        let meta_ok = provider_meta
+                            .get(payload)
+                            .map(|(beh, cnt)| beh == "domain" && *cnt <= MAX_RULESET_LOAD_COUNT)
+                            .unwrap_or(false);
+                        if !meta_ok {
+                            None
+                        } else {
+                            let set = loaded_sets
+                                .entry(payload.to_string())
+                                .or_insert_with(|| {
+                                    provider_paths
+                                        .get(payload)
+                                        .map(|p| load_domain_ruleset_file(p))
+                                        .unwrap_or_default()
+                                })
+                                .clone();
+                            if set.is_empty() {
+                                None
+                            } else {
+                                Some(RuleMatcher::DomainSet(set))
+                            }
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(m) = matcher {
+                if target == RuleTarget::AiGroup {
+                    ai_rule_count += 1;
+                }
+                rules.push(CompiledSubRule { matcher: m, target });
+            }
+        }
+    }
+
+    SubscriptionRuleSnapshot {
+        loaded: true,
+        loaded_at: Some(Instant::now()),
+        mode: norm_mode,
+        hedge_listener_open,
+        rules: Arc::new(rules),
+        ai_rule_count,
+    }
+}
+
+fn load_provider_paths_from_disk() -> HashMap<String, std::path::PathBuf> {
+    for rel in CLASH_RUNTIME_CANDIDATES {
+        let p = expand_home(rel);
+        if let Ok(txt) = fs::read_to_string(&p) {
+            if let Some(dir) = p.parent() {
+                let paths = parse_rule_provider_paths(&txt, dir);
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+        }
+    }
+    HashMap::new()
 }
 
 #[derive(Default)]
@@ -192,7 +427,6 @@ struct InnerState {
     consecutive_probe_failures: u32,
     last_probe_at: Option<Instant>,
     cached_upstream: Option<(String, u16)>,
-    cached_exceptions: Vec<String>,
     scutil_last_at: Option<Instant>,
 }
 
@@ -203,15 +437,14 @@ pub struct UpstreamManager {
     candidate_ports: Vec<u16>,
     hedged_upstream: Option<(String, u16)>,
     hedge_delay: Duration,
-    extra_no_proxy: Vec<String>,
-    base_domain: String,
     log: Arc<LogHub>,
     inner: Mutex<InnerState>,
     scutil_lock: AsyncMutex<()>,
     probe_running: AtomicBool,
+    rules_refresh_running: AtomicBool,
     stats: ProxyStats,
     started_at: Instant,
-    learned_cache: Mutex<LearnedAiCache>,
+    sub_rules: Mutex<SubscriptionRuleSnapshot>,
     insecure_tls: Arc<rustls::ClientConfig>,
 }
 
@@ -240,8 +473,6 @@ impl UpstreamManager {
             },
             hedged_upstream: cfg.hedge_addr.clone(),
             hedge_delay: Duration::from_secs_f64(cfg.hedge_delay_sec.max(0.1)),
-            extra_no_proxy: cfg.client.extra_no_proxy.clone(),
-            base_domain: cfg.client.base_domain.trim().trim_start_matches('.').to_ascii_lowercase(),
             log,
             inner: Mutex::new(InnerState {
                 circuit: CircuitState::Healthy,
@@ -250,17 +481,14 @@ impl UpstreamManager {
                 consecutive_probe_failures: 0,
                 last_probe_at: None,
                 cached_upstream: Some(initial_up),
-                cached_exceptions: Vec::new(),
                 scutil_last_at: None,
             }),
             scutil_lock: AsyncMutex::new(()),
             probe_running: AtomicBool::new(false),
+            rules_refresh_running: AtomicBool::new(false),
             stats: ProxyStats::default(),
             started_at: Instant::now(),
-            learned_cache: Mutex::new(LearnedAiCache {
-                hosts: HashSet::new(),
-                loaded_at: None,
-            }),
+            sub_rules: Mutex::new(SubscriptionRuleSnapshot::default()),
             insecure_tls: build_insecure_tls_config(),
         }
     }
@@ -276,61 +504,120 @@ impl UpstreamManager {
             || h == self.listen_host.to_ascii_lowercase()
     }
 
-    fn is_learned_ai_host(&self, normalized_host: &str) -> bool {
-        let mut cache = self.learned_cache.lock();
-        let fresh = cache
-            .loaded_at
-            .map(|t| t.elapsed() < LEARNED_AI_CACHE_TTL)
-            .unwrap_or(false);
-        if !fresh {
-            let mut set = HashSet::new();
-            for rel in LEARNED_AI_RULESET_REL {
-                let p = expand_home(rel);
-                if let Ok(txt) = fs::read_to_string(&p) {
-                    for ln in txt.lines() {
-                        let s = ln.trim();
-                        if let Some(rest) = s.strip_prefix("- ") {
-                            let dom = rest
-                                .trim()
-                                .trim_matches(|c| c == '"' || c == '\'')
-                                .trim_start_matches("+.")
-                                .to_ascii_lowercase();
-                            if !dom.is_empty() && !dom.ends_with(".local") && dom.contains('.') {
-                                set.insert(dom);
-                            }
-                        }
-                    }
-                }
-            }
-            cache.hosts = set;
-            cache.loaded_at = Some(Instant::now());
-        }
-        cache.hosts.iter().any(|d| {
-            normalized_host == d || normalized_host.ends_with(&format!(".{}", d))
-        })
+    pub fn invalidate_subscription_rules(&self) {
+        self.sub_rules.lock().loaded_at = None;
     }
 
-    fn is_hedged_ai_host(&self, host: &str) -> bool {
-        let h = normalize_host(host);
-        if h.is_empty() {
+    pub async fn refresh_subscription_rules(&self) {
+        let (cfg_res, rules_res, prov_res) = tokio::join!(
+            mihomo_request("GET", "/configs", None, 1.5),
+            mihomo_request("GET", "/rules", None, 2.0),
+            mihomo_request("GET", "/providers/rules", None, 2.0),
+        );
+        let hedge_open = match &self.hedged_upstream {
+            Some((h, p)) => is_tcp_port_open(h, *p, 150).await,
+            None => false,
+        };
+        if rules_res.0 != 200 {
+            let mut snap = self.sub_rules.lock();
+            snap.hedge_listener_open = hedge_open;
+            snap.loaded_at = Some(Instant::now());
+            return;
+        }
+        let mode = if cfg_res.0 == 200 {
+            serde_json::from_str::<Value>(&cfg_res.1)
+                .ok()
+                .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| "rule".to_string())
+        } else {
+            "rule".to_string()
+        };
+        let Ok(rules_json) = serde_json::from_str::<Value>(&rules_res.1) else {
+            return;
+        };
+        let prov_json = if prov_res.0 == 200 {
+            serde_json::from_str::<Value>(&prov_res.1).ok()
+        } else {
+            None
+        };
+        let provider_paths = load_provider_paths_from_disk();
+        let next = compile_subscription_snapshot(
+            &mode,
+            hedge_open,
+            &rules_json,
+            prov_json.as_ref(),
+            &provider_paths,
+        );
+        let prev_ai = self.sub_rules.lock().ai_rule_count;
+        let prev_mode = self.sub_rules.lock().mode.clone();
+        let changed = prev_ai != next.ai_rule_count || prev_mode != next.mode;
+        let new_mode = next.mode.clone();
+        let new_ai = next.ai_rule_count;
+        let new_total = next.rules.len();
+        *self.sub_rules.lock() = next;
+        if changed {
+            self.log.info(
+                "smart_proxy",
+                format!(
+                    "Loaded subscription rules snapshot: mode={} rules={} ai_rules={} hedge_open={}",
+                    new_mode, new_total, new_ai, hedge_open
+                ),
+            );
+        }
+    }
+
+    fn maybe_spawn_rules_refresh(self: &Arc<Self>) {
+        let stale = {
+            let snap = self.sub_rules.lock();
+            !snap.loaded
+                || snap
+                    .loaded_at
+                    .map(|t| t.elapsed() >= SUB_RULES_CACHE_TTL)
+                    .unwrap_or(true)
+        };
+        if !stale {
+            return;
+        }
+        if self
+            .rules_refresh_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            me.refresh_subscription_rules().await;
+            me.rules_refresh_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn is_hedged_ai_host(self: &Arc<Self>, host: &str) -> bool {
+        self.maybe_spawn_rules_refresh();
+        let snap = self.sub_rules.lock();
+        snap.mode != "direct" && snap.evaluate_host(host) == RuleTarget::AiGroup
+    }
+
+    fn can_use_hedge_for(self: &Arc<Self>, host: &str, up: &(String, u16)) -> bool {
+        if !self.hedged_upstream.as_ref().map(|h| h != up).unwrap_or(false) {
             return false;
         }
-        if is_never_direct_host(&h) {
-            return true;
-        }
-        self.is_learned_ai_host(&h)
+        self.maybe_spawn_rules_refresh();
+        let snap = self.sub_rules.lock();
+        snap.hedge_listener_open
+            && snap.mode != "direct"
+            && snap.evaluate_host(host) == RuleTarget::AiGroup
     }
 
-    pub async fn refresh_discovery(&self) -> (Option<(String, u16)>, Vec<String>) {
+    pub async fn refresh_discovery(&self) -> Option<(String, u16)> {
         if let Some(ref fixed) = self.fixed_upstream {
-            let exc = self.inner.lock().cached_exceptions.clone();
-            return (Some(fixed.clone()), exc);
+            return Some(fixed.clone());
         }
         {
             let st = self.inner.lock();
             if let (Some(ts), Some(ref up)) = (st.scutil_last_at, &st.cached_upstream) {
                 if ts.elapsed() < SCUTIL_CACHE_TTL {
-                    return (Some(up.clone()), st.cached_exceptions.clone());
+                    return Some(up.clone());
                 }
             }
         }
@@ -339,13 +626,12 @@ impl UpstreamManager {
             let st = self.inner.lock();
             if let (Some(ts), Some(ref up)) = (st.scutil_last_at, &st.cached_upstream) {
                 if ts.elapsed() < SCUTIL_CACHE_TTL {
-                    return (Some(up.clone()), st.cached_exceptions.clone());
+                    return Some(up.clone());
                 }
             }
         }
 
         let mut upstream: Option<(String, u16)> = None;
-        let mut exceptions: Vec<String> = Vec::new();
 
         if let Ok(Ok(out)) = tokio::time::timeout(
             Duration::from_millis(1500),
@@ -358,7 +644,6 @@ impl UpstreamManager {
             let text = String::from_utf8_lossy(&out.stdout);
             let mut kv: HashMap<String, String> = HashMap::new();
             let mut in_exc = false;
-            let re_exc = Regex::new(r"^\d+\s*:\s*(.+)$").unwrap();
             let re_kv = Regex::new(r"^([A-Za-z0-9_]+)\s*:\s*(.+)$").unwrap();
             for line in text.lines() {
                 let s = line.trim();
@@ -369,10 +654,6 @@ impl UpstreamManager {
                 if in_exc {
                     if s == "}" {
                         in_exc = false;
-                        continue;
-                    }
-                    if let Some(cap) = re_exc.captures(s) {
-                        exceptions.push(cap[1].trim().to_string());
                     }
                     continue;
                 }
@@ -416,32 +697,29 @@ impl UpstreamManager {
 
         let mut st = self.inner.lock();
         st.cached_upstream = upstream.clone();
-        st.cached_exceptions = exceptions.clone();
         st.scutil_last_at = Some(Instant::now());
-        (upstream, exceptions)
+        upstream
     }
 
-    async fn decide_route(&self, host: &str) -> (bool, &'static str, Option<(String, u16)>) {
-        let (upstream, mut exceptions) = self.refresh_discovery().await;
-        exceptions.extend(self.extra_no_proxy.iter().cloned());
-        if should_bypass_host(host, &exceptions, &self.base_domain) {
+    async fn decide_route(self: &Arc<Self>, host: &str) -> (bool, &'static str, Option<(String, u16)>) {
+        let upstream = self.refresh_discovery().await;
+        if should_bypass_host(host) {
             return (false, "bypass", upstream);
         }
         let now = Instant::now();
-        let host_key = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+        let host_key = normalize_host(host);
+        let is_ai = self.is_hedged_ai_host(&host_key);
         let mut st = self.inner.lock();
-        if let Some(&exp) = st.host_direct_cache.get(&host_key) {
-            if now < exp {
-                return (false, "host_cached_direct", upstream);
-            }
-            st.host_direct_cache.remove(&host_key);
-        }
         match st.circuit {
             CircuitState::Healthy => (true, "healthy", upstream),
-            CircuitState::ProxyUnhealthy if is_never_direct_host(&host_key) => {
-                (true, "healthy", upstream)
-            }
+            CircuitState::ProxyUnhealthy if is_ai => (true, "healthy", upstream),
             CircuitState::PortClosed | CircuitState::ProxyUnhealthy => {
+                if let Some(&exp) = st.host_direct_cache.get(&host_key) {
+                    if now < exp {
+                        return (false, st.circuit.as_str(), upstream);
+                    }
+                    st.host_direct_cache.remove(&host_key);
+                }
                 if st.open_until.map(|u| now < u).unwrap_or(false) {
                     (false, st.circuit.as_str(), upstream)
                 } else {
@@ -591,7 +869,7 @@ impl UpstreamManager {
             st.scutil_last_at = None;
             c
         };
-        let (upstream, _) = self.refresh_discovery().await;
+        let upstream = self.refresh_discovery().await;
         if let Some((ref h, p)) = upstream {
             if is_tcp_port_open(h, p, 250).await {
                 let mut st = self.inner.lock();
@@ -599,6 +877,8 @@ impl UpstreamManager {
                 st.open_until = None;
             }
         }
+        self.invalidate_subscription_rules();
+        self.refresh_subscription_rules().await;
         let state_str = self.inner.lock().circuit.as_str();
         let up_str = upstream.as_ref().map(|(h, p)| format_host_port(h, *p));
         self.log.info(
@@ -618,8 +898,13 @@ impl UpstreamManager {
         })
     }
 
-    pub async fn status_value(&self) -> Value {
-        let (upstream, _) = self.refresh_discovery().await;
+    pub async fn status_value(self: &Arc<Self>) -> Value {
+        let upstream = self.refresh_discovery().await;
+        self.maybe_spawn_rules_refresh();
+        let (sub_mode, sub_ai_rules, hedge_open) = {
+            let s = self.sub_rules.lock();
+            (s.mode.clone(), s.ai_rule_count, s.hedge_listener_open)
+        };
         let now = Instant::now();
         let (effective_state, cooldown_rem, mut direct_hosts) = {
             let st = self.inner.lock();
@@ -646,7 +931,11 @@ impl UpstreamManager {
         };
         direct_hosts.sort();
         json!({
-            "mode": "auto",
+            "mode": "subscription",
+            "routing_mode": "subscription",
+            "subscription_mode": sub_mode,
+            "subscription_ai_rules": sub_ai_rules,
+            "hedge_listener_open": hedge_open,
             "listen": format!("{}:{}", self.listen_host, self.listen_port),
             "upstream": upstream.as_ref().map(|(h, p)| format_host_port(h, *p)),
             "upstream_state": effective_state,
@@ -685,69 +974,20 @@ fn matches_any_suffix(h: &str, suffixes: &[&str]) -> bool {
     false
 }
 
-fn is_never_direct_host(host: &str) -> bool {
-    let h = normalize_host(host);
-    !h.is_empty() && matches_any_suffix(&h, NEVER_DIRECT_SUFFIXES)
-}
-
-fn should_bypass_host(host: &str, extra_exceptions: &[String], base_domain: &str) -> bool {
+/// 仅放行本机回环、私网 IP、单标签内网名与 `.local/.lan/.internal/.home.arpa` 防自环；
+/// 所有公网域名（含 `.cn` 与集群域名）一律交给上游 Mihomo 按当前激活订阅分流。
+fn should_bypass_host(host: &str) -> bool {
     let h = normalize_host(host);
     if h.is_empty() || h == "localhost" {
         return true;
     }
-    if !base_domain.is_empty() && (h == base_domain || h.ends_with(&format!(".{}", base_domain))) {
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return is_private_ip(ip);
+    }
+    if !h.contains('.') {
         return true;
     }
-    if matches_any_suffix(&h, NEVER_BYPASS_AS_DOMESTIC) {
-        return false;
-    }
-    let ip_opt = h.parse::<IpAddr>().ok();
-    if let Some(ip) = ip_opt {
-        if is_private_ip(ip) {
-            return true;
-        }
-    } else if !h.contains('.') {
-        return true;
-    }
-    if matches_any_suffix(&h, STATIC_BYPASS_SUFFIXES) {
-        return true;
-    }
-    for raw in extra_exceptions {
-        let entry = raw.trim().to_ascii_lowercase();
-        if entry.is_empty() {
-            continue;
-        }
-        if entry == "<local>" {
-            if !h.contains('.') && ip_opt.is_none() {
-                return true;
-            }
-            continue;
-        }
-        if entry.contains('/') {
-            if let Some(ip) = ip_opt {
-                if ip_in_cidr(ip, &entry) {
-                    return true;
-                }
-            }
-            continue;
-        }
-        if let Some(dom) = entry.strip_prefix("*.") {
-            if h == dom || h.ends_with(&format!(".{}", dom)) {
-                return true;
-            }
-            continue;
-        }
-        if let Some(bare) = entry.strip_prefix('.') {
-            if h == bare || h.ends_with(&entry) {
-                return true;
-            }
-            continue;
-        }
-        if h == entry {
-            return true;
-        }
-    }
-    false
+    matches_any_suffix(&h, LOCAL_BYPASS_SUFFIXES)
 }
 
 fn is_bare_proxy_502(header_bytes: &[u8]) -> bool {
@@ -843,10 +1083,11 @@ fn bind_listener(host: &str, port: u16) -> std::io::Result<TcpListener> {
 
 pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
     let listener = bind_listener(&state.cfg.host, state.cfg.smart_port)?;
+    state.smart.refresh_subscription_rules().await;
     state.log.info(
         "smart_proxy",
         format!(
-            "listening on {}:{} (fixed_upstream={}, hedged_upstream={}, hedge_delay={:.2}s)",
+            "listening on {}:{} (mode=subscription, fixed_upstream={}, hedged_upstream={}, hedge_delay={:.2}s)",
             state.cfg.host,
             state.cfg.smart_port,
             state
@@ -1137,6 +1378,20 @@ async fn handle_http(
                 return;
             }
             ("POST", "/__kuroshio_gateway/action/sync-isp") => {
+                if let Some(ext_name) = crate::net_guard::sync_isp_precheck_external(&state) {
+                    send_json_response(
+                        &mut c_w,
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "started": false,
+                            "message": format!("当前为外部订阅（{}），已自动暂停 Kuroshio 优选同步", ext_name),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
                 let started = crate::net_guard::trigger_isp_sync_async(
                     Arc::clone(&state),
                     "app-action-sync",
@@ -1479,8 +1734,7 @@ async fn handle_tunnel(
                         let fb_timeout =
                             first_byte_timeout_for(effective_state, &initial_buf, port);
                         let can_hedge = extra_up.is_empty()
-                            && mgr.hedged_upstream.as_ref().map(|h| h != up).unwrap_or(false)
-                            && mgr.is_hedged_ai_host(&host)
+                            && mgr.can_use_hedge_for(&host, up)
                             && initial_buf.len() >= 2
                             && initial_buf[0] == 0x16
                             && initial_buf[1] == 0x03;
@@ -1608,9 +1862,17 @@ async fn handle_tunnel(
     };
 
     let is_ai_host = mgr.is_hedged_ai_host(&host);
-    if is_never_direct_host(&host)
+    // 订阅为唯一规则源：上游健康（未拒绝连接且熔断未打开）时，单站失败严禁静默绕过订阅切直连。
+    let allow_direct_fallback =
+        upstream_refused || matches!(effective_state, "port_closed" | "proxy_unhealthy");
+    if !allow_direct_fallback
         || (is_ai_host && !upstream_refused && effective_state != "port_closed")
     {
+        if upstream_failed && !upstream_refused {
+            if let Some(up) = upstream {
+                mgr.schedule_probe(up);
+            }
+        }
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -1874,13 +2136,23 @@ async fn handle_plain_http(
     }
 
     let is_ai_host = mgr.is_hedged_ai_host(&host);
-    if is_never_direct_host(&host)
+    let allow_direct_fallback =
+        upstream_refused || matches!(effective_state, "port_closed" | "proxy_unhealthy");
+    if !allow_direct_fallback
         || (is_ai_host && !upstream_refused && effective_state != "port_closed")
     {
+        if upstream_failed && !upstream_refused {
+            if let Some(up) = upstream {
+                mgr.schedule_probe(up);
+            }
+        }
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
-        let _ = c_w
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 31\r\nConnection: close\r\n\r\nUpstream proxy failed (AI host)")
-            .await;
+        let msg = if is_ai_host {
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 31\r\nConnection: close\r\n\r\nUpstream proxy failed (AI host)".as_slice()
+        } else {
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 21\r\nConnection: close\r\n\r\nUpstream proxy failed".as_slice()
+        };
+        let _ = c_w.write_all(msg).await;
         return;
     }
 
@@ -1970,21 +2242,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn google_cn_domains_never_bypass_as_domestic() {
-        for host in [
+    fn only_local_and_private_hosts_bypass_subscription() {
+        for bypass in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "192.168.1.10",
+            "10.0.0.5",
+            "172.16.0.9",
+            "foo.local",
+            "router.lan",
+            "intranet",
+        ] {
+            assert!(should_bypass_host(bypass), "expected {} to bypass", bypass);
+        }
+        for sub_routed in [
+            "www.tapd.cn",
+            "www.baidu.com",
+            "qq.com",
             "services.googleapis.cn",
-            "googlecnapps.cn",
-            "dl.googlecnapps.cn",
-            "googledownloads.cn",
-            "gvt1-cn.com",
-            "gvt2-cn.com",
+            "edge.example.com",
+            "api.openai.com",
+            "github.com",
         ] {
             assert!(
-                !should_bypass_host(host, &[], ""),
-                "expected {} not to bypass as domestic",
-                host
+                !should_bypass_host(sub_routed),
+                "expected {} to follow subscription",
+                sub_routed
             );
         }
-        assert!(should_bypass_host("www.tapd.cn", &[], ""));
+    }
+
+    #[test]
+    fn subscription_rule_snapshot_respects_order_rulesets_and_direct_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuroshio-sub-rules-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let rs_file = dir.join("learned-ai.yaml");
+        let _ = fs::write(&rs_file, "payload:\n  - '+.custom-ai.example.net'\n");
+
+        let mut provider_paths = HashMap::new();
+        provider_paths.insert("learned-ai-landing".to_string(), rs_file);
+
+        let providers_json = json!({
+            "providers": {
+                "learned-ai-landing": { "behavior": "Domain", "ruleCount": 1 },
+                "direct": { "behavior": "Domain", "ruleCount": 100000 }
+            }
+        });
+        let rules_json = json!({
+            "rules": [
+                { "type": "DomainSuffix", "payload": "example.org", "proxy": "DIRECT" },
+                { "type": "RuleSet", "payload": "learned-ai-landing", "proxy": "🤖 AI 服务" },
+                { "type": "DomainSuffix", "payload": "cdn.hf.co", "proxy": "📺 视频与大流量分流" },
+                { "type": "DomainSuffix", "payload": "hf.co", "proxy": "🤖 AI 服务" },
+                { "type": "DomainSuffix", "payload": "openai.com", "proxy": "OpenAI" },
+                { "type": "RuleSet", "payload": "direct", "proxy": "DIRECT" }
+            ]
+        });
+
+        let snap = compile_subscription_snapshot(
+            "rule",
+            true,
+            &rules_json,
+            Some(&providers_json),
+            &provider_paths,
+        );
+        assert_eq!(snap.evaluate_host("api.example.org"), RuleTarget::DirectOrReject);
+        assert_eq!(snap.evaluate_host("sub.custom-ai.example.net"), RuleTarget::AiGroup);
+        assert_eq!(snap.evaluate_host("cdn.hf.co"), RuleTarget::OtherProxy);
+        assert_eq!(snap.evaluate_host("huggingface.co"), RuleTarget::OtherProxy);
+        assert_eq!(snap.evaluate_host("api.hf.co"), RuleTarget::AiGroup);
+        assert_eq!(snap.evaluate_host("api.openai.com"), RuleTarget::AiGroup);
+        assert_eq!(snap.ai_rule_count, 3);
+
+        let direct_snap = compile_subscription_snapshot(
+            "direct",
+            true,
+            &rules_json,
+            Some(&providers_json),
+            &provider_paths,
+        );
+        assert_eq!(direct_snap.evaluate_host("api.openai.com"), RuleTarget::DirectOrReject);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

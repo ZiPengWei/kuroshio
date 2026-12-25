@@ -349,6 +349,7 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "tcp_fast_open": True,
                 "tcp_keep_alive": "15s",
                 "tcp_keep_alive_interval": "10s",
+                "udp_timeout": "5m",
                 "users": [
                     {"name": "kuroshio", "uuid": sec["vless_uuid"], "flow": "xtls-rprx-vision"},
                     {"name": "kuroshio-warp", "uuid": sec["warp_uuid"], "flow": "xtls-rprx-vision"},
@@ -372,6 +373,7 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "tag": "hy2-in",
                 "listen": "::",
                 "listen_port": 443,
+                "udp_timeout": "5m",
                 "users": [{"name": "kuroshio", "password": sec["hy2_password"]}],
                 "tls": {
                     "enabled": True,
@@ -968,14 +970,14 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     hedge_pool = [landing_hy2] + relay_tcp_names + [landing_reality]
     realtime_pool = (
         [
-            f'"{r_flag} 中转精品 · Hysteria2 极速直出"',
             f'"{r_flag} 中转精品 · Reality 极稳直出"',
+            f'"{r_flag} 中转精品 · Hysteria2 极速直出"',
             f'"{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
-            landing_hy2,
             landing_reality,
+            landing_hy2,
         ]
         if has_relays
-        else [landing_hy2, landing_reality]
+        else [landing_reality, landing_hy2]
     )
 
     groups_lines = [
@@ -1603,6 +1605,9 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "listen": "::",
             "listen_port": relay["direct_exit_port"],
             "tcp_fast_open": True,
+            "tcp_keep_alive": "15s",
+            "tcp_keep_alive_interval": "10s",
+            "udp_timeout": "5m",
             "users": [{"name": "kuroshio", "uuid": sec["vless_uuid"], "flow": "xtls-rprx-vision"}],
             "tls": {
                 "enabled": True,
@@ -1621,6 +1626,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "tag": "relay-hy2-in",
             "listen": "::",
             "listen_port": relay["direct_exit_port"],
+            "udp_timeout": "5m",
             "users": [{"name": "kuroshio", "password": sec["hy2_password"]}],
             "tls": {
                 "enabled": True,
@@ -1659,6 +1665,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "tcp_fast_open": True,
             "tcp_keep_alive": "15s",
             "tcp_keep_alive_interval": "10s",
+            "udp_timeout": "5m",
             "users": bridge_users,
             "tls": bridge_tls,
         })
@@ -1673,6 +1680,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
                 "tcp_fast_open": True,
                 "tcp_keep_alive": "15s",
                 "tcp_keep_alive_interval": "10s",
+                "udp_timeout": "5m",
                 "users": bridge_users,
                 "tls": bridge_tls,
             })
@@ -1681,6 +1689,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "tag": "relay-hy2-bridge-in",
             "listen": "0.0.0.0",
             "listen_port": 443,
+            "udp_timeout": "5m",
             "users": [{"name": "kuroshio", "password": sec["hy2_password"]}],
             "tls": {
                 "enabled": True,
@@ -1947,6 +1956,7 @@ def render_client_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
     con = cfg["console"]
     return {
         "brand_name": cfg["project"]["brand_name"],
+        "cluster_label": cfg["landing"]["label"],
         "base_domain": dom["base_domain"],
         "edge_host": dom["edge_fqdn"],
         "landing_host": dom["landing_fqdn"],

@@ -190,6 +190,11 @@ pub async fn query_overview() -> Value {
     }
 
     let cfg_val: Value = serde_json::from_str(&cfg_res.1).unwrap_or(Value::Null);
+    let mode = cfg_val
+        .get("mode")
+        .and_then(|m| m.as_str())
+        .unwrap_or("rule")
+        .to_ascii_lowercase();
     let tun_enable = cfg_val
         .get("tun")
         .and_then(|t| t.get("enable"))
@@ -212,10 +217,14 @@ pub async fn query_overview() -> Value {
                                 .and_then(|ch| ch.as_array())
                                 .map(|chains| {
                                     chains.iter().filter_map(|s| s.as_str()).any(|s| {
+                                        let low = s.to_ascii_lowercase();
                                         s.contains("AI 服务")
                                             || s.contains("AI 零丢包")
                                             || s.starts_with("🤖 AI")
                                             || s.starts_with("🛡️ AI")
+                                            || low.contains("openai")
+                                            || low.contains("claude")
+                                            || low.contains("gemini")
                                     })
                                 })
                                 .unwrap_or(false)
@@ -238,33 +247,22 @@ pub async fn query_overview() -> Value {
         (0, 0, 0)
     };
 
-    let target_groups = [
-        "🤖 AI 服务",
-        "⚡ 自动最优",
-        "📺 视频与大流量分流",
-        "📈 量化行情高速容灾",
-    ];
-    let mut groups_out = Vec::new();
-    if proxy_res.0 == 200 {
-        if let Ok(pv) = serde_json::from_str::<Value>(&proxy_res.1) {
-            if let Some(pmap) = pv.get("proxies").and_then(|p| p.as_object()) {
-                for g in target_groups {
-                    if pmap.contains_key(g) {
-                        let (now, leaf, delay_ms) = resolve_leaf_and_delay(pmap, g);
-                        groups_out.push(json!({
-                            "name": g,
-                            "now": now,
-                            "leaf": leaf,
-                            "delay_ms": delay_ms,
-                        }));
-                    }
-                }
-            }
-        }
-    }
+    let groups_out = if proxy_res.0 == 200 {
+        serde_json::from_str::<Value>(&proxy_res.1)
+            .ok()
+            .and_then(|pv| {
+                pv.get("proxies")
+                    .and_then(|p| p.as_object())
+                    .map(select_overview_groups)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     json!({
         "online": true,
+        "mode": mode,
         "tun_enable": tun_enable,
         "mixed_port": mixed_port,
         "active_connections": active_connections,
@@ -272,4 +270,112 @@ pub async fn query_overview() -> Value {
         "tun_active_connections": tun_active_connections,
         "groups": groups_out,
     })
+}
+
+pub fn select_overview_groups(pmap: &serde_json::Map<String, Value>) -> Vec<Value> {
+    let preferred = [
+        "🤖 AI 服务",
+        "⚡ 自动最优",
+        "⚡ 实时远程直出",
+        "📺 视频与大流量分流",
+        "📈 量化行情高速容灾",
+    ];
+    let mut out = Vec::new();
+    for g in preferred {
+        if pmap.contains_key(g) {
+            let (now, leaf, delay_ms) = resolve_leaf_and_delay(pmap, g);
+            out.push(json!({
+                "name": g,
+                "now": now,
+                "leaf": leaf,
+                "delay_ms": delay_ms,
+            }));
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // 外部第三方订阅：自动按类型选取最多 4 个顶层非隐藏 Selector / URLTest / Fallback 策略组
+    for (name, info) in pmap {
+        if matches!(
+            name.as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS"
+        ) {
+            continue;
+        }
+        if info.get("hidden").and_then(|b| b.as_bool()) == Some(true) {
+            continue;
+        }
+        let ty = info.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if matches!(ty, "Selector" | "URLTest" | "Fallback") {
+            let (now, leaf, delay_ms) = resolve_leaf_and_delay(pmap, name);
+            out.push(json!({
+                "name": name,
+                "now": now,
+                "leaf": leaf,
+                "delay_ms": delay_ms,
+            }));
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_overview_groups_supports_kuroshio_and_external_profiles() {
+        let mut kuroshio = serde_json::Map::new();
+        kuroshio.insert(
+            "🤖 AI 服务".to_string(),
+            json!({"type": "Selector", "now": "NodeJP"}),
+        );
+        kuroshio.insert(
+            "⚡ 实时远程直出".to_string(),
+            json!({"type": "Fallback", "hidden": true, "now": "NodeHK"}),
+        );
+        kuroshio.insert(
+            "NodeJP".to_string(),
+            json!({"type": "Vless", "history": [{"delay": 75}]}),
+        );
+        kuroshio.insert(
+            "NodeHK".to_string(),
+            json!({"type": "Vless", "history": [{"delay": 25}]}),
+        );
+        let res = select_overview_groups(&kuroshio);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0]["name"], "🤖 AI 服务");
+        assert_eq!(res[0]["delay_ms"], 75);
+        assert_eq!(res[1]["name"], "⚡ 实时远程直出");
+        assert_eq!(res[1]["delay_ms"], 25);
+
+        let mut external = serde_json::Map::new();
+        external.insert("GLOBAL".to_string(), json!({"type": "Selector", "now": "Proxy"}));
+        external.insert(
+            "HiddenGrp".to_string(),
+            json!({"type": "URLTest", "hidden": true, "now": "Leaf1"}),
+        );
+        external.insert(
+            "MainProxy".to_string(),
+            json!({"type": "Selector", "now": "Leaf1"}),
+        );
+        external.insert(
+            "OpenAI".to_string(),
+            json!({"type": "Selector", "now": "Leaf1"}),
+        );
+        external.insert(
+            "Leaf1".to_string(),
+            json!({"type": "Shadowsocks", "history": [{"delay": 60}]}),
+        );
+        let ext_res = select_overview_groups(&external);
+        let names: Vec<&str> = ext_res
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|s| s.as_str()))
+            .collect();
+        assert_eq!(names, vec!["MainProxy", "OpenAI"]);
+    }
 }

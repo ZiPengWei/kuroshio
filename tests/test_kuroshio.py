@@ -19,7 +19,7 @@ from kuroshio_lib.geo import (
     country_to_flag,
     parse_cf_trace,
 )
-from kuroshio_lib.renderer import render_all
+from kuroshio_lib.renderer import render_all, render_client_config_json
 from kuroshio_lib.schema import make_default_config, normalize_and_validate
 from kuroshio_lib.toml_compat import load_config_file, parse_toml_fallback, render_cluster_toml
 
@@ -294,14 +294,29 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertIn("中转精品 · Hysteria2 极速直出", rt_blk)
             self.assertNotIn("CF优选", rt_blk)
             rt_order = [
-                rt_blk.find("中转精品 · Hysteria2 极速直出"),
                 rt_blk.find("中转精品 · Reality 极稳直出"),
+                rt_blk.find("中转精品 · Hysteria2 极速直出"),
                 rt_blk.find("落地原生 · 中转GIA主力 (TCP:443)"),
-                rt_blk.find("Hysteria2 极速 (UDP直连)"),
                 rt_blk.find("Reality 极稳 (TCP直连)"),
+                rt_blk.find("Hysteria2 极速 (UDP直连)"),
             ]
             self.assertTrue(all(p != -1 for p in rt_order), f"Missing realtime candidate in: {rt_blk}")
             self.assertEqual(rt_order, sorted(rt_order), f"Unexpected realtime candidate order: {rt_order}")
+
+            land_sb = json.loads((out / "landing/etc/sing-box/config.json").read_text(encoding="utf-8"))
+            land_ibs = {ib["tag"]: ib for ib in land_sb["inbounds"]}
+            self.assertEqual(land_ibs["vless-reality-in"].get("udp_timeout"), "5m")
+            self.assertEqual(land_ibs["hy2-in"].get("udp_timeout"), "5m")
+            for rname in ("relay1", "relay3"):
+                r_sb = json.loads((out / f"relays/{rname}/etc/sing-box/config.json").read_text(encoding="utf-8"))
+                r_ibs = {ib["tag"]: ib for ib in r_sb["inbounds"]}
+                self.assertEqual(r_ibs["relay-reality-in"].get("udp_timeout"), "5m")
+                self.assertEqual(r_ibs["relay-reality-in"].get("tcp_keep_alive"), "15s")
+                self.assertEqual(r_ibs["relay-hy2-in"].get("udp_timeout"), "5m")
+                if rname == "relay3":
+                    self.assertEqual(r_ibs["relay-vless-bridge-in"].get("udp_timeout"), "5m")
+                    self.assertEqual(r_ibs["relay-vless-backup-bridge-in"].get("udp_timeout"), "5m")
+                    self.assertEqual(r_ibs["relay-hy2-bridge-in"].get("udp_timeout"), "5m")
             quic_proxy_pos = yaml_txt.find("  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT")
             for rt_rule in (
                 "  - DOMAIN-SUFFIX,turns.goog,⚡ 实时远程直出",
@@ -479,7 +494,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -487,7 +502,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:
@@ -601,6 +616,82 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
         ranked_p = [ip for ip, _ in sorted(scored_p, key=lambda x: x[1])]
         self.assertEqual(ranked_p[0], "172.66.44.10")
 
+
+class TestMultiClusterClientConfig(unittest.TestCase):
+    def test_render_client_config_includes_cluster_label(self) -> None:
+        raw = make_default_config(domain="example.org", relays_count=0, generate_secrets=True)
+        raw["landing"]["public_ipv4"] = "198.51.100.10"
+        cfg = normalize_and_validate(raw)
+        cli = render_client_config_json(cfg)
+        self.assertEqual(cli.get("cluster_label"), cfg["landing"]["label"])
+
+    def test_add_cluster_merges_idempotently_and_preserves_user_prefs(self) -> None:
+        import argparse
+        import stat
+
+        mod_path = REPO_ROOT / "client/install_client.py"
+        spec = importlib.util.spec_from_file_location("kuroshio_install_client", mod_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "config.json"
+            src_us = Path(td) / "us-client.json"
+            legacy_jp = {
+                "brand_name": "Kuroshio",
+                "base_domain": "example.com",
+                "edge_host": "edge.example.com",
+                "landing_host": "jp.example.com",
+                "console_base_url": "https://edge.example.com/ops",
+                "console_urls": ["https://edge.example.com/ops"],
+                "sub_url_cf": "https://edge.example.com/sub/jp-demo/clash.yaml",
+                "sub_url_direct": "https://jp.example.com/sub/jp-demo/clash.yaml",
+                "api_bearer_token": "tok-jp-demo",
+                "smart_proxy_port": 7898,
+                "ai_accel_port": 7899,
+                "hedged_escape_port": 7895,
+                "tun_enable": True,
+                "upstream_ports": [7897, 7890],
+                "extra_no_proxy": [".corp.example.net"],
+                "route_aliases": {"anthropic": "api.anthropic.com:443"},
+                "cf_probe_seeds": ["198.51.100.1"],
+            }
+            target.write_text(json.dumps(legacy_jp, indent=2), encoding="utf-8")
+
+            us_cfg = {
+                "brand_name": "Kuroshio",
+                "base_domain": ".Example.ORG.",
+                "edge_host": "edge.example.org",
+                "landing_host": "us.example.org",
+                "console_base_url": "https://edge.example.org/ops",
+                "console_urls": ["https://edge.example.org/ops"],
+                "sub_url_cf": "https://edge.example.org/sub/us-demo/clash.yaml",
+                "sub_url_direct": "https://us.example.org/sub/us-demo/clash.yaml",
+                "api_bearer_token": "tok-us-demo",
+                "tun_enable": False,
+                "extra_no_proxy": [],
+                "cf_probe_seeds": ["203.0.113.1"],
+            }
+            src_us.write_text(json.dumps(us_cfg, indent=2), encoding="utf-8")
+
+            # First label the legacy JP cluster, then add US twice to verify idempotency.
+            mod.cmd_add_cluster(argparse.Namespace(config=str(target), label="JP Test", target=str(target)))
+            mod.cmd_add_cluster(argparse.Namespace(config=str(src_us), label="US Test", target=str(target)))
+            mod.cmd_add_cluster(argparse.Namespace(config=str(src_us), label="", target=str(target)))
+
+            mode = stat.S_IMODE(target.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+            merged = json.loads(target.read_text(encoding="utf-8"))
+            self.assertTrue(merged["tun_enable"])
+            self.assertEqual(merged["extra_no_proxy"], [".corp.example.net"])
+            self.assertEqual(merged["smart_proxy_port"], 7898)
+            self.assertEqual(merged["route_aliases"], {"anthropic": "api.anthropic.com:443"})
+            self.assertEqual(len(merged["clusters"]), 2)
+            self.assertEqual(merged["clusters"][0]["base_domain"], "example.com")
+            self.assertEqual(merged["clusters"][0]["label"], "JP Test")
+            self.assertEqual(merged["clusters"][1]["base_domain"], "example.org")
+            self.assertEqual(merged["clusters"][1]["label"], "US Test")
 
 
 if __name__ == "__main__":
