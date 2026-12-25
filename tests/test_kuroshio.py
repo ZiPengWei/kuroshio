@@ -242,11 +242,45 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
 
             self.assertIn("sniffer:\n  enable: true", yaml_txt)
             self.assertIn("    TLS:\n      ports: [443, 8443]\n      override-destination: true", yaml_txt)
-            self.assertIn(f"+.{cfg['domains']['base_domain']}", yaml_txt)
+            self.assertNotIn(f"  - DOMAIN-SUFFIX,{cfg['domains']['base_domain']},DIRECT", yaml_txt)
+            self.assertNotIn(f"+.{cfg['domains']['base_domain']}", yaml_txt)
+            expected_cluster_fqdns = [
+                cfg["domains"]["edge_fqdn"],
+                cfg["domains"]["landing_fqdn"],
+                cfg["domains"]["ipv6_fqdn"],
+                cfg["domains"]["relay_floating_fqdn"],
+                cfg["domains"]["relay_floating_v6_fqdn"],
+            ]
+            for r in cfg["relays"]:
+                expected_cluster_fqdns.append(r["fqdn"])
+                if r.get("v6_fqdn"):
+                    expected_cluster_fqdns.append(r["v6_fqdn"])
+            expected_cluster_fqdns = list(dict.fromkeys(expected_cluster_fqdns))
             skip_pos = yaml_txt.find("  skip-domain:\n")
             dns_pos = yaml_txt.find("\ndns:\n")
             self.assertNotEqual(skip_pos, -1, "Missing sniffer skip-domain")
-            self.assertIn(f'    - "+.{cfg["domains"]["base_domain"]}"', yaml_txt[skip_pos:dns_pos])
+            skip_blk = yaml_txt[skip_pos:dns_pos]
+            nsp_pos = yaml_txt.find("  nameserver-policy:\n")
+            fip_pos = yaml_txt.find("  fake-ip-filter:\n")
+            proxies_pos = yaml_txt.find("\nproxies:\n")
+            nsp_blk = yaml_txt[nsp_pos:fip_pos]
+            fip_blk = yaml_txt[fip_pos:proxies_pos]
+            rules_pos = yaml_txt.find("\nrules:\n")
+            rule_lines = [ln for ln in yaml_txt[rules_pos:].splitlines()[1:] if ln.strip().startswith("- ")]
+            self.assertEqual(len(rule_lines), len(set(rule_lines)), f"Duplicate rules detected: {[ln for ln in rule_lines if rule_lines.count(ln) > 1]}")
+            for fqdn in expected_cluster_fqdns:
+                self.assertIn(f"  - DOMAIN,{fqdn},DIRECT", yaml_txt, f"Missing exact cluster rule: {fqdn}")
+                self.assertIn(f'    - "{fqdn}"', skip_blk, f"Missing cluster fqdn in skip-domain: {fqdn}")
+                self.assertIn(f'    - "{fqdn}"', fip_blk, f"Missing cluster fqdn in fake-ip-filter: {fqdn}")
+                self.assertIn(f'    "{fqdn}":\n      - https://dns.alidns.com/dns-query', nsp_blk, f"Missing cluster fqdn in nameserver-policy: {fqdn}")
+            for ns_key in (
+                "rule-set:learned-ai-direct",
+                "captive.apple.com",
+                "connectivitycheck.gstatic.com",
+                "+.msftconnecttest.com",
+                "+.msftncsi.com",
+            ):
+                self.assertIn(f'    "{ns_key}":\n      - https://dns.alidns.com/dns-query', nsp_blk, f"Missing domestic nameserver-policy key: {ns_key}")
             learned_direct_pos = yaml_txt.find("  - RULE-SET,learned-ai-direct,DIRECT")
             for antiloop_rule in (
                 "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT",
@@ -274,16 +308,44 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
                 "    - tcp://any:53",
                 "    - 10.0.0.0/8",
                 "    - 192.168.0.0/16",
+                "    - 224.0.0.0/4",
                 "    - fc00::/7",
+                "    - ff00::/8",
             ):
                 self.assertIn(tun_snippet, yaml_txt, f"Missing TUN snippet: {tun_snippet}")
+            dns_1111_pos = yaml_txt.find("  - IP-CIDR,1.1.1.1/32,⚡ 自动最优,no-resolve")
+            for local_cidr_rule in (
+                "  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+                "  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+                "  - IP-CIDR6,::1/128,DIRECT,no-resolve",
+                "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+                "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+                "  - IP-CIDR6,ff00::/8,DIRECT,no-resolve",
+            ):
+                lc_pos = yaml_txt.find(local_cidr_rule)
+                self.assertNotEqual(lc_pos, -1, f"Missing local CIDR rule: {local_cidr_rule}")
+                self.assertLess(lc_pos, dns_1111_pos, f"{local_cidr_rule} must precede 1.1.1.1/32")
             for fip_dom in (
+                "+.home.arpa",
+                "+.internal",
+                "+.ts.net",
+                "time.*.apple.com",
+                "time.*.gov",
+                "time.*.edu.cn",
+                "+.ntp.org.cn",
+                "pool.ntp.org",
                 "stun.*.*.*",
                 "+.turn.*.*",
                 "+.turns.goog",
                 "stun.l.google.com",
+                "stun1.l.google.com",
+                "stun2.l.google.com",
+                "stun3.l.google.com",
+                "stun4.l.google.com",
                 "dns.alidns.com",
                 "doh.pub",
+                "localhost.sec.qq.com",
+                "localhost.work.weixin.qq.com",
             ):
                 self.assertIn(f'    - "{fip_dom}"', yaml_txt, f"Missing fake-ip-filter entry: {fip_dom}")
             self.assertIn("  endpoint-independent-nat: true", tun_blk)
@@ -317,10 +379,23 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
                     self.assertEqual(r_ibs["relay-vless-bridge-in"].get("udp_timeout"), "5m")
                     self.assertEqual(r_ibs["relay-vless-backup-bridge-in"].get("udp_timeout"), "5m")
                     self.assertEqual(r_ibs["relay-hy2-bridge-in"].get("udp_timeout"), "5m")
+            learned_ai_pos = yaml_txt.find("  - RULE-SET,learned-ai-landing,🤖 AI 服务")
+            for lai_rs in ("learned-ai-landing", "learned-ai-relay", "learned-ai-cf"):
+                lq_rule = f"  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,{lai_rs})),REJECT"
+                lq_pos = yaml_txt.find(lq_rule)
+                self.assertNotEqual(lq_pos, -1, f"Missing learned AI QUIC REJECT rule: {lq_rule}")
+                self.assertLess(lq_pos, learned_ai_pos, f"{lq_rule} must precede learned-ai-landing")
             quic_proxy_pos = yaml_txt.find("  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT")
             for rt_rule in (
                 "  - DOMAIN-SUFFIX,turns.goog,⚡ 实时远程直出",
                 "  - DOMAIN,stun.l.google.com,⚡ 实时远程直出",
+                "  - DOMAIN,stun1.l.google.com,⚡ 实时远程直出",
+                "  - DOMAIN,stun2.l.google.com,⚡ 实时远程直出",
+                "  - DOMAIN,stun3.l.google.com,⚡ 实时远程直出",
+                "  - DOMAIN,stun4.l.google.com,⚡ 实时远程直出",
+                "  - AND,((RULE-SET,proxy),(DST-PORT,3478)),⚡ 实时远程直出",
+                "  - AND,((RULE-SET,proxy),(DST-PORT,5349)),⚡ 实时远程直出",
+                "  - AND,((RULE-SET,proxy),(DST-PORT,19302-19309)),⚡ 实时远程直出",
                 "  - AND,((PROCESS-NAME,language_server),(DST-PORT,3478)),⚡ 实时远程直出",
                 "  - AND,((PROCESS-NAME,language_server),(DST-PORT,5349)),⚡ 实时远程直出",
                 "  - AND,((PROCESS-NAME,language_server),(DST-PORT,19302-19309)),⚡ 实时远程直出",
@@ -346,6 +421,23 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
                 self.assertLess(xp_pos, udp443_reject_pos, f"Rule must precede UDP:443 REJECT: {xplat_rule}")
                 self.assertLess(xp_pos, match_pos, f"Rule must precede MATCH: {xplat_rule}")
             self.assertIn("  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务", yaml_txt)
+            self.assertLess(
+                yaml_txt.find("  - DOMAIN,youtubei.googleapis.com,📺 视频与大流量分流"),
+                yaml_txt.find("  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务"),
+            )
+            self.assertLess(
+                yaml_txt.find("  - DOMAIN-SUFFIX,downloads.claude.ai,📺 视频与大流量分流"),
+                yaml_txt.find("  - DOMAIN-SUFFIX,claude.ai,🤖 AI 服务"),
+            )
+            for ai_dom in ("sora.com", "claudeusercontent.com", "clau.de", "cursor.com", "windsurf.com", "grok.com", "perplexity.ai", "mistral.ai", "poe.com", "replicate.com"):
+                self.assertIn(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{ai_dom})),REJECT", yaml_txt)
+                self.assertIn(f"  - DOMAIN-SUFFIX,{ai_dom},🤖 AI 服务", yaml_txt)
+            for bulk_dom in ("pkg-containers.githubusercontent.com", "static.rust-lang.org"):
+                self.assertIn(f"  - DOMAIN-SUFFIX,{bulk_dom},📺 视频与大流量分流", yaml_txt)
+            for media_dom in ("ytimg.com", "nflxvideo.net", "cdninstagram.com", "tiktokv.com", "tiktokcdn.com", "muscdn.com", "discord.gg", "twitch.tv", "ttvnw.net", "disneyplus.com", "vimeo.com"):
+                self.assertIn(f"  - DOMAIN-SUFFIX,{media_dom},📺 视频与大流量分流", yaml_txt)
+            for media_quic in ("nflxvideo.net", "tiktokv.com", "tiktokcdn.com", "cdninstagram.com", "ttvnw.net", "ytimg.com"):
+                self.assertIn(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{media_quic})),REJECT", yaml_txt)
             self.assertNotIn("  - DOMAIN-SUFFIX,turns.goog,🤖 AI 服务", yaml_txt)
             self.assertNotIn("  - DOMAIN,stun.l.google.com,🤖 AI 服务", yaml_txt)
             client_cfg = json.loads((out / "client/client-config.json").read_text(encoding="utf-8"))
@@ -375,14 +467,18 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
                 tun_skip_pos = yaml_tun.find("  skip-domain:\n")
                 tun_dns_pos = yaml_tun.find("\ndns:\n")
                 tun_skip_blk = yaml_tun[tun_skip_pos:tun_dns_pos]
-                self.assertIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_skip_blk)
+                self.assertNotIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_skip_blk)
+                self.assertIn(f'    - "{cfg_tun["domains"]["edge_fqdn"]}"', tun_skip_blk)
+                self.assertIn(f'    - "{cfg_tun["domains"]["landing_fqdn"]}"', tun_skip_blk)
                 for pub_dom in ("+.portal.example.com", "+.corp.example.cn", "+.git.example.net"):
                     self.assertNotIn(f'    - "{pub_dom}"', tun_skip_blk, f"Public bypass domain must not be in skip-domain: {pub_dom}")
 
                 tun_fip_pos = yaml_tun.find("  fake-ip-filter:\n")
                 tun_proxies_pos = yaml_tun.find("\nproxies:\n")
                 tun_fip_blk = yaml_tun[tun_fip_pos:tun_proxies_pos]
-                self.assertIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_fip_blk)
+                self.assertNotIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_fip_blk)
+                self.assertIn(f'    - "{cfg_tun["domains"]["edge_fqdn"]}"', tun_fip_blk)
+                self.assertIn(f'    - "{cfg_tun["domains"]["landing_fqdn"]}"', tun_fip_blk)
                 self.assertIn('    - "+.intranet"', tun_fip_blk)
                 for pub_dom in ("+.portal.example.com", "+.corp.example.cn", "+.git.example.net"):
                     self.assertNotIn(f'    - "{pub_dom}"', tun_fip_blk, f"Public bypass domain must not be in fake-ip-filter: {pub_dom}")
@@ -494,7 +590,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -502,7 +598,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:

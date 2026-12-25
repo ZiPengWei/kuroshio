@@ -647,7 +647,8 @@ fn matches_local_profile_content(content: &str, c: &ClusterProfile) -> bool {
     }
     if !c.landing_host.is_empty() {
         let lh = c.landing_host.trim().to_ascii_lowercase();
-        if low.contains(&format!("server: {}", lh))
+        if low.contains(&format!("domain,{},direct", lh))
+            || low.contains(&format!("server: {}", lh))
             || low.contains(&format!("server: \"{}\"", lh))
             || low.contains(&format!("server: '{}'", lh))
         {
@@ -656,7 +657,8 @@ fn matches_local_profile_content(content: &str, c: &ClusterProfile) -> bool {
     }
     if !c.edge_host.is_empty() {
         let eh = c.edge_host.trim().to_ascii_lowercase();
-        if low.contains(&format!("host: {}", eh))
+        if low.contains(&format!("domain,{},direct", eh))
+            || low.contains(&format!("host: {}", eh))
             || low.contains(&format!("host: \"{}\"", eh))
             || low.contains(&format!("host: '{}'", eh))
         {

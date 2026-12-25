@@ -5,6 +5,72 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.7] - 2026-12-25
+
+### 简体中文
+
+#### ✨ 核心更新
+- **精确集群 FQDN 匹配（不覆盖根域其他子域名）**：
+  - `kuroshio_lib/renderer.py` 移除根域通配规则 `DOMAIN-SUFFIX,{base_domain},DIRECT` 与 `+.{base_domain}`，改为按实际启用节点动态生成精确集群 FQDN 列表（`edge`、`landing`、含 IPv6 时的 `ipv6`、含中转时的 `relay_floating` / `relay_floating_v6` 及各中转节点 `fqdn`/`v6_fqdn`），分别写入 `rules`（`DOMAIN,<fqdn>,DIRECT`）、`sniffer.skip-domain`、`dns.fake-ip-filter` 和 `dns.nameserver-policy`，避免误放行根域下的其他业务子域名；同步移除 `public_bypass_plus` 对 `base_plus` 的过滤。
+  - `gateway-rs/src/net_guard.rs`（`matches_local_profile_content`）兼容精确匹配 `domain,{landing_host},direct` 与 `domain,{edge_host},direct`，同时保留旧 `domain-suffix` 规则向后兼容。
+- **订阅规则全面查漏补缺**：
+  - **本地/组播与 IPv6 保留地址直连**：在 `1.1.1.1/32` 之前补齐 `169.254.0.0/16`、`224.0.0.0/4`、`::1/128`、`fc00::/7`、`fe80::/10`、`ff00::/8` 的 `DIRECT,no-resolve` 规则，并在 `tun.route-exclude-address` 补齐 `224.0.0.0/4` 与 `ff00::/8`。
+  - **动态学习 AI 域名阻断 QUIC**：在 `RULE-SET,learned-ai-landing` 前补齐 `learned-ai-{landing,relay,cf}` 的 `UDP:443 REJECT` 规则。
+  - **STUN/TURN 实时远程直出补全**：在 `proxy` 的 `UDP:443 REJECT` 之前补齐 `stun1~4.l.google.com` 与 `AND,((RULE-SET,proxy),(DST-PORT,{3478,5349,19302-19309}))` → `⚡ 实时远程直出`。
+  - **AI 域名库与 QUIC 阻断解耦去重**：扩展 `ai_service_suffixes` 至 41 个常用 AI 服务域名（覆盖 OpenAI/Sora、Anthropic/Claude、Google AI/Gemini/Antigravity、Cursor、Windsurf/Codeium、xAI/Grok、Perplexity、OpenRouter、Groq、Mistral、Cohere、Together、Fireworks、Cerebras、Poe、Replicate、Hugging Face 等），独立于 `media_apps_via_landing` 输出 `UDP:443 REJECT` 并通过 `seen_quic_doms` 消除跨段落重复规则；保持 `youtubei.googleapis.com`、`youtube.googleapis.com` 与 `bulk_rule` 位于 AI 规则之前。
+  - **大流量与流媒体 CDN 分流补全**：`bulk_rule` 新增 `pkg-containers.githubusercontent.com`、`static.rust-lang.org`；`media_apps_via_landing` 新增 `ytimg.com`、`nflxvideo.net`、`nflximg.net`、`nflxso.net`、`cdninstagram.com`、`tiktokv.com`、`tiktokcdn.com`、`muscdn.com`、`discord.gg`、`discord.media`、`discordapp.net`、`twitch.tv`、`ttvnw.net`、`disneyplus.com`、`dssott.com`、`bamgrid.com`、`vimeo.com`、`vimeocdn.com`（其中 `nflxvideo.net`、`tiktokv.com`、`tiktokcdn.com`、`cdninstagram.com`、`ttvnw.net`、`ytimg.com` 同步加入 `UDP:443 REJECT`）。
+  - **DNS 分流与 `fake-ip-filter` 补全**：`nameserver-policy` 新增 `rule-set:learned-ai-direct`、精确 `cluster_fqdns`、`captive.apple.com`、`connectivitycheck.gstatic.com`、`+.msftconnecttest.com`、`+.msftncsi.com` 走国内 DoH；`fake-ip-filter` 新增 `+.home.arpa`、`+.internal`、`+.ts.net`、`time.*.apple.com`、`time.*.gov`、`time.*.edu.cn`、`+.ntp.org.cn`、`pool.ntp.org`、`localhost.sec.qq.com`、`localhost.work.weixin.qq.com` 与 `stun1~4.l.google.com`。
+- **测试与安全扫描同步**：
+  - `tests/test_kuroshio.py` 更新精确集群 FQDN 校验，补充上述 7 项规则顺序与 `rules:` 零重复断言，并纳入 `v1.3.7` 双语发版说明检查。
+  - `scripts/check_secrets.py` 在 `ALLOWED_NETS` 中加入 RFC 5771 IPv4 组播段 `224.0.0.0/4`，消除新规则误报。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `*.sha256` | 全平台 | 上述全部安装包与二进制的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Exact Cluster FQDNs (No Root-Domain Wildcard Bypass)**:
+  - Replaced `DOMAIN-SUFFIX,{base_domain},DIRECT` and `+.{base_domain}` in `kuroshio_lib/renderer.py` with dynamically generated exact `cluster_fqdns` (`edge`, `landing`, `ipv6` when enabled, `relay_floating`/`relay_floating_v6` when relays exist, plus each relay's `fqdn`/`v6_fqdn`) across `rules` (`DOMAIN,<fqdn>,DIRECT`), `sniffer.skip-domain`, `dns.fake-ip-filter`, and `dns.nameserver-policy`, preventing unrelated subdomains under the root domain from being forced direct. Removed the legacy `base_plus` filter from `public_bypass_plus`.
+  - Updated `matches_local_profile_content` in `gateway-rs/src/net_guard.rs` to match exact `domain,{landing_host},direct` and `domain,{edge_host},direct` rules while retaining `domain-suffix` compatibility for older profiles.
+- **Comprehensive Subscription Rule Audit Fixes**:
+  - **Local/Multicast & IPv6 Reserved Direct Rules**: Added `DIRECT,no-resolve` rules for `169.254.0.0/16`, `224.0.0.0/4`, `::1/128`, `fc00::/7`, `fe80::/10`, and `ff00::/8` before `1.1.1.1/32`, plus `224.0.0.0/4` and `ff00::/8` in `tun.route-exclude-address`.
+  - **Learned AI Rule-Set QUIC Block**: Added `UDP:443 REJECT` rules for `learned-ai-{landing,relay,cf}` ahead of `RULE-SET,learned-ai-landing`.
+  - **Complete STUN/TURN Realtime Routing**: Added `stun1~4.l.google.com` and `AND,((RULE-SET,proxy),(DST-PORT,{3478,5349,19302-19309}))` → `⚡ 实时远程直出` ahead of the `proxy` `UDP:443 REJECT` rule.
+  - **Expanded AI Domain List & Deduplicated QUIC Blocking**: Expanded `ai_service_suffixes` to 41 AI domains (OpenAI/Sora, Anthropic/Claude, Google AI/Gemini/Antigravity, Cursor, Windsurf/Codeium, xAI/Grok, Perplexity, OpenRouter, Groq, Mistral, Cohere, Together, Fireworks, Cerebras, Poe, Replicate, Hugging Face, etc.), emitted `UDP:443 REJECT` independently of `media_apps_via_landing` with cross-section deduplication (`seen_quic_doms`), and kept `youtubei.googleapis.com`, `youtube.googleapis.com`, and `bulk_rule` ahead of AI rules.
+  - **Bulk & Streaming CDN Offload**: Added `pkg-containers.githubusercontent.com` and `static.rust-lang.org` to `bulk_rule`, plus `ytimg.com`, `nflxvideo.net`, `nflximg.net`, `nflxso.net`, `cdninstagram.com`, `tiktokv.com`, `tiktokcdn.com`, `muscdn.com`, `discord.gg`, `discord.media`, `discordapp.net`, `twitch.tv`, `ttvnw.net`, `disneyplus.com`, `dssott.com`, `bamgrid.com`, `vimeo.com`, and `vimeocdn.com` to `media_apps_via_landing` (with `UDP:443 REJECT` for `nflxvideo.net`, `tiktokv.com`, `tiktokcdn.com`, `cdninstagram.com`, `ttvnw.net`, and `ytimg.com`).
+  - **DNS Policy & `fake-ip-filter` Additions**: Added `rule-set:learned-ai-direct`, exact `cluster_fqdns`, `captive.apple.com`, `connectivitycheck.gstatic.com`, `+.msftconnecttest.com`, and `+.msftncsi.com` to domestic DoH `nameserver-policy`; added `+.home.arpa`, `+.internal`, `+.ts.net`, `time.*.apple.com`, `time.*.gov`, `time.*.edu.cn`, `+.ntp.org.cn`, `pool.ntp.org`, `localhost.sec.qq.com`, `localhost.work.weixin.qq.com`, and `stun1~4.l.google.com` to `fake-ip-filter`.
+- **Tests & Secret Scanner**:
+  - Updated `tests/test_kuroshio.py` to assert exact cluster FQDNs, rule ordering, zero duplicate rules, and `v1.3.7` bilingual release notes extraction.
+  - Added RFC 5771 IPv4 multicast CIDR `224.0.0.0/4` to `ALLOWED_NETS` in `scripts/check_secrets.py`.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.6] - 2026-12-25
 
 ### 简体中文

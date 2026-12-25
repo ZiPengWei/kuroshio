@@ -1175,8 +1175,22 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    interval: 86400",
         "",
         "rules:",
-        f"  - DOMAIN-SUFFIX,{dom['base_domain']},DIRECT",
     ]
+    cluster_fqdns_raw: List[str] = [dom["edge_fqdn"], dom["landing_fqdn"]]
+    if cfg["landing"].get("public_ipv6"):
+        cluster_fqdns_raw.append(dom["ipv6_fqdn"])
+    if has_relays:
+        cluster_fqdns_raw.append(dom["relay_floating_fqdn"])
+        if any(r.get("public_ipv6") for r in cfg["relays"]):
+            cluster_fqdns_raw.append(dom["relay_floating_v6_fqdn"])
+        for r in cfg["relays"]:
+            if r.get("fqdn"):
+                cluster_fqdns_raw.append(r["fqdn"])
+            if r.get("v6_fqdn"):
+                cluster_fqdns_raw.append(r["v6_fqdn"])
+    cluster_fqdns = list(dict.fromkeys(str(h).strip().lower() for h in cluster_fqdns_raw if str(h).strip()))
+    for fqdn in cluster_fqdns:
+        rules_lines.append(f"  - DOMAIN,{fqdn},DIRECT")
     node_v4_ips = list(dict.fromkeys(
         str(n.get("public_ipv4") or "").strip()
         for n in [cfg["landing"]] + list(cfg.get("relays") or [])
@@ -1208,6 +1222,12 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
         "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+        "  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+        "  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+        "  - IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+        "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+        "  - IP-CIDR6,ff00::/8,DIRECT,no-resolve",
         "  - IP-CIDR,1.1.1.1/32,⚡ 自动最优,no-resolve",
         "  - IP-CIDR,8.8.8.8/32,⚡ 自动最优,no-resolve",
         "  - DOMAIN,captive.apple.com,DIRECT",
@@ -1218,11 +1238,21 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - DOMAIN-SUFFIX,release-assets.githubusercontent.com,🚀 节点选择",
         "  - DOMAIN-SUFFIX,objects.githubusercontent.com,🚀 节点选择",
         "  - DOMAIN-SUFFIX,codeload.github.com,🚀 节点选择",
+        "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,learned-ai-landing)),REJECT",
+        "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,learned-ai-relay)),REJECT",
+        "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,learned-ai-cf)),REJECT",
         "  - RULE-SET,learned-ai-landing,🤖 AI 服务",
         f"  - RULE-SET,learned-ai-relay,{'🛡️ AI 中转直出容灾' if has_relays else '🤖 AI 服务'}",
         "  - RULE-SET,learned-ai-cf,⚡ CF优选自动选最快",
         "  - DOMAIN-SUFFIX,turns.goog,⚡ 实时远程直出",
         "  - DOMAIN,stun.l.google.com,⚡ 实时远程直出",
+        "  - DOMAIN,stun1.l.google.com,⚡ 实时远程直出",
+        "  - DOMAIN,stun2.l.google.com,⚡ 实时远程直出",
+        "  - DOMAIN,stun3.l.google.com,⚡ 实时远程直出",
+        "  - DOMAIN,stun4.l.google.com,⚡ 实时远程直出",
+        "  - AND,((RULE-SET,proxy),(DST-PORT,3478)),⚡ 实时远程直出",
+        "  - AND,((RULE-SET,proxy),(DST-PORT,5349)),⚡ 实时远程直出",
+        "  - AND,((RULE-SET,proxy),(DST-PORT,19302-19309)),⚡ 实时远程直出",
         "  - AND,((PROCESS-NAME,language_server),(DST-PORT,3478)),⚡ 实时远程直出",
         "  - AND,((PROCESS-NAME,language_server),(DST-PORT,5349)),⚡ 实时远程直出",
         "  - AND,((PROCESS-NAME,language_server),(DST-PORT,19302-19309)),⚡ 实时远程直出",
@@ -1230,9 +1260,12 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     ])
     for d in routing.get("landing_locked_domains") or []:
         rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🤖 AI 服务")
+    seen_quic_doms = set()
     if has_relays:
         for d in routing.get("relay_locked_domains") or []:
-            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+            if d not in seen_quic_doms:
+                rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+                seen_quic_doms.add(d)
             rules_lines.append(f"  - DOMAIN-SUFFIX,{d},{r_flag} 中转直出专线")
     if routing.get("media_apps_via_landing", True):
         # Pre-position bulk binary & AI model weight CDN offload (plus UDP:443 QUIC block)
@@ -1246,31 +1279,30 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "fal.media",
             "youtube.com",
             "googlevideo.com",
+            "ytimg.com",
             "x.com",
             "twitter.com",
             "twimg.com",
             "instagram.com",
+            "cdninstagram.com",
             "tiktok.com",
+            "tiktokv.com",
+            "tiktokcdn.com",
             "discord.com",
             "discordapp.com",
             "reddit.com",
             "netflix.com",
-            "openai.com",
-            "chatgpt.com",
-            "anthropic.com",
-            "claude.ai",
-            "claude.com",
-            "googleapis.com",
-            "antigravity.google",
-            "gemini.google.com",
-            "aistudio.google.com",
+            "nflxvideo.net",
+            "ttvnw.net",
             "drive.google.com",
             "photos.google.com",
             "dropbox.com",
             "downloads.claude.ai",
             "dl.google.com",
         ):
-            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{quic_dom})),REJECT")
+            if quic_dom not in seen_quic_doms:
+                rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{quic_dom})),REJECT")
+                seen_quic_doms.add(quic_dom)
         for bulk_rule in (
             "DOMAIN-SUFFIX,cdn.hf.co",
             "DOMAIN-SUFFIX,xethub.hf.co",
@@ -1282,6 +1314,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "DOMAIN-SUFFIX,oaistatic.com",
             "DOMAIN-SUFFIX,oaiusercontent.com",
             "DOMAIN-SUFFIX,ghcr.io",
+            "DOMAIN-SUFFIX,pkg-containers.githubusercontent.com",
             "DOMAIN-SUFFIX,registry-1.docker.io",
             "DOMAIN-SUFFIX,production.cloudflare.docker.com",
             "DOMAIN-SUFFIX,downloads.claude.ai",
@@ -1295,6 +1328,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "DOMAIN-SUFFIX,mega.nz",
             "DOMAIN-SUFFIX,files.pythonhosted.org",
             "DOMAIN-SUFFIX,static.crates.io",
+            "DOMAIN-SUFFIX,static.rust-lang.org",
             "DOMAIN-SUFFIX,storage.googleapis.com",
             "DOMAIN-SUFFIX,s3.amazonaws.com",
             "DOMAIN-SUFFIX,blob.core.windows.net",
@@ -1322,24 +1356,59 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "PROCESS-NAME,yt-dlp",
         ):
             rules_lines.append(f"  - {bulk_rule},📺 视频与大流量分流")
+    ai_service_suffixes = (
+        "openai.com",
+        "chatgpt.com",
+        "sora.com",
+        "anthropic.com",
+        "claude.ai",
+        "claude.com",
+        "claudeusercontent.com",
+        "clau.de",
+        "googleapis.com",
+        "antigravity.google",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "makersuite.google.com",
+        "ai.dev",
+        "google.dev",
+        "deepmind.google",
+        "labs.google",
+        "notebooklm.google",
+        "cursor.sh",
+        "cursor.com",
+        "cursorapi.com",
+        "cursor-cdn.com",
+        "githubcopilot.com",
+        "copilot.github.com",
+        "codeium.com",
+        "windsurf.com",
+        "x.ai",
+        "grok.com",
+        "perplexity.ai",
+        "pplx.ai",
+        "openrouter.ai",
+        "groq.com",
+        "mistral.ai",
+        "cohere.com",
+        "together.ai",
+        "fireworks.ai",
+        "cerebras.ai",
+        "poe.com",
+        "replicate.com",
+        "huggingface.co",
+        "hf.co",
+    )
     rules_lines.extend([
         "  - DOMAIN,youtubei.googleapis.com,📺 视频与大流量分流",
         "  - DOMAIN,youtube.googleapis.com,📺 视频与大流量分流",
-        "  - DOMAIN-SUFFIX,openai.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,anthropic.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,claude.ai,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,claude.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,googleapis.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,gemini.google.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,githubcopilot.com,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,openrouter.ai,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,huggingface.co,🤖 AI 服务",
-        "  - DOMAIN-SUFFIX,hf.co,🤖 AI 服务",
     ])
+    for d in ai_service_suffixes:
+        if d not in seen_quic_doms:
+            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+            seen_quic_doms.add(d)
+    for d in ai_service_suffixes:
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🤖 AI 服务")
     if routing.get("media_apps_via_landing", True):
         rules_lines.extend([
             "  - RULE-SET,telegramcidr,📺 视频与大流量分流,no-resolve",
@@ -1347,15 +1416,33 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "  - DOMAIN-SUFFIX,telegram.org,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,discord.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,discordapp.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,discord.gg,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,discord.media,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,discordapp.net,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,youtube.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,googlevideo.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,ytimg.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,x.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,twitter.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,twimg.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,instagram.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,cdninstagram.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,tiktok.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,tiktokv.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,tiktokcdn.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,muscdn.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,reddit.com,📺 视频与大流量分流",
             "  - DOMAIN-SUFFIX,netflix.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,nflxvideo.net,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,nflximg.net,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,nflxso.net,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,twitch.tv,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,ttvnw.net,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,disneyplus.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,dssott.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,bamgrid.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,vimeo.com,📺 视频与大流量分流",
+            "  - DOMAIN-SUFFIX,vimeocdn.com,📺 视频与大流量分流",
         ])
     google_play_proxy_suffixes = (
         "googleapis.cn",
@@ -1371,7 +1458,9 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "ggpht.com",
     )
     for d in google_play_proxy_suffixes:
-        rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+        if d not in seen_quic_doms:
+            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+            seen_quic_doms.add(d)
         rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🚀 节点选择")
     apple_direct_suffixes = (
         "push.apple.com",
@@ -1426,8 +1515,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "192.168.0.0/16",
             "100.64.0.0/10",
             "169.254.0.0/16",
+            "224.0.0.0/4",
             "fc00::/7",
             "fe80::/10",
+            "ff00::/8",
         ]
         + [f"{ip}/32" for ip in node_v4_ips]
         + [f"{ip}/128" for ip in node_v6_ips]
@@ -1435,22 +1526,22 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     tun_excludes_yaml = "\n".join(f"    - {cidr}" for cidr in tun_excludes)
     bypass_plus = [f"+.{d.lstrip('.')}" for d in (routing.get("direct_bypass_domains") or []) if d]
     lan_plus = [f"+.{s.lstrip('.')}" for s in (routing.get("extra_lan_suffixes") or []) if s]
-    base_plus = f"+.{dom['base_domain']}"
     lan_set = {s.lower() for s in lan_plus}
     public_bypass_plus: List[str] = []
     lan_bypass_plus: List[str] = []
     for entry in bypass_plus:
         entry_low = entry.lower()
-        if entry_low == base_plus.lower() or entry_low in lan_set:
+        if entry_low in lan_set:
             continue
         bare = entry[2:]
         if "." in bare:
             public_bypass_plus.append(entry)
         else:
             lan_bypass_plus.append(entry)
-    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com", base_plus]))
+    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com"] + cluster_fqdns))
     fake_ip_filters = list(dict.fromkeys(
-        ["+.lan", "+.local", "time.*.com", "ntp.*.com", base_plus]
+        ["+.lan", "+.local", "+.home.arpa", "+.internal", "+.ts.net", "time.*.com", "time.*.apple.com", "time.*.gov", "time.*.edu.cn", "+.ntp.org.cn", "pool.ntp.org", "ntp.*.com"]
+        + cluster_fqdns
         + lan_bypass_plus
         + lan_plus
         + [
@@ -1468,11 +1559,17 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "+.turn.*.*.*",
             "+.turns.goog",
             "stun.l.google.com",
+            "stun1.l.google.com",
+            "stun2.l.google.com",
+            "stun3.l.google.com",
+            "stun4.l.google.com",
             "dns.alidns.com",
             "doh.pub",
             "dns.google",
             "cloudflare-dns.com",
             "localhost.ptlogin2.qq.com",
+            "localhost.sec.qq.com",
+            "localhost.work.weixin.qq.com",
         ]
     ))
     skip_domains_yaml = "\n".join(f'    - "{d}"' for d in skip_domains)
@@ -1482,7 +1579,14 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         for d in google_play_proxy_suffixes
     ]
     ns_policy_keys = list(dict.fromkeys(
-        ["rule-set:apple", "rule-set:direct"]
+        ["rule-set:apple", "rule-set:direct", "rule-set:learned-ai-direct"]
+        + cluster_fqdns
+        + [
+            "captive.apple.com",
+            "connectivitycheck.gstatic.com",
+            "+.msftconnecttest.com",
+            "+.msftncsi.com",
+        ]
         + [f"+.{d}" for d in apple_direct_suffixes]
         + public_bypass_plus
     ))
