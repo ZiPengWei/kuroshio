@@ -858,6 +858,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             f"    sni: {dom['landing_fqdn']}",
             "    alpn: [h3]",
             "    skip-cert-verify: false",
+            "    initial-stream-receive-window: 8388608",
+            "    max-stream-receive-window: 16777216",
+            "    initial-connection-receive-window: 20971520",
+            "    max-connection-receive-window: 33554432",
             f'  - name: "{r_flag} 中转精品 · Hysteria2 极速直出"',
             "    type: hysteria2",
             f"    server: {dom['relay_floating_fqdn']}",
@@ -869,6 +873,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             f"    sni: {dom['relay_floating_fqdn']}",
             "    alpn: [h3]",
             "    skip-cert-verify: false",
+            "    initial-stream-receive-window: 8388608",
+            "    max-stream-receive-window: 16777216",
+            "    initial-connection-receive-window: 20971520",
+            "    max-connection-receive-window: 33554432",
             f'  - name: "{r_flag} 中转精品 · Reality 极稳直出"',
             "    type: vless",
             f"    server: {dom['relay_floating_fqdn']}",
@@ -934,6 +942,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         f"    sni: {dom['landing_fqdn']}",
         "    alpn: [h3]",
         "    skip-cert-verify: false",
+        "    initial-stream-receive-window: 8388608",
+        "    max-stream-receive-window: 16777216",
+        "    initial-connection-receive-window: 20971520",
+        "    max-connection-receive-window: 33554432",
     ])
     if land.get("public_ipv6"):
         proxies_lines.extend([
@@ -979,10 +991,21 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         if has_relays
         else []
     )
+    solo_ai_hy2 = (not has_relays) and (
+        str(routing.get("solo_ai_primary", "reality")).strip().lower() == "hysteria2"
+    )
     auto_pool = relay_auto_names + [landing_hy2, landing_reality] + cf_names
-    ai_pool = relay_tcp_names + [landing_reality, landing_hy2]
+    ai_pool = (
+        [landing_hy2, landing_reality]
+        if solo_ai_hy2
+        else relay_tcp_names + [landing_reality, landing_hy2]
+    )
     landing_direct_pool = [landing_hy2, landing_reality] + cf_names
-    hedge_pool = [landing_hy2] + relay_tcp_names + [landing_reality]
+    hedge_pool = (
+        [landing_reality, landing_hy2]
+        if solo_ai_hy2
+        else [landing_hy2] + relay_tcp_names + [landing_reality]
+    )
     realtime_pool = (
         [
             f'"{r_flag} 中转精品 · Reality 极稳直出"',
@@ -1018,6 +1041,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         '      - "🛡️ AI 零丢包自动容灾"',
         '      - "⚡ CF优选自动选最快"',
         f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+        f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
         '  - name: "📺 视频与大流量分流"',
         "    type: select",
         "    proxies:",

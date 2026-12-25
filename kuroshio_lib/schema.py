@@ -218,6 +218,7 @@ def make_default_config(
         "routing": {
             "media_apps_via_landing": True,
             "quant_high_freq_via_landing": True,
+            "solo_ai_primary": "reality",
             "relay_locked_domains": [
                 "polymarket.com",
                 "poly.market",
@@ -406,6 +407,13 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
             elif str(hv).strip():
                 clean_sticky[hks] = str(hv).strip()
         anti["sticky_hosts"] = clean_sticky
+
+    # Validate routing options
+    routing_cfg = cfg["routing"]
+    solo_ai_primary = str(routing_cfg.get("solo_ai_primary", "reality") or "reality").strip().lower()
+    if solo_ai_primary not in ("reality", "hysteria2"):
+        errors.append(f"routing.solo_ai_primary 必须为 'reality' 或 'hysteria2': {solo_ai_primary!r}")
+    routing_cfg["solo_ai_primary"] = solo_ai_primary
 
     # Validate relays (0..N)
     if raw_relays is not None:

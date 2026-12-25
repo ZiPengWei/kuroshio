@@ -590,7 +590,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
 
     def test_extract_release_notes_bilingual(self) -> None:
         script = REPO_ROOT / "scripts/extract_release_notes.py"
-        for tag in ("v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
+        for tag in ("v1.3.8", "v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"):
             res = subprocess.run(
                 [sys.executable, str(script), tag],
                 capture_output=True, text=True,
@@ -598,7 +598,7 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag in ("v1.3.8", "v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:
@@ -1608,6 +1608,90 @@ class TestSelfUpdater(unittest.TestCase):
         self.assertIn("/var/lib/kuroshio/render-config.json", deploy_src)
         self.assertIn("kuroshio-self-update.path", deploy_src)
         self.assertIn('sub.add_parser("update"', deploy_src)
+
+    def test_solo_ai_primary_hysteria2_and_hy2_quic_windows(self) -> None:
+        def group_block(yaml_txt: str, name: str) -> str:
+            marker = f'  - name: "{name}"\n'
+            start = yaml_txt.find(marker)
+            self.assertNotEqual(start, -1, f"Missing proxy-group {name}")
+            nxt = yaml_txt.find('\n  - name: "', start + len(marker))
+            end_sec = yaml_txt.find("\nrule-providers:", start)
+            end = min(x for x in (nxt, end_sec, len(yaml_txt)) if x != -1)
+            return yaml_txt[start:end]
+
+        def assert_all_hy2_have_windows(yaml_txt: str) -> None:
+            proxies_end = yaml_txt.find("\nproxy-groups:")
+            self.assertNotEqual(proxies_end, -1)
+            proxies_sec = yaml_txt[: proxies_end + 1]
+            hy2_blocks = [
+                blk
+                for blk in proxies_sec.split('\n  - name: "')[1:]
+                if "\n    type: hysteria2\n" in blk
+            ]
+            self.assertGreater(len(hy2_blocks), 0, "Expected at least one hysteria2 proxy")
+            for blk in hy2_blocks:
+                lines = blk.splitlines()
+                self.assertIn("    initial-stream-receive-window: 8388608", lines)
+                self.assertIn("    max-stream-receive-window: 16777216", lines)
+                self.assertIn("    initial-connection-receive-window: 20971520", lines)
+                self.assertIn("    max-connection-receive-window: 33554432", lines)
+
+        # 1. solo + hysteria2 primary
+        raw_hy2 = load_config_file(REPO_ROOT / "examples/single-node.toml")
+        raw_hy2.setdefault("routing", {})["solo_ai_primary"] = "hysteria2"
+        cfg_hy2 = normalize_and_validate(raw_hy2)
+        self.assertEqual(cfg_hy2["routing"]["solo_ai_primary"], "hysteria2")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg_hy2, out)
+            y = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            assert_all_hy2_have_windows(y)
+            ai_blk = group_block(y, "🛡️ AI 零丢包自动容灾")
+            self.assertLess(ai_blk.find("Hysteria2 极速"), ai_blk.find("Reality 极稳"))
+            self.assertNotIn("CF优选", ai_blk)
+            hedge_blk = group_block(y, "🛡️ AI 异构逃生专组")
+            self.assertLess(hedge_blk.find("Reality 极稳"), hedge_blk.find("Hysteria2 极速"))
+            self.assertNotIn("CF优选", hedge_blk)
+            ai_sel = group_block(y, "🤖 AI 服务")
+            self.assertIn("Reality 极稳 (TCP直连)", ai_sel)
+            self.assertIn("Hysteria2 极速 (UDP直连)", ai_sel)
+            rt_blk = group_block(y, "⚡ 实时远程直出")
+            self.assertLess(rt_blk.find("Reality 极稳"), rt_blk.find("Hysteria2 极速"))
+
+        # 2. solo default / reality
+        raw_def = load_config_file(REPO_ROOT / "examples/single-node.toml")
+        cfg_def = normalize_and_validate(raw_def)
+        self.assertEqual(cfg_def["routing"]["solo_ai_primary"], "reality")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg_def, out)
+            y = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            assert_all_hy2_have_windows(y)
+            ai_blk = group_block(y, "🛡️ AI 零丢包自动容灾")
+            self.assertLess(ai_blk.find("Reality 极稳"), ai_blk.find("Hysteria2 极速"))
+            hedge_blk = group_block(y, "🛡️ AI 异构逃生专组")
+            self.assertLess(hedge_blk.find("Hysteria2 极速"), hedge_blk.find("Reality 极稳"))
+
+        # 3. invalid value raises ValueError
+        bad = load_config_file(REPO_ROOT / "examples/single-node.toml")
+        bad.setdefault("routing", {})["solo_ai_primary"] = "ws"
+        with self.assertRaises(ValueError):
+            normalize_and_validate(bad)
+
+        # 4. multi-relay ignores solo_ai_primary = hysteria2
+        raw_multi = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
+        raw_multi.setdefault("routing", {})["solo_ai_primary"] = "hysteria2"
+        cfg_multi = normalize_and_validate(raw_multi)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg_multi, out)
+            y = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            assert_all_hy2_have_windows(y)
+            ai_blk = group_block(y, "🛡️ AI 零丢包自动容灾")
+            self.assertLess(ai_blk.find("中转GIA主力"), ai_blk.find("Reality 极稳"))
+            self.assertLess(ai_blk.find("Reality 极稳"), ai_blk.find("Hysteria2 极速"))
+            hedge_blk = group_block(y, "🛡️ AI 异构逃生专组")
+            self.assertLess(hedge_blk.find("Hysteria2 极速"), hedge_blk.find("中转GIA主力"))
 
 
 if __name__ == "__main__":

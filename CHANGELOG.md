@@ -5,6 +5,80 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.8] - 2026-12-25
+
+### 简体中文
+
+#### ✨ 核心更新
+- **单机模式 AI 首选 Hysteria2 正交逃生与 QUIC 大流控窗口**：
+  - `kuroshio_lib/schema.py` 新增 `[routing].solo_ai_primary`（默认 `"reality"`，合法值 `"reality"` / `"hysteria2"`），保持既有配置与非 GIA 单机 100% 向后兼容；同步更新 `cluster.example.toml` 注释说明。
+  - `kuroshio_lib/renderer.py` 在纯单机模式（`relays = []`）且 `solo_ai_primary = "hysteria2"` 时，将 `🛡️ AI 零丢包自动容灾` 首选置顶为 `Hysteria2 UDP`（`Reality TCP` 次级兜底，仍 0% CF WS），并自动将 `:7895` `🛡️ AI 异构逃生专组` 正交翻转为 `Reality TCP` 首选（`Hysteria2 UDP` 次级兜底）；`🤖 AI 服务` 手动选择列表同时保留 `Reality` 与 `Hysteria2`，`⚡ 实时远程直出` 维持 `Reality TCP` 首选防止 TURN `error 437` 断流。
+  - 为全部渲染出的 `type: hysteria2` 节点补齐 Mihomo 原生 QUIC 大流控接收窗口（`initial-stream-receive-window: 8388608`、`max-stream-receive-window: 16777216`、`initial-connection-receive-window: 20971520`、`max-connection-receive-window: 33554432`）。
+- **双端一键在线自更新**：
+  - 服务端新增 `server/landing/kuroshio-self-update.py`（维持 `kuroshio-console.service` `ProtectSystem=strict` + `NoNewPrivileges=yes` 沙箱，通过 `kuroshio-self-update.path` / `.service` 触发提权升级与失败自动回滚）、`console-rs/src/update.rs`（`/console/api/update/*`）及 CI 打包的 `kuroshio-server-bundle.tar.gz`（含严格 URL 白名单、路径穿越防护与报错脱敏）。
+  - macOS 客户端新增 `gateway-rs/src/updater.rs` 与菜单栏「检查更新 / 一键更新」入口（SHA-256 与 `codesign --verify --deep --strict` 强校验、脱离进程组原子替换与自动回滚），`deploy.py` 同步增强 `update` 与 `backup` 子命令。
+- **安全加固与面板双层流量展示**：
+  - 修复 `GET /console/api/auth/status` 在未登录态泄露用户名/订阅信息的风险（新增 `build_public_meta` 并统一附带 `Cache-Control: no-store`）；`console-rs` 新增 Bearer 鉴权只读 `/console/api/traffic-ledger/summary`。
+  - macOS 菜单栏新增本机实时速率/累计与 VPS 节点账本双层流量卡片，精简 Gemini 徽章为仅异常显示「Gemini 待修」。
+- **AI 链路、DNS 预热与部署加固**：
+  - `learned-bulk` 启动加载与渲染统一传入真实 `base_domains` 并过滤集群/AI/CF 域名，剔除后立即自愈回写防止双重 CF。
+  - `ai_learner` 放行同主域独立 AI 子域、支持 `:7899/https/<host>` 本地加速网关种子与完整元数据上报；`smart_proxy` 增加脱敏限频失败摘要日志。
+  - `anti-cn-guard` 补齐 `aicode.googleapis.com` 共 7 域 GFE 粘性锁与非空表回填；`ai-egress-warmer` 预热与 `Unbound` `cache-min-ttl=180` 闭环；`update-isp-geo` 支持双栈三网 CIDR 跨运营商去重（`nginx -t` 零警告）。
+  - `sing-box` 精准 `LogFilterPatterns` 降噪，`deploy.py` 流式 tar 显式写入真实 `mtime` 并使用 `--no-same-owner`，`/etc/sing-box/config.json` 保持 `root:sing-box 0640`；新增项目级 `AGENTS.md`。
+- **测试覆盖**：补充 `test_solo_ai_primary_hysteria2_and_hy2_quic_windows`、`TestSelfUpdater`、双栈去重、AI 预热及 `v1.3.8` 双语发版说明提取校验。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.7 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.5 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Solo-Mode Hysteria2 AI Primary with Orthogonal TCP Escape & QUIC Receive Windows**:
+  - Added `[routing].solo_ai_primary` (`"reality"` default / `"hysteria2"`) in `kuroshio_lib/schema.py` (100% backward-compatible with existing configs and non-GIA solo nodes) and documented it in `cluster.example.toml`.
+  - In `kuroshio_lib/renderer.py`, when `relays = []` and `solo_ai_primary = "hysteria2"`, `🛡️ AI 零丢包自动容灾` prefers `Hysteria2 UDP` first (with `Reality TCP` backup and 0% CF WS) while `🛡️ AI 异构逃生专组` (`:7895`) flips orthogonally to `Reality TCP` first; `🤖 AI 服务` exposes both `Reality` and `Hysteria2` for manual selection, and `⚡ 实时远程直出` keeps `Reality TCP` first to prevent TURN `error 437` drops.
+  - Added Mihomo native QUIC receive-window tuning (`8M / 16M / 20M / 32M`) to every rendered `type: hysteria2` node.
+- **One-Click Self-Updates on Both Server & macOS Client**:
+  - Added `server/landing/kuroshio-self-update.py` (triggered via `kuroshio-self-update.path`/`.service` while keeping `kuroshio-console.service` sandboxed under `ProtectSystem=strict` + `NoNewPrivileges=yes`, with automatic rollback), `console-rs/src/update.rs` (`/console/api/update/*`), and CI-packaged `kuroshio-server-bundle.tar.gz` with strict URL allowlisting, path-traversal blocking, and secret redaction.
+  - Added `gateway-rs/src/updater.rs` and menu bar check/install update controls (SHA-256 + `codesign --verify --deep --strict`, detached atomic swap and rollback), plus enhanced `deploy.py update` and `backup` commands.
+- **Security Hardening & Dual-Layer Traffic Overview**:
+  - Fixed unauthenticated metadata exposure on `GET /console/api/auth/status` (`build_public_meta` + `Cache-Control: no-store`) and added Bearer-authenticated read-only `/console/api/traffic-ledger/summary`.
+  - Added dual-layer local live/cumulative throughput and VPS node ledger cards in the macOS menu bar app; simplified the Gemini badge to appear only when attention is needed.
+- **AI Routing, DNS Pre-Warming & Deployment Hardening**:
+  - `learned-bulk` now passes real `base_domains` during load/render and self-heals by removing cluster/AI/CF domains to prevent double-CF loops.
+  - `ai_learner` allows independent AI subdomains under the same root domain, supports `:7899/https/<host>` local accelerator seeds, and reports complete metadata; `smart_proxy` adds redacted rate-limited failure summaries.
+  - `anti-cn-guard` backfills all 7 default Google GFE sticky hosts (including `aicode.googleapis.com`); `ai-egress-warmer` aligns with `Unbound` `cache-min-ttl=180`; `update-isp-geo` deduplicates overlapping dual-stack ISP CIDRs (`nginx -t` zero warnings).
+  - Tightened `sing-box` `LogFilterPatterns`, preserved real `mtime` with `--no-same-owner` in `deploy.py` tar streaming, kept `/etc/sing-box/config.json` at `root:sing-box 0640`, and added repository `AGENTS.md`.
+- **Tests**: Added `test_solo_ai_primary_hysteria2_and_hy2_quic_windows`, `TestSelfUpdater`, dual-stack dedup, AI warmer, and `v1.3.8` bilingual release notes tests.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.7 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.5 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.7] - 2026-12-25
 
 ### 简体中文

@@ -97,6 +97,9 @@ cn_isp_targets = [
 [routing]
 media_apps_via_landing = true
 quant_high_freq_via_landing = true
+# 纯单机模式（relays = []）AI 容灾首选协议: reality / hysteria2
+# 跨洋 CN2 GIA 或 UDP 质量优良且 TCP 易乱序时可设为 "hysteria2"，会同步将 :7895 异构逃生组正交翻转为 TCP
+solo_ai_primary = "reality"
 relay_locked_domains = [
   "polymarket.com",
   "poly.market",
