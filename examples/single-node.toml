@@ -1,4 +1,6 @@
 # Kuroshio 示例 1：纯单机落地模式（仅 1 台海外 VPS，relays = []；AUTO 字段会在 detect/apply/运行期自动识别地区与国旗）
+relays = []
+
 [project]
 brand_name = "Kuroshio"
 brand_emblem = "KS"
@@ -49,5 +51,3 @@ quota_gb = 2000.0
 provider = "telegram"
 telegram_bot_token = ""
 telegram_chat_id = ""
-
-relays = []

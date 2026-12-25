@@ -5,6 +5,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
+from . import __version__
+
 
 def _derive_mux_uuid(vless_uuid: str) -> str:
     """Derive a deterministic RFC 4122 UUIDv5 for persistent h2mux relay bridge sessions."""
@@ -68,6 +70,7 @@ def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "brand_name": proj["brand_name"],
         "sub_profile_name": proj["sub_profile_name"],
+        "update_repo": proj.get("update_repo", "ZiPengWei/kuroshio"),
         "utc_offset_hours": proj["utc_offset_hours"],
         "domains": {
             "base_domain": dom["base_domain"],
@@ -166,6 +169,8 @@ def render_console_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
         })
 
     return {
+        "version": __version__,
+        "update_repo": proj.get("update_repo", "ZiPengWei/kuroshio"),
         "brand_name": proj["brand_name"],
         "brand_emblem": proj["brand_emblem"],
         "sub_profile_name": proj["sub_profile_name"],
@@ -458,7 +463,7 @@ map $effective_sub_isp $sub_isp_suffix {
 """
 
 
-def render_landing_nginx_conf(cfg: Dict[str, Any]) -> str:
+def render_landing_nginx_conf(cfg: Dict[str, Any], modern_http2: bool = False) -> str:
     dom = cfg["domains"]
     sec = cfg["secrets"]
     con = cfg["console"]
@@ -468,6 +473,9 @@ def render_landing_nginx_conf(cfg: Dict[str, Any]) -> str:
     ws_path = sec["ws_path"]
     https_port = int(con["https_port"])
 
+    h2_suffix = "" if modern_http2 else " http2"
+    h2_directive = "    http2 on;\n" if modern_http2 else ""
+
     mtls_block = ""
     if cf["enable_authenticated_origin_pulls"]:
         mtls_block = """    ssl_client_certificate /etc/nginx/cloudflare-origin-pull-ca.pem;
@@ -476,19 +484,19 @@ def render_landing_nginx_conf(cfg: Dict[str, Any]) -> str:
 
     lane_lines = ['    default "direct";', '    9447    "landing_hy2";']
     listen_default_lines = [
-        f"    listen 127.0.0.1:{https_port} ssl http2 default_server;",
-        "    listen 127.0.0.1:9447 ssl http2 default_server;",
+        f"    listen 127.0.0.1:{https_port} ssl{h2_suffix} default_server;",
+        f"    listen 127.0.0.1:9447 ssl{h2_suffix} default_server;",
     ]
     listen_direct_lines = [
-        f"    listen 127.0.0.1:{https_port} ssl http2;",
-        "    listen 127.0.0.1:9447 ssl http2;",
+        f"    listen 127.0.0.1:{https_port} ssl{h2_suffix};",
+        f"    listen 127.0.0.1:9447 ssl{h2_suffix};",
     ]
     for idx, r in enumerate(cfg["relays"]):
         pport = 9450 + idx
         rid = r["id"]
         lane_lines.append(f'    {pport}    "{rid}";')
-        listen_default_lines.append(f"    listen 127.0.0.1:{pport} ssl http2 default_server;")
-        listen_direct_lines.append(f"    listen 127.0.0.1:{pport} ssl http2;")
+        listen_default_lines.append(f"    listen 127.0.0.1:{pport} ssl{h2_suffix} default_server;")
+        listen_direct_lines.append(f"    listen 127.0.0.1:{pport} ssl{h2_suffix};")
 
     lane_map_body = "\n".join(lane_lines)
     listen_default_body = "\n".join(listen_default_lines)
@@ -555,18 +563,20 @@ server {{
 
 server {{
 {listen_default_body}
-    server_name _;
+{h2_directive}    server_name _;
     access_log off;
+    error_log /dev/null;
     ssl_reject_handshake on;
 }}
 
 server {{
 {listen_direct_body}
-    server_name {dom['landing_fqdn']} {dom['ipv6_fqdn']};
+{h2_directive}    server_name {dom['landing_fqdn']} {dom['ipv6_fqdn']};
     server_tokens off;
     absolute_redirect off;
     port_in_redirect off;
     access_log off;
+    error_log /dev/null;
 
     ssl_certificate /etc/sing-box/cert/fullchain.pem;
     ssl_certificate_key /etc/sing-box/cert/privkey.pem;
@@ -628,16 +638,18 @@ server {{
 }}
 
 server {{
-    listen 127.0.0.1:{https_port} ssl http2;
-    server_name {dom['edge_fqdn']};
+    listen 127.0.0.1:{https_port} ssl{h2_suffix};
+{h2_directive}    server_name {dom['edge_fqdn']};
     server_tokens off;
     absolute_redirect off;
     port_in_redirect off;
     access_log off;
+    error_log /var/log/nginx/error.log crit;
 
     ssl_certificate /etc/sing-box/cert/fullchain.pem;
     ssl_certificate_key /etc/sing-box/cert/privkey.pem;
     ssl_protocols TLSv1.3;
+    ssl_session_cache off;
 {mtls_block}
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
@@ -657,6 +669,9 @@ server {{
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP 127.0.0.1;
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header CF-Connecting-IP "";
         proxy_buffering off;
         tcp_nodelay on;
         proxy_read_timeout 900s;
@@ -2107,6 +2122,46 @@ def render_all(cfg: Dict[str, Any], out_root: Path) -> Dict[str, Any]:
     _write_text(landing_dir / "etc/systemd/system/ssh.service.d/oom.conf", """[Service]
 OOMScoreAdjust=-1000
 """)
+    _write_text(landing_dir / "etc/systemd/system/sing-box.service.d/oom.conf", """[Unit]
+OnFailure=vps-alert@%N.service
+
+[Service]
+OOMScoreAdjust=-800
+LimitNOFILE=1048576
+MemoryHigh=1024M
+MemoryMax=1400M
+LogFilterPatterns=~(REALITY: processed invalid connection|canceled by remote with error code 0|mux connection closed: read frame header: EOF|inbound/vless\\[vless-ws-in\\]: process connection from .*: (unexpected )?EOF$|connection upload closed: (unexpected EOF|ws closed:))
+""")
+    _write_text(landing_dir / "etc/systemd/system/unbound.service.d/oom.conf", """[Unit]
+OnFailure=vps-alert@%N.service
+
+[Service]
+OOMScoreAdjust=-600
+MemoryHigh=96M
+MemoryMax=160M
+""")
+    _write_text(landing_dir / "etc/systemd/system/nginx.service.d/oom.conf", """[Unit]
+OnFailure=vps-alert@%N.service
+
+[Service]
+OOMScoreAdjust=-500
+MemoryHigh=256M
+MemoryMax=384M
+""")
+    _write_text(landing_dir / "etc/systemd/system/fail2ban.service.d/oom.conf", """[Service]
+OOMScoreAdjust=-300
+MemoryHigh=128M
+MemoryMax=256M
+""")
+    _write_text(landing_dir / "etc/systemd/system/vps-alert@.service", """[Unit]
+Description=Kuroshio Systemd Failure Alert Handler (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=55s
+ExecStart=/usr/bin/python3 -c 'import os,subprocess,sys; u=sys.argv[1][:-8] if sys.argv[1].endswith(".service") else sys.argv[1]; s="/usr/local/bin/kuroshio-notify.py"; os.path.isfile(s) and subprocess.run([sys.executable,s,"--level","crit",f"服务异常: {u}",f"systemd unit {u} entered failed state."],check=False); sys.exit(0)' "%i"
+""")
     _write_text(landing_dir / "etc/systemd/system/nftables.service.d/override.conf", """[Unit]
 OnFailure=vps-alert@%N.service
 
@@ -2153,16 +2208,25 @@ net.core.bpf_jit_harden = 2
         _write_text(landing_dir / "etc/unbound/unbound.conf.d/99-kuroshio.conf", """server:
     interface: 127.0.0.1
     port: 5353
+    num-threads: 2
+    so-reuseport: yes
+    so-rcvbuf: 4m
+    so-sndbuf: 4m
     do-ip4: yes
     do-ip6: yes
     do-udp: yes
     do-tcp: yes
     prefetch: yes
+    prefetch-key: yes
+    cache-min-ttl: 180
     serve-expired: yes
     serve-expired-ttl: 86400
     serve-expired-reply-ttl: 30
     serve-expired-client-timeout: 0
     minimal-responses: yes
+    harden-glue: yes
+    hide-identity: yes
+    hide-version: yes
     msg-cache-size: 32m
     rrset-cache-size: 64m
     tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt
@@ -2196,6 +2260,29 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/kuroshio /root/.acme.sh /run /run/lock /var/log /var/www/kuroshio-site
+
+[Install]
+WantedBy=multi-user.target
+""")
+
+    # Privileged root oneshot updater triggered via PathExists
+    _write_text(landing_dir / "etc/systemd/system/kuroshio-self-update.service", """[Unit]
+Description=Kuroshio Self-Updater (Root Privileged One-Shot)
+After=network-online.target
+Wants=network-online.target
+OnFailure=vps-alert@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300s
+ExecStart=/usr/bin/python3 /usr/local/bin/kuroshio-self-update.py --apply --trigger-file /var/lib/kuroshio/update-trigger.json
+""")
+    _write_text(landing_dir / "etc/systemd/system/kuroshio-self-update.path", """[Unit]
+Description=Watch Kuroshio Console Online Update Trigger
+
+[Path]
+PathExists=/var/lib/kuroshio/update-trigger.json
+Unit=kuroshio-self-update.service
 
 [Install]
 WantedBy=multi-user.target
@@ -2269,6 +2356,35 @@ Description=Run Kuroshio Anti-CN Guard every {ac_h}h
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec={ac_h}h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""")
+
+    if cfg["landing"].get("enable_ai_egress_warmer", True):
+        _write_text(landing_dir / "etc/systemd/system/ai-egress-warmer.service", """[Unit]
+Description=Kuroshio AI Egress DNS & TLS 1.3 Session Warmer
+After=network-online.target
+OnFailure=vps-alert@%N.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/ai-egress-warmer.py
+TimeoutStartSec=60s
+OOMScoreAdjust=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadOnlyPaths=/etc/kuroshio /var/lib/kuroshio
+""")
+        _write_text(landing_dir / "etc/systemd/system/ai-egress-warmer.timer", """[Unit]
+Description=Run Kuroshio AI Egress Warmer every 150s
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=150s
+RandomizedDelaySec=10s
 Persistent=true
 
 [Install]

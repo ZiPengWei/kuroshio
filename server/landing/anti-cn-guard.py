@@ -45,6 +45,16 @@ ALWAYS_WARP_DOMAINS: List[str] = [
     "scholar.googleusercontent.com",
 ]
 
+DEFAULT_STICKY_GFE_HOSTS: List[str] = [
+    "generativelanguage.googleapis.com",
+    "aicode.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudaicompanion.googleapis.com",
+    "jetski-webchannel.googleapis.com",
+    "play.googleapis.com",
+]
+
 PLATFORM_META: List[Tuple[str, str]] = [
     ("google", "Google / Gemini"),
     ("meta", "Meta / Instagram"),
@@ -501,6 +511,40 @@ def _probe_tls_ms(ip: str, host: str, timeout: float = 1.5) -> Optional[float]:
         return None
 
 
+def _ensure_sticky_route_rule(sb_cfg: Dict[str, Any], hosts: List[str]) -> bool:
+    if not hosts:
+        return False
+    desired_rule = {
+        "domain": sorted(dict.fromkeys(hosts)),
+        "action": "resolve",
+        "server": "sticky-hosts",
+        "strategy": "ipv4_only",
+    }
+    route = sb_cfg.setdefault("route", {})
+    rules = list(route.get("rules") or [])
+    orig_rules = copy.deepcopy(rules)
+
+    filtered = [
+        r for r in rules
+        if not (isinstance(r, dict) and r.get("action") == "resolve" and r.get("server") == "sticky-hosts")
+    ]
+    insert_idx = len(filtered)
+    for idx, r in enumerate(filtered):
+        if isinstance(r, dict) and r.get("action") == "resolve" and r.get("server") == "local-unbound":
+            insert_idx = idx
+            break
+    if insert_idx == len(filtered):
+        for idx, r in enumerate(filtered):
+            if isinstance(r, dict) and r.get("ip_is_private") is True:
+                insert_idx = idx
+                break
+    filtered.insert(insert_idx, desired_rule)
+    if filtered != orig_rules:
+        route["rules"] = filtered
+        return True
+    return False
+
+
 def _refresh_sticky_hosts(sb_cfg: Dict[str, Any]) -> Tuple[bool, str]:
     target_srv = None
     for srv in (sb_cfg.get("dns") or {}).get("servers") or []:
@@ -510,15 +554,19 @@ def _refresh_sticky_hosts(sb_cfg: Dict[str, Any]) -> Tuple[bool, str]:
     if not target_srv:
         return False, "none"
     predef = target_srv.get("predefined")
-    if not isinstance(predef, dict) or not predef:
-        return False, "empty"
+    if not isinstance(predef, dict):
+        predef = {}
+        target_srv["predefined"] = predef
+
+    cold_start = len(predef) == 0
+    probe_hosts = list(dict.fromkeys(list(DEFAULT_STICKY_GFE_HOSTS) + list(predef.keys())))
     changed = False
     summaries: List[str] = []
-    for host in list(predef.keys()):
+    for host in probe_hosts:
         cur_val = predef.get(host)
         cur_ip = cur_val[0] if isinstance(cur_val, list) and cur_val else (cur_val if isinstance(cur_val, str) else "")
         cur_ms = _probe_tls_ms(cur_ip, host) if cur_ip else None
-        if cur_ms is not None and cur_ms < 60.0:
+        if not cold_start and cur_ms is not None and cur_ms < 60.0:
             summaries.append(f"{host.split('.')[0]}={cur_ip}({cur_ms:.0f}ms)")
             continue
         cands: List[str] = []
@@ -534,10 +582,18 @@ def _refresh_sticky_hosts(sb_cfg: Dict[str, Any]) -> Tuple[bool, str]:
             ms = _probe_tls_ms(ip, host)
             if ms is not None and ms < best_ms:
                 best_ip, best_ms = ip, ms
-        if best_ip and best_ms < 200.0 and best_ip != cur_ip and (cur_ms is None or best_ms + 5.0 < cur_ms or cur_ms >= 60.0):
+        if best_ip and best_ms < 200.0 and (cold_start or (best_ip != cur_ip and (cur_ms is None or best_ms + 5.0 < cur_ms or cur_ms >= 60.0))):
             predef[host] = [best_ip]
             changed = True
             summaries.append(f"{host.split('.')[0]}={cur_ip or 'none'}->{best_ip}({best_ms:.0f}ms)")
+
+    if predef:
+        rule_changed = _ensure_sticky_route_rule(sb_cfg, list(predef.keys()))
+        if rule_changed:
+            changed = True
+    elif cold_start:
+        return False, "empty"
+
     return changed, ",".join(summaries[:8]) or "ok"
 
 
@@ -755,9 +811,9 @@ def main() -> int:
                             {"domain_suffix": desired_domains, "outbound": "warp-egress"},
                         ])
 
+                    sb_cfg.setdefault("route", {})["rules"] = new_rules
                     sticky_changed, sticky_info = _refresh_sticky_hosts(sb_cfg) if anti.get("enable_google_gfe_sticky", True) else (False, "off")
-                    if new_rules != orig_rules or ep_changed or sticky_changed:
-                        sb_cfg.setdefault("route", {})["rules"] = new_rules
+                    if sb_cfg["route"]["rules"] != orig_rules or ep_changed or sticky_changed:
                         ok_w, err_w = _atomic_write_singbox(sb_cfg)
                         if ok_w:
                             subprocess.run(["/usr/bin/systemctl", "reload", "sing-box"], capture_output=True, timeout=20, check=False)

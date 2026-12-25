@@ -231,8 +231,22 @@ fn validate_target_domain(cfg: &ConsoleRuntimeConfig, raw: &str) -> Result<Strin
         return Err("无效域名格式".to_string());
     }
     let base = cfg.base_domain.trim().to_ascii_lowercase();
-    if !base.is_empty() && (dom == base || dom.ends_with(&format!(".{}", base))) {
-        return Err("禁止将集群自身主域名写入 AI 学习规则".to_string());
+    let infra_hosts: Vec<String> = [
+        &cfg.edge_host,
+        &cfg.landing_host,
+        &cfg.ipv6_host,
+        &cfg.relay_floating_host,
+    ]
+    .into_iter()
+    .map(|h| h.trim().to_ascii_lowercase())
+    .filter(|h| !h.is_empty())
+    .collect();
+    if (!base.is_empty() && dom == base)
+        || infra_hosts
+            .iter()
+            .any(|h| dom == *h || dom.ends_with(&format!(".{}", h)))
+    {
+        return Err("禁止将集群基础设施域名写入 AI 学习规则".to_string());
     }
     Ok(dom)
 }
@@ -418,20 +432,50 @@ mod tests {
         let mut cfg = ConsoleRuntimeConfig::default();
         cfg.state_dir = dir.clone();
         cfg.base_domain = "example.com".to_string();
+        cfg.edge_host = "edge.example.com".to_string();
+        cfg.landing_host = "lax.example.com".to_string();
+        cfg.ipv6_host = "v6.example.com".to_string();
+        cfg.relay_floating_host = "relay.example.com".to_string();
 
-        let err = report_ai_route(
+        for blocked in [
+            "example.com",
+            "edge.example.com",
+            "lax.example.com",
+            "v6.example.com",
+            "relay.example.com",
+            "sub.edge.example.com",
+        ] {
+            let err = report_ai_route(
+                &cfg,
+                &AiRouteReportReq {
+                    domain: blocked.to_string(),
+                    route: "landing_first".to_string(),
+                    rtt_ms: 42.0,
+                    process: String::new(),
+                    evidence: String::new(),
+                    winner_reason: String::new(),
+                    bench: Value::Null,
+                },
+            );
+            assert!(err.is_err(), "expected {blocked} to be rejected");
+        }
+
+        let sub_ok = report_ai_route(
             &cfg,
             &AiRouteReportReq {
-                domain: "sub.example.com".to_string(),
+                domain: "aisub.example.com".to_string(),
                 route: "landing_first".to_string(),
                 rtt_ms: 42.0,
-                process: String::new(),
-                evidence: String::new(),
-                winner_reason: String::new(),
+                process: "codex".to_string(),
+                evidence: "/v1".to_string(),
+                winner_reason: "fast".to_string(),
                 bench: Value::Null,
             },
-        );
-        assert!(err.is_err());
+        )
+        .unwrap();
+        assert!(sub_ok.domains.contains_key("aisub.example.com"));
+        let landing_yaml = render_rule_provider_yaml(&cfg, "landing_first");
+        assert!(landing_yaml.contains("'+.aisub.example.com'"));
 
         let ok = upsert_ai_route(&cfg, "https://api.openai.com/v1/chat", "cf_opt", true).unwrap();
         assert!(ok.domains.contains_key("api.openai.com"));

@@ -15,8 +15,12 @@ struct MenuBarView: View {
             if let toast = store.toast {
                 toastBanner(toast)
             }
+            if let ov = store.overview, let upd = ov.update, upd.shouldShowBanner {
+                updateBanner(upd)
+            }
             if let ov = store.overview {
                 enginesRow(ov)
+                trafficCard(ov)
                 mihomoCard(ov)
                 actionsGrid(ov)
                 logsSection(ov)
@@ -77,10 +81,16 @@ struct MenuBarView: View {
                 }
 
                 if let ov = store.overview {
-                    Text("PID \(ov.engine.pid) · \(String(format: "%.1f", ov.engine.rssMb)) MB · 运行 \(GatewayFormatters.uptime(ov.engine.uptimeSec))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    HStack(spacing: 6) {
+                        Text("v\(ov.engine.version) · PID \(ov.engine.pid) · \(String(format: "%.1f", ov.engine.rssMb)) MB · \(GatewayFormatters.uptime(ov.engine.uptimeSec))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 4)
+                        checkUpdateButton(ov.update)
+                    }
                     if let ac = ov.activeCluster {
                         activeClusterRow(ac)
                     }
@@ -271,6 +281,149 @@ struct MenuBarView: View {
         }
     }
 
+    private func trafficCard(_ ov: GatewayOverview) -> some View {
+        let mh = ov.mihomo
+        let totalBytes: UInt64 = mh.uploadTotal > UInt64.max - mh.downloadTotal
+            ? UInt64.max
+            : (mh.uploadTotal + mh.downloadTotal)
+        let showVpsSection: Bool = {
+            guard let vt = ov.vpsTraffic else { return false }
+            return vt.reason != "external" && vt.reason != "unconfigured"
+        }()
+
+        return cardContainer {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("流量统计")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer(minLength: 0)
+                    if mh.online {
+                        HStack(spacing: 8) {
+                            Text("↑ \(GatewayFormatters.rate(mh.uploadRateBps))")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.teal)
+                                .monospacedDigit()
+                            Text("↓ \(GatewayFormatters.rate(mh.downloadRateBps))")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.green)
+                                .monospacedDigit()
+                        }
+                        .lineLimit(1)
+                    }
+                }
+
+                if mh.online {
+                    HStack(spacing: 6) {
+                        Text("本机累计 ↑ \(GatewayFormatters.bytes(mh.uploadTotal)) · ↓ \(GatewayFormatters.bytes(mh.downloadTotal))")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 4)
+                        Text("共 \(GatewayFormatters.bytes(totalBytes))")
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                } else {
+                    Text("Clash Verge 未运行，暂无本机流量")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                if showVpsSection, let vt = ov.vpsTraffic {
+                    Divider()
+                        .opacity(0.45)
+
+                    if vt.available && !vt.nodes.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(vt.nodes) { node in
+                                vpsTrafficNodeRow(node)
+                            }
+                        }
+                    } else if vt.loading && vt.nodes.isEmpty {
+                        Text("VPS 流量账本同步中...")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    } else if vt.reason == "unsupported" {
+                        Text("VPS 节点账本：当前集群服务端暂不支持（升级管制台后可见）")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        Text("VPS 节点账本暂不可用")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func vpsTrafficNodeRow(_ node: VpsTrafficNode) -> some View {
+        let clampedRatio = min(max(node.pct / 100.0, 0.0), 1.0)
+        let barColor: Color = node.pct < 70.0 ? .blue : (node.pct < 90.0 ? .orange : .red)
+        let tooltip = node.nextResetCst.isEmpty
+            ? "本月 \(GatewayFormatters.gb(node.monthUsedGb))"
+            : "本月 \(GatewayFormatters.gb(node.monthUsedGb)) · 重置 \(node.nextResetCst)"
+
+        if node.hasFiniteQuota {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(node.label)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("今日 \(GatewayFormatters.gb(node.dayUsedGb))")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(GatewayFormatters.gb(node.usedGb)) / \(GatewayFormatters.gb(node.quotaGb)) (\(String(format: "%.1f", node.pct))%)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.08))
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: max(clampedRatio > 0 ? 3 : 0, geo.size.width * clampedRatio))
+                    }
+                }
+                .frame(height: 4)
+            }
+            .help(tooltip)
+        } else {
+            HStack(spacing: 5) {
+                Text(node.label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("不限流量")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Text("今日 \(GatewayFormatters.gb(node.dayUsedGb)) · 本月 \(GatewayFormatters.gb(node.monthUsedGb))")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .help(tooltip)
+        }
+    }
+
     private func mihomoCard(_ ov: GatewayOverview) -> some View {
         let mh = ov.mihomo
         let ng = ov.netGuard
@@ -293,11 +446,8 @@ struct MenuBarView: View {
                         mh.online ? (mh.tunEnable ? "混合 TUN" : "免 TUN") : "离线",
                         color: mh.online ? (tunMismatch ? .orange : (mh.tunEnable ? .teal : .green)) : .secondary
                     )
-                    if ng.geminiInstalled {
-                        miniBadge(
-                            ng.geminiZeroTunOk ? "Gemini 免 TUN" : "Gemini 待修",
-                            color: ng.geminiZeroTunOk ? .blue : .orange
-                        )
+                    if ng.geminiInstalled && !ng.geminiZeroTunOk {
+                        miniBadge("Gemini 待修", color: .orange)
                     }
                 }
 
@@ -539,6 +689,148 @@ struct MenuBarView: View {
         case "ERROR": return .red
         case "WARN": return .orange
         default: return .secondary
+        }
+    }
+
+    private func checkUpdateButton(_ upd: UpdateInfo?) -> some View {
+        let isChecking = store.busyAction == .checkUpdate || (upd?.isChecking ?? false)
+        let isInstalling = upd?.isInProgress ?? false
+        return Button {
+            store.triggerAction(.checkUpdate)
+        } label: {
+            HStack(spacing: 3) {
+                if isChecking {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 8.5, weight: .medium))
+                }
+                Text(isChecking ? "检查中" : "检查更新")
+                    .font(.system(size: 9.5, weight: .medium))
+            }
+            .foregroundStyle(isChecking ? .blue : .secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .disabled(isChecking || isInstalling || (store.busyAction != nil && store.busyAction != .checkUpdate))
+    }
+
+    @ViewBuilder
+    private func updateBanner(_ upd: UpdateInfo) -> some View {
+        switch upd.state {
+        case "available":
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("发现新版本 \(upd.latestVersion)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                    if !upd.notesPreview.isEmpty {
+                        Text(upd.notesPreview.replacingOccurrences(of: "\n", with: " "))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else if !upd.assetName.isEmpty {
+                        Text(upd.assetName)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 4)
+                if upd.hasSafeReleaseUrl {
+                    Button("说明") {
+                        store.openReleasePage()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .font(.system(size: 10))
+                }
+                Button("一键更新") {
+                    store.triggerAction(.installUpdate)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .font(.system(size: 10, weight: .medium))
+                .disabled(store.busyAction != nil)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+            )
+        case "downloading", "verifying", "installing", "restarting":
+            let title: String = {
+                switch upd.state {
+                case "downloading": return "正在下载更新"
+                case "verifying": return "正在校验完整性与签名"
+                case "installing": return "正在安装更新"
+                case "restarting": return "即将重启新版"
+                default: return "正在更新"
+                }
+            }()
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.blue)
+                    if !upd.message.isEmpty {
+                        Text(upd.message)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case "failed":
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("更新失败")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Text(upd.error.isEmpty ? upd.message : upd.error)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+                Spacer(minLength: 4)
+                Button("重试") {
+                    store.triggerAction(upd.hasUpdate ? .installUpdate : .checkUpdate)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .font(.system(size: 10))
+                .disabled(store.busyAction != nil)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.75)
+            )
+        default:
+            EmptyView()
         }
     }
 

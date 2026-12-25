@@ -16,6 +16,7 @@ from .geo import country_to_flag, format_region_badge, normalize_region_code
 DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 SUBLABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+UPDATE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 DEFAULT_SEEDS_CT = [
     "172.64.229.50",
@@ -33,7 +34,7 @@ DEFAULT_SEEDS_CU = [
     "172.64.229.97",
     "104.17.24.10",
     "172.66.44.10",
-    "198.41.200.53",
+    "104.18.32.47",
 ]
 
 DEFAULT_CN_ISP_TARGETS = [
@@ -148,6 +149,7 @@ def make_default_config(
             "brand_emblem": emblem,
             "sub_profile_name": f"{brand_name}-Edge",
             "region_badge": "AUTO",
+            "update_repo": "ZiPengWei/kuroshio",
             "timezone": "Asia/Shanghai",
             "utc_offset_hours": 8,
         },
@@ -323,6 +325,10 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
             proj["region_badge"] = format_region_badge(landing["region_code"], cf["target_colo"])
         else:
             proj["region_badge"] = "AUTO"
+    update_repo = str(proj.get("update_repo", "ZiPengWei/kuroshio") or "ZiPengWei/kuroshio").strip()
+    if not UPDATE_REPO_RE.fullmatch(update_repo) or ".." in update_repo:
+        errors.append(f"project.update_repo 无效 (须为 owner/repo): {update_repo!r}")
+    proj["update_repo"] = update_repo
     if landing.get("public_ipv4"):
         try:
             ipaddress.IPv4Address(str(landing["public_ipv4"]))

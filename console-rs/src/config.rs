@@ -30,6 +30,10 @@ fn default_reset_day() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleRuntimeConfig {
+    #[serde(default = "default_console_version")]
+    pub version: String,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
     #[serde(default = "default_brand_name")]
     pub brand_name: String,
     #[serde(default = "default_brand_emblem")]
@@ -76,6 +80,12 @@ pub struct ConsoleRuntimeConfig {
     pub ledger_nodes: Vec<LedgerNodeSeed>,
 }
 
+fn default_console_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+fn default_update_repo() -> String {
+    "ZiPengWei/kuroshio".to_string()
+}
 fn default_brand_name() -> String {
     "Kuroshio".to_string()
 }
@@ -160,6 +170,8 @@ fn default_ledger_nodes() -> Vec<LedgerNodeSeed> {
 impl Default for ConsoleRuntimeConfig {
     fn default() -> Self {
         Self {
+            version: default_console_version(),
+            update_repo: default_update_repo(),
             brand_name: default_brand_name(),
             brand_emblem: default_brand_emblem(),
             sub_profile_name: default_sub_profile_name(),

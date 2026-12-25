@@ -485,6 +485,30 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 .empty-state { padding: 18px; text-align: center; font-size: 12.5px; color: var(--ink-3); }
 
+/* Self-Update */
+.upd-pill {
+  font-size: 10.5px; padding: 1px 7px; flex-shrink: 0;
+  cursor: pointer; border: 1px solid rgba(184, 110, 8, 0.28);
+  transition: transform 0.14s var(--ease), background 0.14s var(--ease);
+}
+.upd-pill:hover { transform: translateY(-1px); background: var(--warn-soft); }
+.upd-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.upd-meta { margin-top: 0; }
+.upd-msg {
+  margin-top: 10px; padding: 8px 11px; border-radius: var(--radius-sm);
+  background: var(--surface-2); font-size: 12px; color: var(--ink-2);
+  border: 1px solid var(--border);
+}
+.upd-msg.ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(13, 138, 95, 0.22); }
+.upd-msg.warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(184, 110, 8, 0.22); }
+.upd-msg.err { background: var(--err-soft); color: var(--err); border-color: rgba(198, 54, 71, 0.22); }
+.upd-notes {
+  margin: 10px 0 0; padding: 10px 12px; border-radius: var(--radius-sm);
+  background: var(--surface-2); border: 1px solid var(--border);
+  font: 11.5px/1.55 var(--font-mono); color: var(--ink-2);
+  max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+}
+
 /* Mobile Bottom Nav */
 .mobile-nav { display: none; }
 @media (max-width: 1040px) {
@@ -561,7 +585,11 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
           <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 15c2.2-3.5 4.8-5.5 8-5.5 2.4 0 3.7 1.3 5.5 1.3 2.1 0 3.8-1 6.5-3.3"/><path d="M2 19c2.5-2.6 5.1-3.8 8.2-3.8 2.4 0 3.9 1.1 5.8 1.1 2 0 3.6-.8 6-2.6"/><path d="M6 10.5C7.6 6.8 10.2 5 13 5c2.2 0 3.6 1 4.5 2.4"/></svg>
         </div>
         <div style="min-width:0">
-          <div class="brand-title" id="brandName">Kuroshio</div>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <div class="brand-title" id="brandName">Kuroshio</div>
+            <span class="pill mono" id="verPill" style="font-size:10.5px;padding:1px 6px;flex-shrink:0">v1.3.7</span>
+            <button type="button" class="pill warn upd-pill hidden" id="updHeaderPill" title="点击前往告警与安全查看并一键升级">↑ 新版本</button>
+          </div>
           <div class="brand-sub" id="regionBadge">OPS CONSOLE</div>
         </div>
       </div>
@@ -872,6 +900,33 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 
     <!-- TAB 3: Alerts & Security -->
     <section id="tab-security" class="stack hidden">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title-wrap">
+            <h2 class="card-title">系统版本与在线自更新 <span class="pill" id="updStatePill">待检查</span></h2>
+            <div class="card-sub mono" id="updSub">仓库 ZiPengWei/kuroshio · 沙箱权限分离 + SHA-256 校验 + 健康检查失败自动回滚</div>
+          </div>
+          <div class="upd-actions">
+            <a id="updReleaseLink" class="btn sm hidden" href="#" target="_blank" rel="noopener noreferrer">Release 页面</a>
+            <button type="button" class="btn sm" id="btnCheckUpdate">检查更新</button>
+            <button type="button" class="btn primary sm" id="btnApplyUpdate" disabled>一键在线升级</button>
+          </div>
+        </div>
+        <div class="meta-strip upd-meta">
+          <div class="meta-cell"><div class="meta-k">当前运行版本</div><div class="meta-v mono" id="updCurVer">v1.3.7</div></div>
+          <div class="meta-cell"><div class="meta-k">最新可用版本</div><div class="meta-v mono" id="updLatestVer">--</div></div>
+          <div class="meta-cell"><div class="meta-k">服务端脚本包</div><div class="meta-v mono" id="updBundle">--</div></div>
+          <div class="meta-cell"><div class="meta-k">最近检查时间</div><div class="meta-v mono" id="updCheckedAt">--</div></div>
+        </div>
+        <div id="updProgressWrap" class="hidden" style="margin-top:10px">
+          <div class="bar-track" style="margin-top:0"><div class="bar-fill" id="updProgressBar" style="width:0%"></div></div>
+        </div>
+        <div class="upd-msg" id="updMessage">点击「检查更新」查询 GitHub Releases 最新版本。</div>
+        <div id="updNotesWrap" class="hidden">
+          <pre class="upd-notes" id="updNotes"></pre>
+        </div>
+      </div>
+
       <div class="pair-grid">
         <div class="card">
           <div class="card-head">
@@ -1093,7 +1148,11 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     notifyView: null,
     logSource: "anti-cn-guard",
     logLines: [],
-    qrCopyText: ""
+    qrCopyText: "",
+    updateInfo: null,
+    updatePollTimer: null,
+    updatePollAttempts: 0,
+    updateChecking: false
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1200,6 +1259,9 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     $("authTitle").textContent = name + " Console";
     $("authBadge").textContent = badge;
     $("regionBadge").textContent = hostname ? (badge + " · " + hostname) : badge;
+    if (meta.console_version) {
+      $("verPill").textContent = "v" + String(meta.console_version).replace(/^v/, "");
+    }
   }
 
   function startPolling() {
@@ -1227,8 +1289,6 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
       const st = await api("/api/auth/status");
       applyBrand(st.meta, "");
       state.initialized = !!st.initialized;
-      state.username = st.username || "admin";
-      $("currentUserBadge").textContent = state.username;
       if (!st.authenticated) {
         $("authView").classList.remove("hidden");
         $("appView").classList.add("hidden");
@@ -1236,10 +1296,12 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
         $("authBtn").textContent = state.initialized ? "登录" : "初始化并进入管制台";
         return;
       }
+      state.username = st.username || "admin";
+      $("currentUserBadge").textContent = state.username;
       state.csrf = st.csrf_token || "";
       $("authView").classList.add("hidden");
       $("appView").classList.remove("hidden");
-      await Promise.all([fetchOverview(true, false), loadHistory()]);
+      await Promise.all([fetchOverview(true, false), loadHistory(), loadUpdateStatus(true)]);
       startPolling();
     } catch (e) {
       showToast("初始化失败: " + e.message);
@@ -1998,8 +2060,160 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     ["overview", "subscriptions", "security", "logs"].forEach((t) => $("tab-" + t).classList.toggle("hidden", t !== tab));
     if (tab === "subscriptions") fetchOverview(true, true).catch(() => {});
-    if (tab === "security") api("/api/notify").then((r) => renderNotifyForm(r.notify)).catch(() => {});
+    if (tab === "security") {
+      api("/api/notify").then((r) => renderNotifyForm(r.notify)).catch(() => {});
+      loadUpdateStatus(true);
+    }
     if (tab === "logs") loadLogs();
+  }
+
+  const UPDATE_STATE_META = {
+    idle: { label: "待检查", cls: "" },
+    checking: { label: "检查中", cls: "accent" },
+    up_to_date: { label: "已是最新", cls: "ok" },
+    available: { label: "有新版本", cls: "warn" },
+    queued: { label: "排队中", cls: "accent" },
+    downloading: { label: "下载中", cls: "accent" },
+    verifying: { label: "校验中", cls: "accent" },
+    installing: { label: "安装中", cls: "accent" },
+    restarting: { label: "重启中", cls: "warn" },
+    succeeded: { label: "升级成功", cls: "ok" },
+    rolled_back: { label: "已自动回滚", cls: "err" },
+    failed: { label: "升级失败", cls: "err" }
+  };
+  const ACTIVE_UPD_STATES = new Set(["queued", "downloading", "verifying", "installing", "restarting"]);
+
+  function stopUpdatePolling() {
+    if (state.updatePollTimer) {
+      clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+    state.updatePollAttempts = 0;
+  }
+
+  function renderUpdatePanel(u) {
+    if (!u || typeof u !== "object") return;
+    state.updateInfo = u;
+    const st = String(u.state || "idle");
+    const sm = UPDATE_STATE_META[st] || { label: st, cls: "" };
+    const inProg = ACTIVE_UPD_STATES.has(st) || !!u.in_progress;
+
+    const curV = u.current_version || (u.console_version ? ("v" + String(u.console_version).replace(/^v/, "")) : $("verPill").textContent);
+    if (u.console_version) $("verPill").textContent = "v" + String(u.console_version).replace(/^v/, "");
+    $("updCurVer").textContent = curV || "-";
+    $("updLatestVer").textContent = u.latest_version || "-";
+    $("updBundle").textContent = u.latest_version
+      ? (u.has_server_bundle ? "含前端/脚本/模板" : "仅管制台二进制")
+      : "--";
+    $("updCheckedAt").textContent = u.checked_at ? fmtTs(u.checked_at) : "--";
+    $("updSub").textContent = "仓库 " + (u.update_repo || "ZiPengWei/kuroshio") + " · 沙箱权限分离 + SHA-256 校验 + 健康检查失败自动回滚";
+
+    $("updStatePill").textContent = sm.label;
+    $("updStatePill").className = "pill " + sm.cls;
+
+    const hdrPill = $("updHeaderPill");
+    if (inProg) {
+      hdrPill.textContent = "↻ " + sm.label;
+      hdrPill.className = "pill accent upd-pill";
+      hdrPill.classList.remove("hidden");
+    } else if (u.has_update && u.latest_version) {
+      hdrPill.textContent = "↑ " + u.latest_version;
+      hdrPill.className = "pill warn upd-pill";
+      hdrPill.classList.remove("hidden");
+    } else {
+      hdrPill.classList.add("hidden");
+    }
+
+    const rLink = $("updReleaseLink");
+    const rUrl = String(u.release_url || "");
+    if (rUrl.startsWith("https://github.com/")) {
+      rLink.href = rUrl;
+      rLink.classList.remove("hidden");
+    } else {
+      rLink.classList.add("hidden");
+    }
+
+    const progWrap = $("updProgressWrap");
+    const progBar = $("updProgressBar");
+    const showProg = inProg || st === "succeeded" || st === "rolled_back" || st === "failed";
+    progWrap.classList.toggle("hidden", !showProg);
+    const pct = Math.max(0, Math.min(100, Number(u.progress || (inProg ? 15 : (st === "succeeded" ? 100 : 0)))));
+    progBar.style.width = pct + "%";
+    progBar.className = "bar-fill " + (st === "succeeded" ? "ok" : ((st === "rolled_back" || st === "failed") ? "err" : ""));
+
+    const msgEl = $("updMessage");
+    const msgTxt = u.error && (st === "rolled_back" || st === "failed")
+      ? (u.message || ("升级异常: " + u.error))
+      : (u.message || "点击「检查更新」查询 GitHub Releases 最新版本。");
+    msgEl.textContent = msgTxt;
+    msgEl.className = "upd-msg" + (st === "succeeded" || st === "up_to_date" ? " ok" : (st === "available" || st === "restarting" ? " warn" : ((st === "failed" || st === "rolled_back") ? " err" : "")));
+
+    const notesTxt = String(u.notes_preview || "").trim();
+    $("updNotesWrap").classList.toggle("hidden", !notesTxt);
+    $("updNotes").textContent = notesTxt;
+
+    $("btnCheckUpdate").disabled = state.updateChecking || inProg;
+    $("btnCheckUpdate").textContent = state.updateChecking ? "检查中..." : "检查更新";
+    $("btnApplyUpdate").disabled = state.updateChecking || inProg || !u.has_update;
+    $("btnApplyUpdate").textContent = inProg ? "升级中..." : "一键在线升级";
+  }
+
+  async function loadUpdateStatus(silent) {
+    try {
+      const resp = await fetch("/console/api/update/status", { credentials: "same-origin" });
+      if (resp.status === 401) return null;
+      if (!resp.ok) return { _transient: true, status: resp.status };
+      const data = await resp.json().catch(() => null);
+      if (data && data.ok && data.update) {
+        renderUpdatePanel(data.update);
+        if ((ACTIVE_UPD_STATES.has(data.update.state) || data.update.in_progress) && !state.updatePollTimer) {
+          startUpdatePolling();
+        }
+        return data.update;
+      }
+      return null;
+    } catch (_) {
+      if (!silent) return { _transient: true };
+      return null;
+    }
+  }
+
+  function startUpdatePolling() {
+    if (state.updatePollTimer) return;
+    state.updatePollAttempts = 0;
+    state.updatePollTimer = setInterval(async () => {
+      state.updatePollAttempts += 1;
+      if (state.updatePollAttempts > 40) {
+        stopUpdatePolling();
+        renderUpdatePanel(Object.assign({}, state.updateInfo || {}, {
+          state: "failed",
+          in_progress: false,
+          message: "等待服务恢复超时（60s），请刷新页面或通过 SSH 查看状态。"
+        }));
+        return;
+      }
+      const res = await loadUpdateStatus(false);
+      if (!res) return;
+      if (res._transient) {
+        $("updStatePill").textContent = "重启中";
+        $("updStatePill").className = "pill warn";
+        $("updMessage").textContent = "正在重启管制台，等待新版本恢复...";
+        $("updMessage").className = "upd-msg warn";
+        $("updProgressWrap").classList.remove("hidden");
+        $("updProgressBar").style.width = "92%";
+        return;
+      }
+      if (res.state === "succeeded") {
+        stopUpdatePolling();
+        showToast("升级成功，即将自动刷新页面...");
+        setTimeout(() => location.reload(), 1200);
+      } else if (res.state === "rolled_back" || res.state === "failed" || res.state === "up_to_date") {
+        stopUpdatePolling();
+        if (res.state === "rolled_back" || res.state === "failed") {
+          showToast(res.message || "升级未完成，请查看状态提示");
+        }
+      }
+    }, 1500);
   }
 
   async function doLogout() {
@@ -2048,6 +2262,47 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 
   $("logoutBtn").addEventListener("click", doLogout);
   $("secLogoutBtn").addEventListener("click", doLogout);
+  $("updHeaderPill").addEventListener("click", () => switchTab("security"));
+
+  $("btnCheckUpdate").addEventListener("click", async () => {
+    state.updateChecking = true;
+    $("btnCheckUpdate").disabled = true;
+    $("btnCheckUpdate").textContent = "检查中...";
+    try {
+      const r = await api("/api/update/check", { method: "POST" });
+      if (r.update) renderUpdatePanel(r.update);
+      showToast((r.update && r.update.message) || "版本检查完成");
+    } catch (err) {
+      showToast("检查更新失败: " + err.message);
+    } finally {
+      state.updateChecking = false;
+      if (state.updateInfo) renderUpdatePanel(state.updateInfo);
+      else {
+        $("btnCheckUpdate").disabled = false;
+        $("btnCheckUpdate").textContent = "检查更新";
+      }
+    }
+  });
+
+  $("btnApplyUpdate").addEventListener("click", async () => {
+    const info = state.updateInfo || {};
+    const target = info.latest_version || "";
+    const tip = target
+      ? ("确认将系统升级至 " + target + "？\n升级期间管制台将短暂重启约 10 秒，若健康检查失败将自动回滚。")
+      : "确认立即执行在线自更新？";
+    if (!window.confirm(tip)) return;
+    try {
+      const r = await api("/api/update/apply", {
+        method: "POST",
+        body: { target_version: target || null, force: false }
+      });
+      if (r.update) renderUpdatePanel(r.update);
+      showToast("已提交升级任务，正在实时追踪进度...");
+      startUpdatePolling();
+    } catch (err) {
+      showToast("触发升级失败: " + err.message);
+    }
+  });
 
   document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 

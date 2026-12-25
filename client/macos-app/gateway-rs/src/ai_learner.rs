@@ -16,7 +16,10 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use url::Url;
 
 use crate::mihomo::mihomo_request;
-use crate::{atomic_write_bytes, expand_home, unix_now_secs, AppState, LogHub};
+use crate::{
+    atomic_write_bytes, expand_home, normalize_domain_bare, unix_now_secs, AppState,
+    ClientConfigFile, LogHub,
+};
 
 const SIGNATURE_GROUP: &str = "🛡️ AI 零丢包自动容灾";
 const PROFILE_CHECK_TTL: Duration = Duration::from_secs(5);
@@ -28,6 +31,13 @@ const RULE_PROVIDERS: &[&str] = &[
     "learned-ai-relay",
     "learned-ai-cf",
     "learned-ai-direct",
+];
+
+const RULESET_FILES: &[&str] = &[
+    "kuroshio-ai-landing.yaml",
+    "kuroshio-ai-relay.yaml",
+    "kuroshio-ai-cf.yaml",
+    "kuroshio-ai-direct.yaml",
 ];
 
 const SKIP_SUFFIXES: &[&str] = &[
@@ -250,6 +260,10 @@ impl LearnerState {
         })
     }
 
+    pub fn known_domains_snapshot(&self) -> HashSet<String> {
+        self.inner.lock().known_domains.clone()
+    }
+
     fn save_neg_cache(&self) {
         let map = self.inner.lock().neg_cache.clone();
         if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
@@ -398,10 +412,45 @@ fn normalize_domain(raw: &str) -> Option<String> {
     Some(s)
 }
 
-fn should_skip_domain(host: &str, base_domains: &[String]) -> bool {
-    for raw_base in base_domains {
-        let base = crate::normalize_domain_bare(raw_base);
-        if !base.is_empty() && (host == base || host.ends_with(&format!(".{}", base))) {
+pub fn collect_cluster_infra_hosts(client: &ClientConfigFile) -> (HashSet<String>, Vec<String>) {
+    let mut exact_skip = HashSet::new();
+    let mut prefix_set = HashSet::new();
+
+    for c in client.all_clusters() {
+        let base = normalize_domain_bare(&c.base_domain);
+        if !base.is_empty() {
+            exact_skip.insert(base.clone());
+            prefix_set.insert(format!("v6.{}", base));
+            prefix_set.insert(format!("relay.{}", base));
+        }
+        for raw_host in [&c.edge_host, &c.landing_host] {
+            if let Some(h) = normalize_domain(raw_host) {
+                prefix_set.insert(h);
+            }
+        }
+        for raw_url in c.effective_console_urls() {
+            if let Some(h) = normalize_domain(&raw_url) {
+                prefix_set.insert(h);
+            }
+        }
+        for raw_url in [&c.sub_url_cf, &c.sub_url_direct] {
+            if let Some(h) = normalize_domain(raw_url) {
+                prefix_set.insert(h);
+            }
+        }
+    }
+
+    let mut prefix_skip: Vec<String> = prefix_set.into_iter().collect();
+    prefix_skip.sort();
+    (exact_skip, prefix_skip)
+}
+
+fn should_skip_domain(host: &str, exact_infra: &HashSet<String>, prefix_infra: &[String]) -> bool {
+    if exact_infra.contains(host) {
+        return true;
+    }
+    for infra in prefix_infra {
+        if !infra.is_empty() && (host == infra || host.ends_with(&format!(".{}", infra))) {
             return true;
         }
     }
@@ -421,18 +470,182 @@ fn escape_curl_cfg(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-async fn report_route_to_console(cfg: &LearnerConfig, domain: &str, route: &str, rtt_ms: f64) -> Option<u64> {
-    let payload = json!({
+fn load_domains_from_ruleset_dir(ruleset_dir: &Path) -> Vec<String> {
+    let mut out = HashSet::new();
+    for fname in RULESET_FILES {
+        let Ok(txt) = fs::read_to_string(ruleset_dir.join(fname)) else {
+            continue;
+        };
+        for ln in txt.lines() {
+            let s = ln.trim();
+            let Some(rest) = s.strip_prefix("- ") else {
+                continue;
+            };
+            let dom_raw = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim_start_matches("+.")
+                .trim_start_matches('.');
+            if let Some(dom) = normalize_domain(dom_raw) {
+                if !dom.ends_with(".local") && !dom.ends_with(".invalid") {
+                    out.insert(dom);
+                }
+            }
+        }
+    }
+    let mut sorted: Vec<String> = out.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+async fn fetch_known_domains_from_console(cfg: &LearnerConfig) -> Option<Vec<String>> {
+    for base in &cfg.console_urls {
+        let url = format!("{}/api/ai-routes/list", base);
+        let c = format!(
+            "url = \"{}\"\nrequest = \"GET\"\nmax-time = 6\nsilent\nshow-error\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/json\"\n",
+            escape_curl_cfg(&url),
+            escape_curl_cfg(&cfg.bearer_token),
+        );
+        if let Ok(mut child) = Command::new("/usr/bin/curl")
+            .args(["-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(c.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await
+            {
+                if out.status.success() {
+                    if let Ok(data) = serde_json::from_slice::<Value>(&out.stdout) {
+                        if data.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                            let mut domains = Vec::new();
+                            if let Some(arr) = data.get("domains").and_then(|v| v.as_array()) {
+                                for item in arr {
+                                    if let Some(raw) = item.as_str() {
+                                        if let Some(dom) = normalize_domain(raw) {
+                                            domains.push(dom);
+                                        }
+                                    }
+                                }
+                            }
+                            return Some(domains);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn apply_preloaded_domains(
+    learner: &Arc<LearnerState>,
+    active_cfg: &Arc<Mutex<Option<LearnerConfig>>>,
+    cluster_id: &str,
+    domains: &[String],
+    source: &str,
+) -> bool {
+    let still_same = active_cfg
+        .lock()
+        .as_ref()
+        .map(|c| c.cluster_id == cluster_id)
+        .unwrap_or(false);
+    if !still_same {
+        learner.log.info(
+            "ai_learner",
+            format!(
+                "Skipping preloaded AI domains from {} because active cluster changed",
+                source
+            ),
+        );
+        return false;
+    }
+    {
+        let mut g = learner.inner.lock();
+        for dom in domains {
+            if let Some(norm) = normalize_domain(dom) {
+                g.known_domains.insert(norm);
+            }
+        }
+        if !domains.is_empty() || source == "console" {
+            g.last_updated_at = Local::now().format("%H:%M:%S").to_string();
+        }
+    }
+    learner.log.info(
+        "ai_learner",
+        format!(
+            "Preloaded {} known AI domains from {} (cluster={})",
+            domains.len(),
+            source,
+            cluster_id
+        ),
+    );
+    true
+}
+
+async fn preload_known_domains(
+    learner: &Arc<LearnerState>,
+    active_cfg: &Arc<Mutex<Option<LearnerConfig>>>,
+    cfg: &LearnerConfig,
+) {
+    let (domains, source) = match fetch_known_domains_from_console(cfg).await {
+        Some(list) => (list, "console"),
+        None => {
+            let rs_dir = expand_home(
+                "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset",
+            );
+            (load_domains_from_ruleset_dir(&rs_dir), "ruleset")
+        }
+    };
+    let _ = apply_preloaded_domains(learner, active_cfg, &cfg.cluster_id, &domains, source);
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_report_payload(
+    domain: &str,
+    route: &str,
+    rtt_ms: f64,
+    process: &str,
+    evidence: &str,
+    winner_reason: &str,
+    direct_ms: Option<f64>,
+    proxy_ms: Option<f64>,
+) -> Value {
+    let mut bench = serde_json::Map::new();
+    if let Some(d) = direct_ms {
+        bench.insert("direct".to_string(), json!({ "rtt_ms": round1(d) }));
+    }
+    if let Some(p) = proxy_ms {
+        bench.insert("landing_first".to_string(), json!({ "rtt_ms": round1(p) }));
+    }
+    json!({
         "domain": domain,
         "route": route,
-        "rtt_ms": (rtt_ms * 10.0).round() / 10.0,
-    });
+        "rtt_ms": round1(rtt_ms),
+        "process": process,
+        "evidence": evidence,
+        "winner_reason": winner_reason,
+        "bench": Value::Object(bench),
+    })
+}
+
+async fn report_route_to_console(cfg: &LearnerConfig, payload: &Value) -> Option<u64> {
     let tmp_body = std::env::temp_dir().join(format!(
         "kuroshio-lrn-{}-{}.json",
         std::process::id(),
         unix_now_secs().to_bits()
     ));
-    let bytes = serde_json::to_vec(&payload).ok()?;
+    let bytes = serde_json::to_vec(payload).ok()?;
     atomic_write_bytes(&tmp_body, &bytes, 0o600).ok()?;
 
     let mut accepted_count = None;
@@ -724,12 +937,60 @@ fn file_mtime(path: &Path) -> Option<f64> {
         .map(|d| d.as_secs_f64())
 }
 
+fn extract_seed_hosts_from_text(
+    txt: &str,
+    exact_infra: &HashSet<String>,
+    prefix_infra: &[String],
+) -> Vec<String> {
+    static RE_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_ACCEL_URL: OnceLock<Regex> = OnceLock::new();
+    let re_url = RE_URL.get_or_init(|| Regex::new(r"https?://([a-zA-Z0-9.-]+(?::\d+)?)").unwrap());
+    let re_accel_url = RE_ACCEL_URL.get_or_init(|| {
+        Regex::new(r"https?://(?:127\.0\.0\.1|localhost):\d+/https?/([a-zA-Z0-9.-]+(?::\d+)?)")
+            .unwrap()
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for ln in txt.lines() {
+        let s = ln.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let up = s.to_ascii_uppercase();
+        if up.contains("BASE_URL")
+            || up.contains("API_URL")
+            || up.contains("ENDPOINT")
+            || up.contains("PROXY_URL")
+        {
+            for cap in re_accel_url.captures_iter(s) {
+                if let Some(dom) = normalize_domain(&cap[1]) {
+                    if !should_skip_domain(&dom, exact_infra, prefix_infra)
+                        && seen.insert(dom.clone())
+                    {
+                        out.push(dom);
+                    }
+                }
+            }
+            for cap in re_url.captures_iter(s) {
+                if let Some(dom) = normalize_domain(&cap[1]) {
+                    if !should_skip_domain(&dom, exact_infra, prefix_infra)
+                        && seen.insert(dom.clone())
+                    {
+                        out.push(dom);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn discover_local_env_seeds(
     learner: &Arc<LearnerState>,
-    base_domains: &[String],
+    exact_infra: &HashSet<String>,
+    prefix_infra: &[String],
 ) -> Vec<(String, String)> {
-    static RE_URL: OnceLock<Regex> = OnceLock::new();
-    let re_url = RE_URL.get_or_init(|| Regex::new(r"https?://([a-zA-Z0-9.-]+(?::\d+)?)").unwrap());
     let mut seeds = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
@@ -747,26 +1008,9 @@ fn discover_local_env_seeds(
             continue;
         }
         if let Ok(txt) = fs::read_to_string(&fp) {
-            for ln in txt.lines() {
-                let s = ln.trim();
-                if s.is_empty() || s.starts_with('#') {
-                    continue;
-                }
-                let up = s.to_ascii_uppercase();
-                if up.contains("BASE_URL")
-                    || up.contains("API_URL")
-                    || up.contains("ENDPOINT")
-                    || up.contains("PROXY_URL")
-                {
-                    for cap in re_url.captures_iter(s) {
-                        if let Some(dom) = normalize_domain(&cap[1]) {
-                            if !should_skip_domain(&dom, base_domains)
-                                && seen.insert((dom.clone(), tag.to_string()))
-                            {
-                                seeds.push((dom, tag.to_string()));
-                            }
-                        }
-                    }
+            for dom in extract_seed_hosts_from_text(&txt, exact_infra, prefix_infra) {
+                if seen.insert((dom.clone(), tag.to_string())) {
+                    seeds.push((dom, tag.to_string()));
                 }
             }
             learner.inner.lock().seed_mtimes.insert(key, mt);
@@ -840,7 +1084,24 @@ async fn handle_candidate(
         ),
     );
 
-    if let Some(_cnt) = report_route_to_console(cfg, &cand.host, route, rtt_ms).await {
+    let winner_reason = match (direct_ms, proxy_ms) {
+        (Some(d), Some(p)) => format!("proxy {:.1}ms vs direct {:.1}ms -> {}", p, d, route),
+        (Some(d), None) => format!("direct {:.1}ms only -> {}", d, route),
+        (None, Some(p)) => format!("proxy {:.1}ms only -> {}", p, route),
+        (None, None) => format!("probe ok (no rtt) -> {}", route),
+    };
+    let payload = build_report_payload(
+        &cand.host,
+        route,
+        rtt_ms,
+        &cand.process,
+        &evidence,
+        &winner_reason,
+        direct_ms,
+        proxy_ms,
+    );
+
+    if let Some(_cnt) = report_route_to_console(cfg, &payload).await {
         let still_same_after_report = active_cfg
             .lock()
             .as_ref()
@@ -874,7 +1135,8 @@ async fn handle_candidate(
 
 async fn poll_mihomo_connections(
     learner: &Arc<LearnerState>,
-    base_domains: &[String],
+    exact_infra: &HashSet<String>,
+    prefix_infra: &[String],
     tx: &mpsc::Sender<Candidate>,
 ) {
     if !learner.is_profile_active().await {
@@ -922,7 +1184,7 @@ async fn poll_mihomo_connections(
         let Some(host) = normalize_domain(raw_host) else {
             continue;
         };
-        if should_skip_domain(&host, base_domains) {
+        if should_skip_domain(&host, exact_infra, prefix_infra) {
             continue;
         }
         let proc_name: String = md
@@ -981,7 +1243,7 @@ pub async fn run(state: Arc<AppState>) {
 
     let upstream_port = state.cfg.client.upstream_ports.first().copied().unwrap_or(7897);
     let proxy_url = format!("http://127.0.0.1:{}", upstream_port);
-    let all_base_domains = state.cfg.client.all_base_domains();
+    let (exact_infra, prefix_infra) = collect_cluster_infra_hosts(&state.cfg.client);
     let active_cfg: Arc<Mutex<Option<LearnerConfig>>> = Arc::new(Mutex::new(None));
 
     {
@@ -1062,6 +1324,7 @@ pub async fn run(state: Arc<AppState>) {
         };
 
         if next_key != last_cluster_key {
+            let preload_cfg = next_cfg.clone();
             let had_cfg = next_cfg.is_some();
             *active_cfg.lock() = next_cfg;
             {
@@ -1080,12 +1343,21 @@ pub async fn run(state: Arc<AppState>) {
             last_seed_scan = Instant::now() - Duration::from_secs(60);
             last_cluster_key = next_key;
             state.log.info("ai_learner", format!("AI learner {}", status_desc));
+            if let Some(cfg_to_preload) = preload_cfg {
+                let l = Arc::clone(&state.learner);
+                let ac = Arc::clone(&active_cfg);
+                tokio::spawn(async move {
+                    preload_known_domains(&l, &ac, &cfg_to_preload).await;
+                });
+            }
         }
 
         if active_cfg.lock().is_some() {
-            poll_mihomo_connections(&state.learner, &all_base_domains, &tx).await;
+            poll_mihomo_connections(&state.learner, &exact_infra, &prefix_infra, &tx).await;
             if last_seed_scan.elapsed() >= Duration::from_secs(15) {
-                for (dom, tag) in discover_local_env_seeds(&state.learner, &all_base_domains) {
+                for (dom, tag) in
+                    discover_local_env_seeds(&state.learner, &exact_infra, &prefix_infra)
+                {
                     state.learner.enqueue(&tx, dom, tag, true);
                 }
                 last_seed_scan = Instant::now();
@@ -1099,4 +1371,169 @@ pub async fn run(state: Arc<AppState>) {
         }
     }
     state.log.info("ai_learner", "stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_domains_from_ruleset_dir_parses_and_skips_placeholders() {
+        let dir = std::env::temp_dir().join(format!("kuroshio-rs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("kuroshio-ai-landing.yaml"),
+            "payload:\n  - '+.api.example.com'\n  - '+.invalid.kuroshio.local'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("kuroshio-ai-cf.yaml"),
+            "payload:\n  - \"+.chat.example.org\"\n  - 'bad.invalid'\n",
+        )
+        .unwrap();
+        let domains = load_domains_from_ruleset_dir(&dir);
+        assert_eq!(
+            domains,
+            vec!["api.example.com".to_string(), "chat.example.org".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_preloaded_domains_guards_against_cluster_switch_race() {
+        let log = Arc::new(LogHub::new(None));
+        let learner = Arc::new(LearnerState::new(log));
+        let active_cfg = Arc::new(Mutex::new(Some(LearnerConfig {
+            cluster_id: "cluster-b".to_string(),
+            console_urls: vec!["https://edge.example.org/console".to_string()],
+            bearer_token: "tok-example".to_string(),
+            proxy_url: "http://127.0.0.1:7897".to_string(),
+        })));
+
+        let stale_applied = apply_preloaded_domains(
+            &learner,
+            &active_cfg,
+            "cluster-a",
+            &["stale.example.com".to_string()],
+            "console",
+        );
+        assert!(!stale_applied);
+        assert_eq!(learner.inner.lock().known_domains.len(), 0);
+        assert!(learner.inner.lock().last_updated_at.is_empty());
+
+        let fresh_applied = apply_preloaded_domains(
+            &learner,
+            &active_cfg,
+            "cluster-b",
+            &["api.example.org".to_string()],
+            "ruleset",
+        );
+        assert!(fresh_applied);
+        assert!(learner.inner.lock().known_domains.contains("api.example.org"));
+        assert!(!learner.inner.lock().last_updated_at.is_empty());
+    }
+
+    #[test]
+    fn infra_skip_blocks_cluster_hosts_but_allows_ai_subdomains() {
+        let client = ClientConfigFile {
+            base_domain: "example.org".to_string(),
+            edge_host: "edge.example.org".to_string(),
+            landing_host: "lax.example.org".to_string(),
+            console_urls: vec!["https://edge.example.org/console".to_string()],
+            sub_url_cf: "https://sub-cf.example.org/sub/tok/profile.yaml".to_string(),
+            sub_url_direct: "https://sub-dir.example.org/sub/tok/profile.yaml".to_string(),
+            ..Default::default()
+        };
+        let (exact_infra, prefix_infra) = collect_cluster_infra_hosts(&client);
+
+        for blocked in [
+            "example.org",
+            "edge.example.org",
+            "foo.edge.example.org",
+            "lax.example.org",
+            "v6.example.org",
+            "relay.example.org",
+            "sub-cf.example.org",
+            "sub-dir.example.org",
+        ] {
+            assert!(
+                should_skip_domain(blocked, &exact_infra, &prefix_infra),
+                "expected infra host {} to be skipped",
+                blocked
+            );
+        }
+
+        for allowed in ["aisub.example.org", "aisub-api.example.org"] {
+            assert!(
+                !should_skip_domain(allowed, &exact_infra, &prefix_infra),
+                "expected AI subdomain {} to be allowed",
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn discover_seeds_extracts_accel_https_targets() {
+        let client = ClientConfigFile {
+            base_domain: "example.org".to_string(),
+            edge_host: "edge.example.org".to_string(),
+            landing_host: "lax.example.org".to_string(),
+            ..Default::default()
+        };
+        let (exact_infra, prefix_infra) = collect_cluster_infra_hosts(&client);
+        let sample = r#"
+ANTHROPIC_BASE_URL=http://127.0.0.1:7899/https/aisub.example.org
+base_url = "http://127.0.0.1:7899/https/aisub-api.example.org/v1"
+OTHER_ENDPOINT=https://direct-ai.example.net/v1
+IGNORED_API_URL=http://127.0.0.1:7899/https/edge.example.org/console
+"#;
+        let seeds = extract_seed_hosts_from_text(sample, &exact_infra, &prefix_infra);
+        assert_eq!(
+            seeds,
+            vec![
+                "aisub.example.org".to_string(),
+                "aisub-api.example.org".to_string(),
+                "direct-ai.example.net".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_report_payload_includes_full_metadata_and_bench() {
+        let p = build_report_payload(
+            "aisub-api.example.org",
+            "landing_first",
+            184.34,
+            "codex-toml",
+            "HTTP 401 /v1/messages (AI JSON)",
+            "proxy 184.3ms vs direct 216.1ms -> landing_first",
+            Some(216.12),
+            Some(184.34),
+        );
+        assert_eq!(p["domain"], "aisub-api.example.org");
+        assert_eq!(p["route"], "landing_first");
+        assert_eq!(p["rtt_ms"], 184.3);
+        assert_eq!(p["process"], "codex-toml");
+        assert_eq!(p["evidence"], "HTTP 401 /v1/messages (AI JSON)");
+        assert_eq!(
+            p["winner_reason"],
+            "proxy 184.3ms vs direct 216.1ms -> landing_first"
+        );
+        assert_eq!(p["bench"]["direct"]["rtt_ms"], 216.1);
+        assert_eq!(p["bench"]["landing_first"]["rtt_ms"], 184.3);
+
+        let p_partial = build_report_payload(
+            "aisub.example.org",
+            "landing_first",
+            120.0,
+            "claude-env",
+            "HTTP 200 /v1/models (models list)",
+            "proxy 120.0ms only -> landing_first",
+            None,
+            Some(120.0),
+        );
+        assert!(p_partial["bench"].get("direct").is_none());
+        assert_eq!(p_partial["bench"]["landing_first"]["rtt_ms"], 120.0);
+    }
 }

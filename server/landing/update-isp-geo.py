@@ -1,76 +1,221 @@
 #!/usr/bin/env python3
-"""Kuroshio China 3-ISP Nginx Geo Map Compiler.
+"""Kuroshio China 3-ISP Dual-Stack Nginx Geo Map Compiler.
 
-Generates /etc/nginx/snippets/china-isp-geo.conf with:
-  - $trusted_sub_client_ip: trusts CF-Connecting-IP ONLY when $ssl_client_verify == "SUCCESS" (mTLS)
-  - $resolved_isp: ct | cmcc | cu | default
-Tests nginx -t before atomic reload.
+Generates /etc/nginx/snippets/china-isp-geo.conf with the 5 variables expected
+by kuroshio-landing.conf:
+  - $trusted_sub_client_ip: trusts CF-Connecting-IP ONLY when $ssl_client_verify == "SUCCESS"
+  - $detected_isp: ct | cmcc | cu | default (IPv4 + IPv6 dual-stack CIDR table)
+  - $explicit_isp: optional ?isp=ct|cmcc|cu|default query override
+  - $effective_sub_isp: explicit override with geo fallback
+  - $sub_isp_suffix: -ct | -cmcc | -cu | ""
+Validates CIDR count >= 1000, writes mode 0644 atomically, and rolls back on nginx -t failure.
 """
 
+import ipaddress
 import os
 import subprocess
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, Iterable, List, Tuple, Union
 
 SNIPPET_PATH = Path("/etc/nginx/snippets/china-isp-geo.conf")
+MIN_TOTAL_CIDRS = 1000
 
-ISP_SOURCES = {
-    "ct": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/chinatelecom.txt",
-    "cu": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/chinaunicom.txt",
-    "cmcc": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/chinamobile.txt",
+PRIMARY_SOURCES: Dict[str, Tuple[str, str]] = {
+    "ct": (
+        "https://ispip.clang.cn/chinatelecom.txt",
+        "https://ispip.clang.cn/chinatelecom_ipv6.txt",
+    ),
+    "cu": (
+        "https://ispip.clang.cn/unicom_cnc.txt",
+        "https://ispip.clang.cn/unicom_cnc_ipv6.txt",
+    ),
+    "cmcc": (
+        "https://ispip.clang.cn/cmcc.txt",
+        "https://ispip.clang.cn/cmcc_ipv6.txt",
+    ),
 }
 
+FALLBACK_SOURCES: Dict[str, str] = {
+    "ct": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/refs/heads/ip-lists/chinanet46.txt",
+    "cu": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/refs/heads/ip-lists/unicom46.txt",
+    "cmcc": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/refs/heads/ip-lists/cmcc46.txt",
+}
 
-def fetch_cidrs(url: str) -> List[str]:
-    req = urllib.request.Request(url, headers={"User-Agent": "Kuroshio-Geo/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        lines = resp.read().decode("utf-8", errors="ignore").splitlines()
-    return [ln.strip() for ln in lines if ln.strip() and "/" in ln and ":" not in ln]
+IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+
+
+def parse_cidrs(text: str) -> List[str]:
+    """Validate, canonicalize, and deduplicate IPv4/IPv6 CIDR lines."""
+    nets: Dict[str, IPNetwork] = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        token = line.split()[0]
+        if "/" not in token:
+            continue
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            continue
+        nets[str(net)] = net
+    ordered = sorted(nets.values(), key=lambda n: (n.version, int(n.network_address), n.prefixlen))
+    return [str(n) for n in ordered]
+
+
+def _dedupe_cidrs(cidrs: Iterable[str]) -> List[str]:
+    return parse_cidrs("\n".join(cidrs))
+
+
+def dedupe_cross_isp_map(isp_map: Dict[str, List[str]]) -> Tuple[Dict[str, List[str]], int]:
+    """Deduplicate per ISP and drop exact CIDRs shared by >= 2 ISPs into default pool."""
+    per_isp: Dict[str, List[str]] = {
+        isp: _dedupe_cidrs(isp_map.get(isp, []))
+        for isp in ("ct", "cu", "cmcc")
+    }
+    counts: Dict[str, int] = {}
+    for isp in ("ct", "cu", "cmcc"):
+        for cidr in per_isp[isp]:
+            counts[cidr] = counts.get(cidr, 0) + 1
+    overlaps = {cidr for cidr, cnt in counts.items() if cnt >= 2}
+    cleaned = {
+        isp: [cidr for cidr in per_isp[isp] if cidr not in overlaps]
+        for isp in ("ct", "cu", "cmcc")
+    }
+    return cleaned, len(overlaps)
+
+
+def fetch_url_text(url: str, timeout: int = 20) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Kuroshio-Geo/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def fetch_cidrs(url: str, timeout: int = 20) -> List[str]:
+    return parse_cidrs(fetch_url_text(url, timeout=timeout))
+
+
+def fetch_isp_cidrs(isp: str) -> List[str]:
+    """Fetch paired IPv4+IPv6 CIDRs from primary source, falling back to dual-stack mirror."""
+    collected: List[str] = []
+    primary_ok = True
+    for url in PRIMARY_SOURCES.get(isp, ()):
+        try:
+            part = fetch_cidrs(url)
+            if not part:
+                primary_ok = False
+            else:
+                collected.extend(part)
+        except Exception as exc:
+            primary_ok = False
+            print(f"WARN: primary geo source failed for {isp} ({url}): {exc}", file=sys.stderr)
+
+    if not primary_ok or not collected:
+        fb_url = FALLBACK_SOURCES.get(isp)
+        if fb_url:
+            try:
+                fb_part = fetch_cidrs(fb_url)
+                if fb_part:
+                    collected.extend(fb_part)
+            except Exception as exc:
+                print(f"WARN: fallback geo source failed for {isp} ({fb_url}): {exc}", file=sys.stderr)
+
+    return _dedupe_cidrs(collected)
 
 
 def build_conf(isp_map: Dict[str, List[str]]) -> str:
+    """Build dual-stack china-isp-geo.conf compatible with kuroshio-landing.conf."""
+    cleaned, _ = dedupe_cross_isp_map(isp_map)
     lines = [
-        "# Auto-generated by Kuroshio update-isp-geo.py",
+        "# Auto-generated by Kuroshio update-isp-geo.py (dual-stack IPv4+IPv6)",
         "map $ssl_client_verify $trusted_sub_client_ip {",
         '    "SUCCESS" $http_cf_connecting_ip;',
-        "    default   $remote_addr;",
+        '    default   "";',
         "}",
         "",
-        "geo $trusted_sub_client_ip $resolved_isp {",
-        "    default default;",
+        "geo $trusted_sub_client_ip $detected_isp {",
+        '    default "default";',
     ]
     for isp in ("ct", "cu", "cmcc"):
-        for cidr in isp_map.get(isp, []):
-            lines.append(f"    {cidr} {isp};")
-    lines.append("}")
+        for cidr in cleaned.get(isp, []):
+            lines.append(f'    {cidr} "{isp}";')
+    lines.extend([
+        "}",
+        "",
+        "map $arg_isp $explicit_isp {",
+        '    "ct"         "ct";',
+        '    "cmcc"       "cmcc";',
+        '    "cu"         "cu";',
+        '    "~^default$" "default";',
+        '    default      "";',
+        "}",
+        "",
+        'map "$explicit_isp:$detected_isp" $effective_sub_isp {',
+        '    "~^ct:"      "ct";',
+        '    "~^cmcc:"    "cmcc";',
+        '    "~^cu:"      "cu";',
+        '    "~^default:" "default";',
+        '    ":ct"        "ct";',
+        '    ":cmcc"      "cmcc";',
+        '    ":cu"        "cu";',
+        '    default      "default";',
+        "}",
+        "",
+        "map $effective_sub_isp $sub_isp_suffix {",
+        '    "ct"    "-ct";',
+        '    "cmcc"  "-cmcc";',
+        '    "cu"    "-cu";',
+        '    default "";',
+        "}",
+    ])
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
-    isp_map: Dict[str, List[str]] = {}
-    for isp, url in ISP_SOURCES.items():
-        try:
-            isp_map[isp] = fetch_cidrs(url)
-        except Exception:
-            isp_map[isp] = []
+def write_and_reload(isp_map: Dict[str, List[str]], snippet_path: Path = SNIPPET_PATH) -> int:
+    cleaned, overlap_count = dedupe_cross_isp_map(isp_map)
+    total_cidrs = sum(len(v) for v in cleaned.values())
+    if total_cidrs < MIN_TOTAL_CIDRS:
+        print(
+            f"ERROR: total CIDR count {total_cidrs} < {MIN_TOTAL_CIDRS} (overlap_default={overlap_count}), refusing to overwrite {snippet_path}",
+            file=sys.stderr,
+        )
+        return 1
 
-    content = build_conf(isp_map)
-    SNIPPET_PATH.parent.mkdir(parents=True, exist_ok=True)
-    backup = SNIPPET_PATH.read_text(encoding="utf-8") if SNIPPET_PATH.is_file() else None
-    tmp = SNIPPET_PATH.with_suffix(".conf.tmp")
+    content = build_conf(cleaned)
+    snippet_path.parent.mkdir(parents=True, exist_ok=True)
+    backup = snippet_path.read_text(encoding="utf-8") if snippet_path.is_file() else None
+    tmp = snippet_path.with_suffix(".conf.tmp")
     tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, SNIPPET_PATH)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, snippet_path)
+    os.chmod(snippet_path, 0o644)
 
     chk = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
     if chk.returncode != 0:
         if backup is not None:
-            SNIPPET_PATH.write_text(backup, encoding="utf-8")
+            restore_tmp = snippet_path.with_suffix(".conf.bak.tmp")
+            restore_tmp.write_text(backup, encoding="utf-8")
+            os.chmod(restore_tmp, 0o644)
+            os.replace(restore_tmp, snippet_path)
+        elif snippet_path.exists():
+            snippet_path.unlink()
         print(f"ERROR: nginx -t failed: {chk.stderr}", file=sys.stderr)
         return 1
+
     subprocess.run(["systemctl", "reload", "nginx"], check=False)
+    print(
+        f"update-isp-geo: wrote {total_cidrs} CIDRs "
+        f"(ct={len(cleaned['ct'])}, cu={len(cleaned['cu'])}, cmcc={len(cleaned['cmcc'])}, "
+        f"overlap_default={overlap_count})"
+    )
     return 0
+
+
+def main() -> int:
+    isp_map: Dict[str, List[str]] = {isp: fetch_isp_cidrs(isp) for isp in ("ct", "cu", "cmcc")}
+    return write_and_reload(isp_map, SNIPPET_PATH)
 
 
 if __name__ == "__main__":

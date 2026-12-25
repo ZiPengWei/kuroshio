@@ -430,6 +430,59 @@ struct InnerState {
     scutil_last_at: Option<Instant>,
 }
 
+const AI_FAILURE_LOG_COOLDOWN: Duration = Duration::from_secs(10);
+const NON_AI_FAILURE_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+
+struct FailureLogState {
+    ai_last_logged: HashMap<String, Instant>,
+    non_ai_window_start: Instant,
+    non_ai_total: u64,
+    non_ai_by_key: HashMap<(String, String), u64>,
+}
+
+impl Default for FailureLogState {
+    fn default() -> Self {
+        Self {
+            ai_last_logged: HashMap::new(),
+            non_ai_window_start: Instant::now(),
+            non_ai_total: 0,
+            non_ai_by_key: HashMap::new(),
+        }
+    }
+}
+
+fn sanitize_failure_host(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(trimmed)
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let clean: String = host_only
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        .take(120)
+        .collect();
+    if clean.is_empty() {
+        "unknown".to_string()
+    } else {
+        clean.to_ascii_lowercase()
+    }
+}
+
 pub struct UpstreamManager {
     listen_host: String,
     listen_port: u16,
@@ -443,6 +496,7 @@ pub struct UpstreamManager {
     probe_running: AtomicBool,
     rules_refresh_running: AtomicBool,
     stats: ProxyStats,
+    failure_log: Mutex<FailureLogState>,
     started_at: Instant,
     sub_rules: Mutex<SubscriptionRuleSnapshot>,
     insecure_tls: Arc<rustls::ClientConfig>,
@@ -487,9 +541,68 @@ impl UpstreamManager {
             probe_running: AtomicBool::new(false),
             rules_refresh_running: AtomicBool::new(false),
             stats: ProxyStats::default(),
+            failure_log: Mutex::new(FailureLogState::default()),
             started_at: Instant::now(),
             sub_rules: Mutex::new(SubscriptionRuleSnapshot::default()),
             insecure_tls: build_insecure_tls_config(),
+        }
+    }
+
+    fn record_failure(&self, stage: &str, host: &str, is_ai: bool) {
+        let safe_host = sanitize_failure_host(host);
+        let now = Instant::now();
+        let mut emit_warn: Option<String> = None;
+        let mut emit_summary: Option<String> = None;
+
+        {
+            let mut st = self.failure_log.lock();
+            if is_ai {
+                if st.ai_last_logged.len() > 128 {
+                    st.ai_last_logged
+                        .retain(|_, ts| now.duration_since(*ts) < NON_AI_FAILURE_SUMMARY_INTERVAL);
+                }
+                let allow = st
+                    .ai_last_logged
+                    .get(&safe_host)
+                    .map(|ts| now.duration_since(*ts) >= AI_FAILURE_LOG_COOLDOWN)
+                    .unwrap_or(true);
+                if allow {
+                    st.ai_last_logged.insert(safe_host.clone(), now);
+                    emit_warn = Some(format!(
+                        "AI connection failed: stage={} host={}",
+                        stage, safe_host
+                    ));
+                }
+            } else {
+                st.non_ai_total += 1;
+                *st.non_ai_by_key
+                    .entry((stage.to_string(), safe_host))
+                    .or_insert(0) += 1;
+                if now.duration_since(st.non_ai_window_start) >= NON_AI_FAILURE_SUMMARY_INTERVAL {
+                    let total = st.non_ai_total;
+                    let mut top: Vec<((String, String), u64)> = st.non_ai_by_key.drain().collect();
+                    st.non_ai_total = 0;
+                    st.non_ai_window_start = now;
+                    top.sort_by(|a, b| b.1.cmp(&a.1));
+                    let detail = top
+                        .into_iter()
+                        .take(6)
+                        .map(|((sg, h), cnt)| format!("{} {} x{}", sg, h, cnt))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    emit_summary = Some(format!(
+                        "Connection failure summary (last 60s, total={}): {}",
+                        total, detail
+                    ));
+                }
+            }
+        }
+
+        if let Some(msg) = emit_warn {
+            self.log.warn("smart_proxy", msg);
+        }
+        if let Some(msg) = emit_summary {
+            self.log.info("smart_proxy", msg);
         }
     }
 
@@ -592,10 +705,14 @@ impl UpstreamManager {
         });
     }
 
-    fn is_hedged_ai_host(self: &Arc<Self>, host: &str) -> bool {
-        self.maybe_spawn_rules_refresh();
+    fn is_ai_host_cached(&self, host: &str) -> bool {
         let snap = self.sub_rules.lock();
         snap.mode != "direct" && snap.evaluate_host(host) == RuleTarget::AiGroup
+    }
+
+    fn is_hedged_ai_host(self: &Arc<Self>, host: &str) -> bool {
+        self.maybe_spawn_rules_refresh();
+        self.is_ai_host_cached(host)
     }
 
     fn can_use_hedge_for(self: &Arc<Self>, host: &str, up: &(String, u16)) -> bool {
@@ -1431,8 +1548,66 @@ async fn handle_http(
                 send_json_response(&mut c_w, 200, "OK", &res).await;
                 return;
             }
+            ("GET", "/__kuroshio_gateway/update/status") => {
+                let res = state.updater.status_json();
+                send_json_response(&mut c_w, 200, "OK", &res).await;
+                return;
+            }
+            ("POST", "/__kuroshio_gateway/action/check-update") => {
+                let upd = crate::updater::check_for_updates(Arc::clone(&state), true).await;
+                let ok = upd.state != "failed";
+                let msg = if !upd.message.is_empty() {
+                    upd.message.clone()
+                } else if ok {
+                    "已完成版本检查".to_string()
+                } else {
+                    upd.error.clone()
+                };
+                send_json_response(
+                    &mut c_w,
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": ok,
+                        "message": msg,
+                        "update": upd,
+                    }),
+                )
+                .await;
+                return;
+            }
+            ("POST", "/__kuroshio_gateway/action/install-update") => {
+                let started = crate::updater::start_install_update_async(Arc::clone(&state));
+                if started {
+                    send_json_response(
+                        &mut c_w,
+                        202,
+                        "Accepted",
+                        &json!({
+                            "ok": true,
+                            "started": true,
+                            "message": "已开始后台下载并校验更新…",
+                        }),
+                    )
+                    .await;
+                } else {
+                    send_json_response(
+                        &mut c_w,
+                        409,
+                        "Conflict",
+                        &json!({
+                            "ok": false,
+                            "started": false,
+                            "message": "更新任务正在进行中",
+                        }),
+                    )
+                    .await;
+                }
+                return;
+            }
             ("GET", "/__kuroshio_gateway/rules/learned-bulk.yaml") => {
-                let yaml = state.guard.render_learned_bulk_yaml();
+                let extra_skip = state.learner.known_domains_snapshot();
+                let yaml = state.guard.render_learned_bulk_yaml(&extra_skip);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
                     yaml.len(),
@@ -1629,6 +1804,7 @@ async fn handle_tunnel(
         };
         let Ok(Ok(d_stream)) = d_res else {
             mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+            mgr.record_failure("bypass_connect", &host, mgr.is_hedged_ai_host(&host));
             return;
         };
         let Some(init_buf) = init_opt else { return };
@@ -1636,6 +1812,7 @@ async fn handle_tunnel(
         let (d_r, mut d_w) = d_stream.into_split();
         if !init_buf.is_empty() && d_w.write_all(&init_buf).await.is_err() {
             mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+            mgr.record_failure("bypass_write", &host, mgr.is_hedged_ai_host(&host));
             return;
         }
         mgr.stats.direct_bypass.fetch_add(1, Ordering::Relaxed);
@@ -1874,6 +2051,7 @@ async fn handle_tunnel(
             }
         }
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+        mgr.record_failure("upstream_tunnel", &host, is_ai_host);
         return;
     }
 
@@ -1884,12 +2062,14 @@ async fn handle_tunnel(
     .await
     else {
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+        mgr.record_failure("direct_fallback_connect", &host, is_ai_host);
         return;
     };
     tune_tcp_stream(&d_stream);
     let (mut d_r, mut d_w) = d_stream.into_split();
     if !initial_buf.is_empty() && d_w.write_all(&initial_buf).await.is_err() {
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+        mgr.record_failure("direct_fallback_write", &host, is_ai_host);
         return;
     }
     if upstream_failed && !initial_buf.is_empty() {
@@ -1902,6 +2082,7 @@ async fn handle_tunnel(
             }
             _ => {
                 mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+                mgr.record_failure("direct_fallback_read", &host, is_ai_host);
                 return;
             }
         }
@@ -2147,6 +2328,7 @@ async fn handle_plain_http(
             }
         }
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+        mgr.record_failure("plain_upstream", &host, is_ai_host);
         let msg = if is_ai_host {
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 31\r\nConnection: close\r\n\r\nUpstream proxy failed (AI host)".as_slice()
         } else {
@@ -2194,6 +2376,12 @@ async fn send_plain_direct(
     .await
     else {
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+        let stage = if is_bypass {
+            "plain_bypass_connect"
+        } else {
+            "plain_direct_connect"
+        };
+        mgr.record_failure(stage, host, mgr.is_ai_host_cached(host));
         let _ = c_w
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 23\r\nConnection: close\r\n\r\nProxy and direct failed")
             .await;
@@ -2203,6 +2391,12 @@ async fn send_plain_direct(
     let (mut d_r, mut d_w) = d_stream.into_split();
     if d_w.write_all(direct_head).await.is_err() || d_w.write_all(body).await.is_err() {
         mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+        let stage = if is_bypass {
+            "plain_bypass_write"
+        } else {
+            "plain_direct_write"
+        };
+        mgr.record_failure(stage, host, mgr.is_ai_host_cached(host));
         return false;
     }
     if !can_buffer {
@@ -2229,6 +2423,12 @@ async fn send_plain_direct(
         }
         _ => {
             mgr.stats.failed.fetch_add(1, Ordering::Relaxed);
+            let stage = if is_bypass {
+                "plain_bypass_read"
+            } else {
+                "plain_direct_read"
+            };
+            mgr.record_failure(stage, host, mgr.is_ai_host_cached(host));
             let _ = c_w
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 23\r\nConnection: close\r\n\r\nProxy and direct failed")
                 .await;
@@ -2327,5 +2527,44 @@ mod tests {
         );
         assert_eq!(direct_snap.evaluate_host("api.openai.com"), RuleTarget::DirectOrReject);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_failure_rate_limits_ai_and_summarizes_non_ai_without_paths() {
+        let log = Arc::new(LogHub::new(None));
+        let cfg = RuntimeConfig {
+            client: crate::ClientConfigFile::default(),
+            host: "127.0.0.1".to_string(),
+            smart_port: 7898,
+            accel_port: 7899,
+            hedge_addr: None,
+            hedge_delay_sec: 1.0,
+            fixed_upstream: None,
+            parent_pid: None,
+            auto_gzip: true,
+            flush_once: false,
+            no_log_file: true,
+            no_gui_env: true,
+        };
+        let mgr = UpstreamManager::new(&cfg, log.clone());
+
+        mgr.record_failure("upstream_tunnel", "API.Anthropic.com:443/v1/messages?token=secret", true);
+        mgr.record_failure("upstream_tunnel", "api.anthropic.com", true);
+        let entries = log.recent(10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, "WARN");
+        assert!(entries[0].message.contains("api.anthropic.com"));
+        assert!(!entries[0].message.contains("secret"));
+        assert!(!entries[0].message.contains("/v1/messages"));
+
+        mgr.failure_log.lock().non_ai_window_start =
+            Instant::now() - Duration::from_secs(61);
+        mgr.record_failure("bypass_connect", "cdn.example.net:443/file?key=abc", false);
+        let entries = log.recent(10);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].level, "INFO");
+        assert!(entries[1].message.contains("Connection failure summary (last 60s, total=1):"));
+        assert!(entries[1].message.contains("bypass_connect cdn.example.net x1"));
+        assert!(!entries[1].message.contains("abc"));
     }
 }

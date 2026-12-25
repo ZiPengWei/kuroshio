@@ -239,6 +239,7 @@ def _toml_val(v: Any) -> str:
 
 def render_cluster_toml(cfg: Dict[str, Any]) -> str:
     """Serialize a cluster config dict into a clean, well-commented cluster.toml."""
+    relays = cfg.get("relays") or []
     lines: List[str] = [
         "# =============================================================================",
         "# Kuroshio (黑潮) 声明式集群配置文件",
@@ -247,6 +248,10 @@ def render_cluster_toml(cfg: Dict[str, Any]) -> str:
         "# =============================================================================",
         "",
     ]
+    if not relays:
+        lines.append("# --- 12. 阶梯中转专线池（留空即为纯单机落地模式，须置于首个 [table] 之前） ---")
+        lines.append("relays = []")
+        lines.append("")
     section_notes: List[Tuple[str, str]] = [
         ("project", "1. 品牌与全局基础配置"),
         ("domains", "2. 域名规划（仅需填一个主域名，子域名均支持默认或自定义）"),
@@ -270,13 +275,8 @@ def render_cluster_toml(cfg: Dict[str, Any]) -> str:
             lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
         lines.append("")
 
-    relays = cfg.get("relays") or []
-    lines.append("# --- 12. 阶梯中转专线池（0..N 台；留空即为纯单机落地模式） ---")
-    if not relays:
-        lines.append("# 当前为纯单机模式（0 台中转）。如需增加中转节点，取消下方注释或参考 examples/multi-relay-pool.toml")
-        lines.append("relays = []")
-        lines.append("")
-    else:
+    if relays:
+        lines.append("# --- 12. 阶梯中转专线池（0..N 台；留空即为纯单机落地模式） ---")
         for idx, relay in enumerate(relays, 1):
             lines.append(f"# 中转节点 #{idx} (优先级 priority={relay.get('priority', idx)})")
             lines.append("[[relays]]")

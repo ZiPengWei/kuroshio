@@ -54,6 +54,9 @@ jobs:
       - name: Check build-app.sh syntax
         run: bash -n client/macos-app/build-app.sh
 
+      - name: Rust unit tests (kuroshio-gatewayd)
+        run: cargo test --manifest-path client/macos-app/gateway-rs/Cargo.toml --verbose
+
       - name: Build, codesign & package Kuroshio Gateway.app
         run: |
           chmod +x client/macos-app/build-app.sh
@@ -121,8 +124,37 @@ jobs:
             dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip
             dist/macos-app/Kuroshio-Gateway-macOS-arm64.zip.sha256
 
+  build-server-bundle:
+    needs: [verify, verify-macos-app]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package kuroshio-server-bundle.tar.gz
+        run: |
+          rm -rf bundle-stage kuroshio-server-bundle.tar.gz kuroshio-server-bundle.tar.gz.sha256
+          mkdir -p bundle-stage/server bundle-stage/console-rs
+          printf '%s\n' "${GITHUB_REF_NAME#v}" > bundle-stage/VERSION
+          cp -R server/landing bundle-stage/server/landing
+          cp -R server/relay bundle-stage/server/relay
+          cp console-rs/index.html bundle-stage/console-rs/index.html
+          cp -R kuroshio_lib bundle-stage/kuroshio_lib
+          find bundle-stage \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' -o -name '.DS_Store' \) -exec rm -rf {} +
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf kuroshio-server-bundle.tar.gz -C bundle-stage .
+          tar -tzf kuroshio-server-bundle.tar.gz | sort
+          sha256sum kuroshio-server-bundle.tar.gz > kuroshio-server-bundle.tar.gz.sha256
+
+      - name: Upload server bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-bundle
+          path: |
+            kuroshio-server-bundle.tar.gz
+            kuroshio-server-bundle.tar.gz.sha256
+
   publish-release:
-    needs: [build-musl, build-macos-app]
+    needs: [build-musl, build-macos-app, build-server-bundle]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

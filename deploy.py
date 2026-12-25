@@ -8,26 +8,32 @@ Commands:
   ./deploy.py render    Render all Landing, Relay, Console, Clash & Client artifacts locally
   ./deploy.py apply     Idempotently deploy to Landing + 0..N Relay VPSs over SSH
   ./deploy.py doctor    Run single-screen cluster-wide health check across all nodes
+  ./deploy.py update    Check or apply landing VPS self-update over SSH
   ./deploy.py backup    Stream AES-256-CBC (PBKDF2 600k) zero-plaintext encrypted backups
 """
 
 import argparse
 import hashlib
+import io
 import json
 import os
+import re
 import shlex
+import stat
 import subprocess
 import sys
+import tarfile
+import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from kuroshio_lib import __version__
 from kuroshio_lib.geo import apply_detected_geo_to_config, detect_cluster_geo
-from kuroshio_lib.renderer import render_all
+from kuroshio_lib.renderer import render_all, render_landing_nginx_conf
 from kuroshio_lib.schema import make_default_config, normalize_and_validate
 from kuroshio_lib.toml_compat import load_config_file, render_cluster_toml
 
@@ -60,6 +66,112 @@ def _scp_file(node: Dict[str, Any], local_path: Path, remote_path: str) -> None:
         args.extend(["-i", os.path.expanduser(key)])
     args.extend([str(local_path), f"{node.get('ssh_user', 'root')}@{node['ssh_host']}:{remote_path}"])
     subprocess.run(args, check=True)
+
+
+def parse_nginx_version(text: str) -> Optional[Tuple[int, int, int]]:
+    m = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", text or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_modern_nginx_http2(text: str) -> bool:
+    ver = parse_nginx_version(text)
+    return ver is not None and ver >= (1, 25, 1)
+
+
+def parse_systemd_version(text: str) -> Optional[int]:
+    m = re.search(r"\bsystemd\s+(\d+)\b", text or "")
+    return int(m.group(1)) if m else None
+
+
+def strip_log_filter_patterns(content: str) -> str:
+    kept = [ln for ln in content.splitlines() if not ln.strip().startswith("LogFilterPatterns=")]
+    return "\n".join(kept) + "\n"
+
+
+def _build_tar_bundle_bytes(
+    files: List[Tuple[Path, str]],
+    text_overrides: Optional[Dict[str, str]] = None,
+) -> bytes:
+    overrides: Dict[str, str] = {}
+    if text_overrides:
+        for k, v in text_overrides.items():
+            overrides[k.lstrip("/")] = v
+
+    now_ts = int(time.time())
+    mode_by_arc: Dict[str, int] = {}
+    buf = io.BytesIO()
+    seen_arcs = set()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        for local_path, remote_path in files:
+            arcname = remote_path.lstrip("/")
+            if not arcname or ".." in Path(arcname).parts:
+                raise ValueError(f"非法远端路径: {remote_path!r}")
+            st = local_path.stat()
+            raw_mode = stat.S_IMODE(st.st_mode)
+            if arcname == "etc/sing-box/config.json":
+                mode = 0o600
+            elif arcname.endswith((".py", ".sh")):
+                mode = 0o755
+            else:
+                mode = raw_mode or 0o644
+            mode_by_arc[arcname] = mode
+            if arcname in overrides:
+                data = overrides[arcname].encode("utf-8")
+            else:
+                data = local_path.read_bytes()
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(data)
+            ti.mode = mode
+            ti.mtime = int(st.st_mtime)
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            tf.addfile(ti, io.BytesIO(data))
+            seen_arcs.add(arcname)
+
+        for arcname, text in overrides.items():
+            if arcname in seen_arcs:
+                continue
+            if not arcname or ".." in Path(arcname).parts:
+                raise ValueError(f"非法远端覆写路径: {arcname!r}")
+            data = text.encode("utf-8")
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(data)
+            ti.mode = 0o600 if arcname == "etc/sing-box/config.json" else mode_by_arc.get(arcname, 0o644)
+            ti.mtime = now_ts
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _push_tar_bundle(
+    node: Dict[str, Any],
+    files: List[Tuple[Path, str]],
+    text_overrides: Optional[Dict[str, str]] = None,
+) -> None:
+    if not files and not text_overrides:
+        return
+    payload = _build_tar_bundle_bytes(files, text_overrides=text_overrides)
+    subprocess.run(
+        _ssh_base_args(node) + ["tar --no-same-owner -xzf - -C /"],
+        input=payload,
+        check=True,
+    )
+
+
+def build_remote_backup_cmd(paths: List[str]) -> str:
+    joined = " ".join(paths)
+    return (
+        f'cd / && EXISTING=(); for p in {joined}; do [ -e "$p" ] && EXISTING+=("$p"); done; '
+        'if [ "${#EXISTING[@]}" -eq 0 ]; then exit 1; fi; '
+        'tar -C / --warning=no-file-changed -czf - "${EXISTING[@]}"'
+    )
 
 
 def _cf_api_request(cf: Dict[str, Any], method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -235,6 +347,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             f"FEISHU_SECRET={ntf.get('feishu_secret', '')}",
             f"WEBHOOK_URL={ntf.get('webhook_url', '')}",
         ]) + "\n",
+        "render_cfg": json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
     }
     token_script = (
         "umask 077 && mkdir -p /var/lib/kuroshio && "
@@ -242,8 +355,9 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "open(\"/var/lib/kuroshio/probe-token\",\"w\").write(d[\"probe\"]+\"\\n\"); "
         "open(\"/var/lib/kuroshio/ai-learner-token\",\"w\").write(d[\"learner\"]+\"\\n\"); "
         "open(\"/var/lib/kuroshio/cf-dns.env\",\"w\").write(d[\"cf_env\"]); "
+        "open(\"/var/lib/kuroshio/render-config.json\",\"w\").write(d[\"render_cfg\"]); "
         "(not os.path.exists(\"/var/lib/kuroshio/notify.env\") and open(\"/var/lib/kuroshio/notify.env\",\"w\").write(d[\"notify_env\"]))' && "
-        "chmod 0600 /var/lib/kuroshio/probe-token /var/lib/kuroshio/ai-learner-token /var/lib/kuroshio/cf-dns.env /var/lib/kuroshio/notify.env"
+        "chmod 0600 /var/lib/kuroshio/probe-token /var/lib/kuroshio/ai-learner-token /var/lib/kuroshio/cf-dns.env /var/lib/kuroshio/render-config.json /var/lib/kuroshio/notify.env"
     )
     subprocess.run(
         _ssh_base_args(node) + [token_script],
@@ -252,7 +366,45 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         check=True,
     )
 
-    # Push rendered configs
+    # Probe remote Nginx & systemd versions for feature compatibility
+    probe_res = subprocess.run(
+        _ssh_base_args(node) + [
+            "echo \"__NGX__=$(nginx -v 2>&1 || true)\"; "
+            "echo \"__SYS__=$(systemctl --version 2>/dev/null | head -n 1 || true)\"; "
+            "echo \"__GEO__=$(test -f /etc/nginx/snippets/china-isp-geo.conf && echo yes || echo no)\"; "
+            "echo \"__ARCH__=$(uname -m 2>/dev/null || echo x86_64)\""
+        ],
+        capture_output=True,
+        text=True,
+    )
+    ngx_ver_txt = ""
+    sys_ver_txt = ""
+    has_geo = False
+    raw_arch = "x86_64"
+    if probe_res.returncode == 0:
+        for ln in probe_res.stdout.splitlines():
+            if ln.startswith("__NGX__="):
+                ngx_ver_txt = ln[len("__NGX__="):]
+            elif ln.startswith("__SYS__="):
+                sys_ver_txt = ln[len("__SYS__="):]
+            elif ln.startswith("__GEO__="):
+                has_geo = ln[len("__GEO__="):].strip() == "yes"
+            elif ln.startswith("__ARCH__="):
+                raw_arch = ln[len("__ARCH__="):].strip().lower() or "x86_64"
+
+    modern_h2 = is_modern_nginx_http2(ngx_ver_txt)
+    sys_ver = parse_systemd_version(sys_ver_txt)
+    text_overrides: Dict[str, str] = {}
+    if modern_h2:
+        text_overrides["etc/nginx/conf.d/kuroshio-landing.conf"] = render_landing_nginx_conf(cfg, modern_http2=True)
+    singbox_oom_fp = lroot / "etc/systemd/system/sing-box.service.d/oom.conf"
+    if singbox_oom_fp.exists() and (sys_ver is None or sys_ver < 253):
+        text_overrides["etc/systemd/system/sing-box.service.d/oom.conf"] = strip_log_filter_patterns(
+            singbox_oom_fp.read_text(encoding="utf-8")
+        )
+
+    # Bundle rendered configs, agents, and console frontend into a single atomic tar pipe
+    bundle_files: List[Tuple[Path, str]] = []
     for rel in [
         "etc/kuroshio/cluster-runtime.json",
         "etc/kuroshio/console-config.json",
@@ -263,24 +415,26 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "etc/sysctl.d/99-kuroshio-turbo.conf",
         "etc/sysctl.d/99-kuroshio-hardening.conf",
         "etc/systemd/system/kuroshio-console.service",
+        "etc/systemd/system/kuroshio-self-update.service",
+        "etc/systemd/system/kuroshio-self-update.path",
+        "etc/systemd/system/vps-alert@.service",
         "etc/systemd/system/ssh.service.d/oom.conf",
+        "etc/systemd/system/sing-box.service.d/oom.conf",
+        "etc/systemd/system/unbound.service.d/oom.conf",
+        "etc/systemd/system/nginx.service.d/oom.conf",
+        "etc/systemd/system/fail2ban.service.d/oom.conf",
         "etc/systemd/system/nftables.service.d/override.conf",
         "etc/systemd/system/update-cf-sub.service",
         "etc/systemd/system/update-cf-sub.timer",
     ]:
         fp = lroot / rel
         if fp.exists():
-            _scp_file(node, fp, f"/{rel}")
+            bundle_files.append((fp, f"/{rel}"))
 
     # Only upload fallback china-isp-geo.conf when missing on remote (preserves full CIDR tables)
     geo_fp = lroot / "etc/nginx/snippets/china-isp-geo.conf"
-    if geo_fp.exists():
-        has_geo = subprocess.run(
-            _ssh_base_args(node) + ["test -f /etc/nginx/snippets/china-isp-geo.conf"],
-            check=False,
-        ).returncode == 0
-        if not has_geo:
-            _scp_file(node, geo_fp, "/etc/nginx/snippets/china-isp-geo.conf")
+    if geo_fp.exists() and not has_geo:
+        bundle_files.append((geo_fp, "/etc/nginx/snippets/china-isp-geo.conf"))
 
     for optional in [
         "etc/unbound/unbound.conf.d/99-kuroshio.conf",
@@ -288,20 +442,23 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "etc/systemd/system/relay-watchdog.timer",
         "etc/systemd/system/anti-cn-guard.service",
         "etc/systemd/system/anti-cn-guard.timer",
+        "etc/systemd/system/ai-egress-warmer.service",
+        "etc/systemd/system/ai-egress-warmer.timer",
     ]:
         fp = lroot / optional
         if fp.exists():
-            _scp_file(node, fp, f"/{optional}")
+            bundle_files.append((fp, f"/{optional}"))
 
-    # Push landing Python agents
+    # Landing Python/shell agents
     for script in sorted((REPO_ROOT / "server/landing").iterdir()):
         if script.is_file():
-            _scp_file(node, script, f"/usr/local/bin/{script.name}")
+            bundle_files.append((script, f"/usr/local/bin/{script.name}"))
 
-    # Push console frontend + prebuilt binary if present (supports x86_64 & aarch64)
-    _scp_file(node, REPO_ROOT / "console-rs/index.html", "/usr/local/share/kuroshio-console/index.html")
-    arch_res = subprocess.run(_ssh_base_args(node) + ["uname -m"], capture_output=True, text=True)
-    raw_arch = arch_res.stdout.strip().lower() if arch_res.returncode == 0 else "x86_64"
+    # Console frontend
+    bundle_files.append((REPO_ROOT / "console-rs/index.html", "/usr/local/share/kuroshio-console/index.html"))
+    _push_tar_bundle(node, bundle_files, text_overrides=text_overrides)
+
+    # Push prebuilt binary via .new -> chmod -> mv -f to prevent ETXTBSY (supports x86_64 & aarch64)
     arch = "aarch64" if raw_arch in ("aarch64", "arm64") else "x86_64"
     candidates = [
         REPO_ROOT / f"console-rs/target/{arch}-unknown-linux-musl/release/kuroshio-console",
@@ -322,6 +479,17 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
     subprocess.run(
         _ssh_base_args(node) + [
             "chmod 0755 /usr/local/bin/*.py /usr/local/bin/reload-certs.sh 2>/dev/null || true; "
+            "if [ -f /etc/sing-box/config.json ]; then "
+            "  if getent group sing-box >/dev/null 2>&1; then "
+            "    chown root:sing-box /etc/sing-box/config.json && chmod 0640 /etc/sing-box/config.json; "
+            "  else "
+            "    chmod 0600 /etc/sing-box/config.json; "
+            "  fi; "
+            "fi; "
+            "for d in sing-box unbound nginx fail2ban; do "
+            "  test -f /etc/systemd/system/${d}.service.d/override.conf && "
+            "  echo \"[提示] 检测到旧 ${d}.service.d/override.conf，请核查是否与 oom.conf 冲突\" || true; "
+            "done; "
             f"mkdir -p /var/www/kuroshio-site/sub/{shlex.quote(sub_tok)}; "
             "test -f /var/www/kuroshio-site/index.html || printf '<!doctype html><title>OK</title>\\n' > /var/www/kuroshio-site/index.html; "
             "test -f /var/www/kuroshio-site/robots.txt || printf 'User-agent: *\\nDisallow: /\\n' > /var/www/kuroshio-site/robots.txt; "
@@ -334,10 +502,12 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             "(systemctl list-unit-files unbound.service --no-legend 2>/dev/null | grep -q . && systemctl restart unbound || true) && "
             "(systemctl list-unit-files sing-box.service --no-legend 2>/dev/null | grep -q . && systemctl restart sing-box || true) && "
             "(systemctl list-unit-files nginx.service --no-legend 2>/dev/null | grep -q . && systemctl reload-or-restart nginx || true) && "
-            "(systemctl is-active --quiet fail2ban && systemctl reload fail2ban || true) && "
+            "(systemctl is-active --quiet fail2ban && systemctl restart fail2ban || true) && "
             "systemctl enable --now update-cf-sub.timer && "
+            "(test -f /etc/systemd/system/kuroshio-self-update.path && systemctl enable --now kuroshio-self-update.path || true) && "
             "(test -f /etc/systemd/system/relay-watchdog.timer && systemctl enable --now relay-watchdog.timer || true) && "
             "(test -f /etc/systemd/system/anti-cn-guard.timer && systemctl enable --now anti-cn-guard.timer || true) && "
+            "(test -f /etc/systemd/system/ai-egress-warmer.timer && systemctl enable --now ai-egress-warmer.timer || true) && "
             "(test -x /usr/local/bin/kuroshio-console && systemctl enable kuroshio-console.service && systemctl restart kuroshio-console.service || true) && "
             f"(test -f /var/www/kuroshio-site/sub/{shlex.quote(sub_tok)}/clash.yaml || /usr/bin/python3 /usr/local/bin/update-cf-sub.py || true)"
         ],
@@ -389,6 +559,7 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
                 subprocess.run(_ssh_base_args(relay) + ["umask 077 && cat > /etc/sing-box/cert/landing-privkey.pem && chmod 0640 /etc/sing-box/cert/landing-privkey.pem"], input=pk, check=True)
                 print(f"  [CERT] 已将落地机 TLS 证书同步至 {rid}:/etc/sing-box/cert/landing-*.pem")
 
+    bundle_files: List[Tuple[Path, str]] = []
     for rel in [
         "etc/kuroshio-relay/realm.json",
         "etc/sing-box/config.json",
@@ -402,8 +573,9 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
     ]:
         fp = rroot / rel
         if fp.exists():
-            _scp_file(relay, fp, f"/{rel}")
-    _scp_file(relay, REPO_ROOT / "server/relay/kuroshio-relay-probe.py", "/usr/local/bin/kuroshio-relay-probe.py")
+            bundle_files.append((fp, f"/{rel}"))
+    bundle_files.append((REPO_ROOT / "server/relay/kuroshio-relay-probe.py", "/usr/local/bin/kuroshio-relay-probe.py"))
+    _push_tar_bundle(relay, bundle_files)
     is_nat_bridge = relay.get("network_mode") == "ipv4_nat_bridge"
     if is_nat_bridge:
         svc_cmd = (
@@ -528,6 +700,70 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(args: argparse.Namespace) -> int:
+    cfg = normalize_and_validate(load_config_file(Path(args.config)))
+    node = cfg["landing"]
+    ver = (args.version or "").strip()
+    if ver and not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?", ver):
+        print(f"ERROR: 目标版本号格式非法: {ver!r}（示例: v1.3.8）", file=sys.stderr)
+        return 1
+
+    parts = ["python3", "/usr/local/bin/kuroshio-self-update.py"]
+    if args.apply:
+        parts.append("--apply")
+        if ver:
+            parts.extend(["--version", ver])
+        if args.force:
+            parts.append("--force")
+    else:
+        parts.append("--check")
+    parts.append("--json")
+    remote_cmd = " ".join(shlex.quote(p) for p in parts)
+
+    action_label = "在线自更新" if args.apply else "检查更新"
+    print(f"=== 落地节点{action_label}: {node['label']} ({node['ssh_host']}) ===")
+    res = subprocess.run(_ssh_base_args(node) + [remote_cmd], capture_output=True, text=True)
+    raw_out = (res.stdout or "").strip()
+    payload: Optional[Dict[str, Any]] = None
+    if raw_out:
+        try:
+            payload = json.loads(raw_out.splitlines()[-1])
+        except json.JSONDecodeError:
+            payload = None
+
+    if payload is None:
+        print(f"  ERROR: 远端执行异常 (rc={res.returncode})")
+        if res.stderr.strip():
+            print(f"  stderr: {res.stderr.strip()}")
+        if raw_out:
+            print(f"  stdout: {raw_out}")
+        return 1
+
+    st = payload.get("state", "-")
+    cur = payload.get("current_version", "-")
+    lat = payload.get("latest_version", "-")
+    msg = payload.get("message", "")
+    print(f"  状态     : {st}")
+    print(f"  当前版本 : {cur}")
+    if lat and lat != "-":
+        print(f"  最新版本 : {lat}")
+    if payload.get("published_at"):
+        print(f"  发布时间 : {payload['published_at']}")
+    if "has_server_bundle" in payload:
+        print(f"  脚本包   : {'包含' if payload.get('has_server_bundle') else '未包含（仅二进制）'}")
+    if msg:
+        print(f"  详情     : {msg}")
+    if payload.get("error"):
+        print(f"  错误原因 : {payload['error']}", file=sys.stderr)
+    if payload.get("notes_preview") and not args.apply:
+        print("  更新说明 :")
+        for ln in str(payload["notes_preview"]).splitlines()[:20]:
+            print(f"    {ln}")
+    if not args.apply and payload.get("has_update"):
+        print(f"\n  可执行升级: ./deploy.py update -c {args.config} --apply")
+    return 0 if res.returncode == 0 else 1
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     cfg = normalize_and_validate(load_config_file(Path(args.config)))
     backup_dir = Path(args.output_dir)
@@ -559,13 +795,35 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print(f"✅ 已解密解压至 {out_t} (权限 0700)")
         return 0
 
-    targets = [("landing", cfg["landing"], "etc/kuroshio etc/sing-box etc/nginx etc/nftables.conf var/lib/kuroshio")]
+    landing_backup_paths = [
+        "etc/kuroshio",
+        "etc/sing-box",
+        "etc/nginx",
+        "etc/nftables.conf",
+        "etc/unbound/unbound.conf.d",
+        "etc/sysctl.d",
+        "etc/logrotate.d/kuroshio",
+        "etc/systemd/system/vps-alert@.service",
+        "etc/systemd/system/ai-egress-warmer.service",
+        "etc/systemd/system/ai-egress-warmer.timer",
+        "usr/local/bin/update-isp-geo.py",
+        "etc/systemd/system/*-fq.service",
+        "etc/systemd/system/*.service.d",
+        "var/lib/kuroshio",
+    ]
+    targets = [("landing", cfg["landing"], landing_backup_paths)]
     for r in cfg["relays"]:
-        targets.append((r["id"], r, "etc/kuroshio etc/kuroshio-relay etc/sing-box etc/nginx etc/nftables.conf"))
+        targets.append((r["id"], r, [
+            "etc/kuroshio",
+            "etc/kuroshio-relay",
+            "etc/sing-box",
+            "etc/nginx",
+            "etc/nftables.conf",
+        ]))
 
     for tid, node, paths in targets:
         enc_file = backup_dir / f"{tid}-backup-latest.tar.gz.enc"
-        remote_tar = f"EXISTING=(); for p in {paths}; do [ -e \"/$p\" ] && EXISTING+=(\"$p\"); done; tar -C / --warning=no-file-changed -czf - \"${{EXISTING[@]}}\""
+        remote_tar = build_remote_backup_cmd(paths)
         ssh_p = subprocess.Popen(_ssh_base_args(node) + [remote_tar], stdout=subprocess.PIPE)
         with open(enc_file, "wb") as out_f:
             enc_p = subprocess.Popen(enc_args, stdin=ssh_p.stdout, stdout=out_f, env=env)
@@ -615,6 +873,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="全集群一键健康体检")
     p_doc.add_argument("-c", "--config", default="cluster.toml")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_upd = sub.add_parser("update", help="检查或执行落地 VPS 一键自更新")
+    p_upd.add_argument("-c", "--config", default="cluster.toml")
+    upd_mode = p_upd.add_mutually_exclusive_group()
+    upd_mode.add_argument("--check", action="store_true", help="检查最新 Release（默认）")
+    upd_mode.add_argument("--apply", action="store_true", help="触发远端校验、原子替换、重启与自动回滚")
+    p_upd.add_argument("--version", default="", help="指定目标版本 tag（如 v1.3.8）")
+    p_upd.add_argument("--force", action="store_true", help="强制重装目标版本")
+    p_upd.set_defaults(func=cmd_update)
 
     p_bak = sub.add_parser("backup", help="流式 AES-256-CBC 强加密灾备（零明文落盘）")
     p_bak.add_argument("-c", "--config", default="cluster.toml")

@@ -74,7 +74,7 @@ def prefix_16(ip: str) -> str:
     return ".".join(parts[:2]) if len(parts) == 4 else ip
 
 
-MAX_VALID_CLIENT_RTT_MS = 450.0
+MAX_VALID_CLIENT_RTT_MS = float(os.environ.get("KUROSHIO_MAX_CLIENT_RTT_MS", "1200.0"))
 UNVERIFIED_SEED_PENALTY_MS = 350.0
 
 

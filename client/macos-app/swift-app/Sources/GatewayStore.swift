@@ -28,6 +28,8 @@ enum GatewayAction: String, Sendable {
     case syncIsp = "sync-isp"
     case fixZeroTun = "fix-zero-tun"
     case toggleTun = "toggle-tun"
+    case checkUpdate = "check-update"
+    case installUpdate = "install-update"
 
     func endpointURL(port: Int) -> URL {
         URL(string: "http://127.0.0.1:\(port)/__kuroshio_gateway/action/\(rawValue)")!
@@ -64,6 +66,7 @@ final class GatewayStore {
 
     @ObservationIgnored private var engineProcess: Process?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var updatePollTask: Task<Void, Never>?
     @ObservationIgnored private var restartTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var isPopoverVisible = false
@@ -76,7 +79,7 @@ final class GatewayStore {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 3.0
-        cfg.timeoutIntervalForResource = 5.0
+        cfg.timeoutIntervalForResource = 30.0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg)
@@ -450,6 +453,8 @@ final class GatewayStore {
         isQuitting = true
         pollTask?.cancel()
         pollTask = nil
+        updatePollTask?.cancel()
+        updatePollTask = nil
         restartTask?.cancel()
         restartTask = nil
         toastTask?.cancel()
@@ -531,23 +536,59 @@ final class GatewayStore {
             defer { self.busyAction = nil }
             var req = URLRequest(url: targetURL)
             req.httpMethod = "POST"
-            req.timeoutInterval = 12.0
+            req.timeoutInterval = action == .checkUpdate ? 25.0 : 12.0
             do {
                 let (data, resp) = try await self.session.data(for: req)
+                let parsed = try? JSONDecoder().decode(GatewayActionResponse.self, from: data)
                 guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    self.showToast("操作失败，请检查网关状态", isError: true)
+                    self.showToast(parsed?.message ?? "操作失败，请检查网关状态", isError: true)
                     return
                 }
-                if let parsed = try? JSONDecoder().decode(GatewayActionResponse.self, from: data) {
+                if let parsed {
                     self.showToast(parsed.message ?? "操作已完成", isError: !parsed.ok)
                 } else {
                     self.showToast("操作已完成")
                 }
                 _ = await self.refreshOverview()
+                if action == .installUpdate && (parsed?.started ?? false) {
+                    self.startFastUpdatePolling()
+                }
             } catch {
                 self.showToast("请求超时或引擎未就绪", isError: true)
             }
         }
+    }
+
+    private func startFastUpdatePolling() {
+        updatePollTask?.cancel()
+        updatePollTask = Task { @MainActor [weak self] in
+            let deadline = Date().addingTimeInterval(240)
+            while !Task.isCancelled && Date() < deadline {
+                guard let self, !self.isQuitting else { break }
+                try? await Task.sleep(for: .milliseconds(450))
+                let ok = await self.refreshOverview()
+                if ok, let st = self.overview?.update?.state,
+                   ["idle", "up_to_date", "available", "failed"].contains(st) {
+                    // 注意：install 启动后若刚开始还没切出 available，前 2 次继续观察
+                    if st != "available" {
+                        break
+                    }
+                }
+            }
+            self?.updatePollTask = nil
+        }
+    }
+
+    func openReleasePage() {
+        guard let raw = overview?.update?.releaseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.host != nil
+        else {
+            showToast("暂无可用的版本说明链接", isError: true)
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {

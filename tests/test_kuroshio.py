@@ -706,11 +706,22 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
         ranked = [ip for ip, _ in sorted(scored, key=lambda x: x[1])]
         self.assertEqual(ranked[0], "104.17.213.216")
 
-        # High-latency poisoned telemetry (>450ms) must be dropped so healthy seeds win
-        poisoned_rtt = {"104.17.213.216": 1071.0}
+        # Trans-Pacific latency sample (850ms <= default 1200ms) must be retained
+        pacific_rtt = {"104.17.213.216": 850.0}
+        scored_pac = mod.score_cf_candidates(candidates, probe_cache, pacific_rtt)
+        ranked_pac = [ip for ip, _ in sorted(scored_pac, key=lambda x: x[1])]
+        self.assertEqual(ranked_pac[0], "172.66.44.10")
+        self.assertIn(("104.17.213.216", 850.0), scored_pac)
+        # Ensure unverified seeds carry penalty when a <=1200ms client sample exists
+        self.assertGreater(dict(scored_pac)["172.66.44.10"], 350.0)
+
+        # High-latency poisoned telemetry (>1200ms) must be dropped so origin RTT wins
+        poisoned_rtt = {"104.17.213.216": 1450.0}
         scored_p = mod.score_cf_candidates(candidates, probe_cache, poisoned_rtt)
         ranked_p = [ip for ip, _ in sorted(scored_p, key=lambda x: x[1])]
         self.assertEqual(ranked_p[0], "172.66.44.10")
+        self.assertEqual(dict(scored_p)["104.17.213.216"], 2.4)
+        self.assertEqual(dict(scored_p)["172.66.44.10"], 1.5)
 
 
 class TestMultiClusterClientConfig(unittest.TestCase):
@@ -788,6 +799,815 @@ class TestMultiClusterClientConfig(unittest.TestCase):
             self.assertEqual(merged["clusters"][0]["label"], "JP Test")
             self.assertEqual(merged["clusters"][1]["base_domain"], "example.org")
             self.assertEqual(merged["clusters"][1]["label"], "US Test")
+
+
+class TestStage1Optimizations(unittest.TestCase):
+    @staticmethod
+    def _load_mod(name: str, rel_path: str):
+        spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod
+
+    def test_update_isp_geo_dual_stack_and_rollback(self) -> None:
+        import stat
+        from unittest import mock
+
+        mod = self._load_mod("kuroshio_update_isp_geo", "server/landing/update-isp-geo.py")
+        raw = "\n".join([
+            "# comment",
+            "192.0.2.5/24",
+            "192.0.2.0/24",
+            "2001:db8:1::1/48",
+            "2001:db8:1::/48",
+            "not-a-cidr",
+        ])
+        self.assertEqual(mod.parse_cidrs(raw), ["192.0.2.0/24", "2001:db8:1::/48"])
+
+        # Cross-ISP exact overlap deduplication (shared 2-ISP and 3-ISP CIDRs fall back to default)
+        cleaned, overlap_cnt = mod.dedupe_cross_isp_map({
+            "ct": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48"],
+            "cu": ["198.51.100.0/24", "203.0.113.0/24", "2001:db8:2::/48"],
+            "cmcc": ["203.0.113.0/24", "2001:db8:3::/48"],
+        })
+        self.assertEqual(overlap_cnt, 2)
+        self.assertEqual(cleaned["ct"], ["192.0.2.0/24", "2001:db8:1::/48"])
+        self.assertEqual(cleaned["cu"], ["2001:db8:2::/48"])
+        self.assertEqual(cleaned["cmcc"], ["2001:db8:3::/48"])
+
+        conf = mod.build_conf({
+            "ct": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48"],
+            "cu": ["198.51.100.0/24", "203.0.113.0/24", "2001:db8:2::/48"],
+            "cmcc": ["203.0.113.0/24", "2001:db8:3::/48"],
+        })
+        for snippet in (
+            "map $ssl_client_verify $trusted_sub_client_ip",
+            '"SUCCESS" $http_cf_connecting_ip;',
+            'default   "";',
+            "geo $trusted_sub_client_ip $detected_isp",
+            "map $arg_isp $explicit_isp",
+            'map "$explicit_isp:$detected_isp" $effective_sub_isp',
+            "map $effective_sub_isp $sub_isp_suffix",
+            '192.0.2.0/24 "ct";',
+            '2001:db8:1::/48 "ct";',
+            '2001:db8:2::/48 "cu";',
+            '2001:db8:3::/48 "cmcc";',
+        ):
+            self.assertIn(snippet, conf)
+        self.assertNotIn("198.51.100.0/24", conf)
+        self.assertNotIn("203.0.113.0/24", conf)
+        geo_entries = [ln.strip().split()[0] for ln in conf.splitlines() if ln.strip().endswith(('"ct";', '"cu";', '"cmcc";'))]
+        self.assertEqual(len(geo_entries), len(set(geo_entries)))
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "china-isp-geo.conf"
+            target.write_text("# original\n", encoding="utf-8")
+            # Guard: < 1000 effective CIDRs after overlap removal refuses to overwrite
+            many_overlap = [f"2001:db8:{i:x}::/48" for i in range(600)]
+            rc_low = mod.write_and_reload({"ct": many_overlap, "cu": many_overlap, "cmcc": []}, target)
+            self.assertEqual(rc_low, 1)
+            self.assertEqual(target.read_text(encoding="utf-8"), "# original\n")
+
+            # Generate 1000 distinct IPv6 /48 CIDRs under RFC 3849 2001:db8::/32 plus 2 overlaps
+            import io
+            from contextlib import redirect_stdout
+            many = [f"2001:db8:{i:x}::/48" for i in range(1000)]
+            shared = ["198.51.100.0/24", "203.0.113.0/24"]
+            fail_chk = mock.Mock(returncode=1, stderr="bad conf")
+            with mock.patch.object(mod.subprocess, "run", return_value=fail_chk):
+                rc_rb = mod.write_and_reload({"ct": many + shared, "cu": shared, "cmcc": shared[:1]}, target)
+            self.assertEqual(rc_rb, 1)
+            self.assertEqual(target.read_text(encoding="utf-8"), "# original\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+
+            ok_chk = mock.Mock(returncode=0, stderr="")
+            out_buf = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", return_value=ok_chk), redirect_stdout(out_buf):
+                rc_ok = mod.write_and_reload({"ct": many + shared, "cu": shared, "cmcc": shared[:1]}, target)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            written = target.read_text(encoding="utf-8")
+            self.assertIn('2001:db8::/48 "ct";', written)
+            self.assertNotIn("198.51.100.0/24", written)
+            self.assertNotIn("203.0.113.0/24", written)
+            self.assertIn("overlap_default=2", out_buf.getvalue())
+
+    def test_ai_egress_warmer_hosts_and_unbound_dns(self) -> None:
+        import io
+        import socket
+        import struct
+        import threading
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        mod = self._load_mod("kuroshio_ai_warmer", "server/landing/ai-egress-warmer.py")
+        expected_hosts = {
+            "api.openai.com",
+            "chatgpt.com",
+            "api.anthropic.com",
+            "claude.ai",
+            "generativelanguage.googleapis.com",
+            "aicode.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudaicompanion.googleapis.com",
+            "jetski-webchannel.googleapis.com",
+            "openrouter.ai",
+            "api.x.ai",
+            "api.github.com",
+        }
+        self.assertEqual(set(mod.CORE_AI_HOSTS), expected_hosts)
+
+        def serve_fake_dns(answer_ips):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+
+            def handler():
+                try:
+                    data, addr = srv.recvfrom(2048)
+                    txid = data[:2]
+                    q_end = mod._skip_dns_name(data, 12) + 4
+                    question = data[12:q_end]
+                    header = txid + struct.pack("!HHHHH", 0x8180, 1, len(answer_ips), 0, 0)
+                    answers = b""
+                    for ip_s in answer_ips:
+                        answers += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip_s)
+                    srv.sendto(header + question + answers, addr)
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=handler, daemon=True)
+            th.start()
+            return port, th
+
+        port1, th1 = serve_fake_dns(["10.0.0.5", "104.18.32.47"])
+        res1 = mod.warm_unbound_dns("api.example.com", port=port1, timeout=1.5)
+        th1.join(timeout=2.0)
+        self.assertEqual(res1, "104.18.32.47")
+
+        port2, th2 = serve_fake_dns(["127.0.0.1", "198.18.0.2"])
+        res2 = mod.warm_unbound_dns("api.example.com", port=port2, timeout=1.5)
+        th2.join(timeout=2.0)
+        self.assertIsNone(res2)
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_path = Path(td) / "rt.json"
+            rt_path.write_text(
+                json.dumps({"landing": {"enable_unbound_dot": True}, "paths": {"state_dir": td}}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(mod, "RUNTIME_CFG_PATH", rt_path),
+                mock.patch.object(mod, "warm_unbound_dns", return_value="104.18.32.47") as m_dns,
+                mock.patch.object(mod, "warm_host", return_value=True) as m_tls,
+                redirect_stdout(buf),
+            ):
+                rc = mod.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(m_dns.call_count, 13)
+            self.assertEqual(m_tls.call_count, 13)
+            self.assertIn("kuroshio-ai-warmer: dns=13/13 tls=13/13", buf.getvalue())
+
+    def test_anti_cn_guard_cold_starts_sticky_gfe_before_unbound(self) -> None:
+        from unittest import mock
+
+        mod = self._load_mod("kuroshio_anti_cn_sticky", "server/landing/anti-cn-guard.py")
+        expected_gfe = [
+            "generativelanguage.googleapis.com",
+            "aicode.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudaicompanion.googleapis.com",
+            "jetski-webchannel.googleapis.com",
+            "play.googleapis.com",
+        ]
+        self.assertEqual(mod.DEFAULT_STICKY_GFE_HOSTS, expected_gfe)
+
+        sb_cfg = {
+            "dns": {
+                "servers": [
+                    {"tag": "sticky-hosts", "type": "hosts", "predefined": {}},
+                    {"tag": "local-unbound", "type": "udp", "server": "127.0.0.1", "server_port": 5353},
+                ]
+            },
+            "route": {
+                "rules": [
+                    {"action": "sniff"},
+                    {"domain_suffix": ["googleapis.com"], "action": "resolve", "server": "local-unbound", "strategy": "ipv4_only"},
+                    {"ip_is_private": True, "action": "reject"},
+                ]
+            },
+        }
+
+        def fake_getaddrinfo(host, port, family=0, socktype=0):
+            return [(2, 1, 6, "", ("198.51.100.10", 443)), (2, 1, 6, "", ("203.0.113.20", 443))]
+
+        def fake_probe(ip, host, timeout=1.5):
+            return 35.0 if ip == "203.0.113.20" else 120.0
+
+        with (
+            mock.patch.object(mod.socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_probe),
+        ):
+            changed, info = mod._refresh_sticky_hosts(sb_cfg)
+
+        self.assertTrue(changed)
+        self.assertTrue(info)
+        predef = sb_cfg["dns"]["servers"][0]["predefined"]
+        for host in expected_gfe:
+            self.assertEqual(predef[host], ["203.0.113.20"])
+
+        rules = sb_cfg["route"]["rules"]
+        sticky_idx = next(i for i, r in enumerate(rules) if r.get("server") == "sticky-hosts")
+        unbound_idx = next(i for i, r in enumerate(rules) if r.get("server") == "local-unbound")
+        self.assertLess(sticky_idx, unbound_idx)
+        self.assertEqual(rules[sticky_idx]["action"], "resolve")
+        self.assertEqual(rules[sticky_idx]["strategy"], "ipv4_only")
+        self.assertEqual(set(rules[sticky_idx]["domain"]), set(expected_gfe))
+
+        # Existing non-empty predefined with <60ms IP keeps value and stays unchanged
+        with (
+            mock.patch.object(mod.socket, "getaddrinfo") as m_gai,
+            mock.patch.object(mod, "_probe_tls_ms", return_value=25.0),
+        ):
+            changed2, _ = mod._refresh_sticky_hosts(sb_cfg)
+        self.assertFalse(changed2)
+        m_gai.assert_not_called()
+
+        # Existing non-empty predefined missing a newly added default GFE host backfills it
+        del predef["aicode.googleapis.com"]
+        with (
+            mock.patch.object(mod.socket, "getaddrinfo", side_effect=fake_getaddrinfo) as m_gai2,
+            mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_probe),
+        ):
+            changed3, _ = mod._refresh_sticky_hosts(sb_cfg)
+        self.assertTrue(changed3)
+        self.assertEqual(predef["aicode.googleapis.com"], ["203.0.113.20"])
+        self.assertEqual(m_gai2.call_count, 1)
+        rules3 = sb_cfg["route"]["rules"]
+        sticky_rule3 = next(r for r in rules3 if r.get("server") == "sticky-hosts")
+        self.assertIn("aicode.googleapis.com", sticky_rule3["domain"])
+
+    def test_cu_seeds_and_update_cf_sub_env_override(self) -> None:
+        import os
+        from unittest import mock
+        from kuroshio_lib.schema import DEFAULT_SEEDS_CU
+
+        self.assertNotIn("198.41.200.53", DEFAULT_SEEDS_CU)
+        p16s = {".".join(ip.split(".")[:2]) for ip in DEFAULT_SEEDS_CU}
+        self.assertEqual(len(p16s), 4)
+
+        with mock.patch.dict(os.environ, {"KUROSHIO_MAX_CLIENT_RTT_MS": "900"}):
+            mod = self._load_mod("kuroshio_update_cf_sub_env", "server/landing/update-cf-sub.py")
+            self.assertEqual(mod.MAX_VALID_CLIENT_RTT_MS, 900.0)
+
+    def test_renderer_nginx_unbound_systemd_and_toml_order(self) -> None:
+        from kuroshio_lib.renderer import render_landing_nginx_conf
+
+        cfg = make_default_config(domain="example.org", relays_count=0, generate_secrets=True)
+        cfg = normalize_and_validate(cfg)
+
+        ng_legacy = render_landing_nginx_conf(cfg, modern_http2=False)
+        self.assertIn("listen 127.0.0.1:9443 ssl http2 default_server;", ng_legacy)
+        self.assertNotIn("http2 on;", ng_legacy)
+        self.assertEqual(ng_legacy.count("error_log /dev/null;"), 2)
+        self.assertIn("ssl_session_cache off;", ng_legacy)
+        self.assertIn("error_log /var/log/nginx/error.log crit;", ng_legacy)
+        self.assertIn("proxy_set_header X-Real-IP 127.0.0.1;", ng_legacy)
+        self.assertIn('proxy_set_header X-Forwarded-For "";', ng_legacy)
+        self.assertIn('proxy_set_header CF-Connecting-IP "";', ng_legacy)
+
+        ng_modern = render_landing_nginx_conf(cfg, modern_http2=True)
+        self.assertIn("listen 127.0.0.1:9443 ssl default_server;", ng_modern)
+        self.assertNotIn("ssl http2", ng_modern)
+        self.assertEqual(ng_modern.count("    http2 on;"), 3)
+
+        toml_txt = render_cluster_toml(cfg)
+        self.assertLess(toml_txt.find("relays = []"), toml_txt.find("[project]"))
+        reparsed = parse_toml_fallback(toml_txt)
+        self.assertEqual(reparsed["relays"], [])
+        self.assertNotIn("relays", reparsed.get("client", {}))
+        try:
+            import tomllib  # type: ignore[import-not-found]
+            std_parsed = tomllib.loads(toml_txt)
+            self.assertEqual(std_parsed["relays"], [])
+            self.assertNotIn("relays", std_parsed.get("client", {}))
+        except ModuleNotFoundError:
+            pass
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg, out)
+            unbound_conf = (out / "landing/etc/unbound/unbound.conf.d/99-kuroshio.conf").read_text(encoding="utf-8")
+            for directive in (
+                "num-threads: 2",
+                "so-reuseport: yes",
+                "so-rcvbuf: 4m",
+                "so-sndbuf: 4m",
+                "cache-min-ttl: 180",
+                "prefetch-key: yes",
+                "harden-glue: yes",
+                "hide-identity: yes",
+                "hide-version: yes",
+            ):
+                self.assertIn(directive, unbound_conf)
+
+            alert_unit = (out / "landing/etc/systemd/system/vps-alert@.service").read_text(encoding="utf-8")
+            self.assertIn("TimeoutStartSec=55s", alert_unit)
+            self.assertIn("kuroshio-notify.py", alert_unit)
+            self.assertIn("--level", alert_unit)
+            self.assertIn("crit", alert_unit)
+
+            warmer_svc = (out / "landing/etc/systemd/system/ai-egress-warmer.service").read_text(encoding="utf-8")
+            warmer_tmr = (out / "landing/etc/systemd/system/ai-egress-warmer.timer").read_text(encoding="utf-8")
+            self.assertIn("OOMScoreAdjust=300", warmer_svc)
+            self.assertIn("OnFailure=vps-alert@%N.service", warmer_svc)
+            self.assertIn("ReadOnlyPaths=/etc/kuroshio /var/lib/kuroshio", warmer_svc)
+            self.assertIn("OnUnitActiveSec=150s", warmer_tmr)
+
+            sb_oom = (out / "landing/etc/systemd/system/sing-box.service.d/oom.conf").read_text(encoding="utf-8")
+            self.assertIn("OOMScoreAdjust=-800", sb_oom)
+            self.assertIn("LimitNOFILE=1048576", sb_oom)
+            self.assertIn("MemoryHigh=1024M", sb_oom)
+            self.assertIn("MemoryMax=1400M", sb_oom)
+            self.assertIn("OnFailure=vps-alert@%N.service", sb_oom)
+            self.assertIn("LogFilterPatterns=~(REALITY:", sb_oom)
+            self.assertNotIn("i/o timeout", sb_oom)
+
+            ub_oom = (out / "landing/etc/systemd/system/unbound.service.d/oom.conf").read_text(encoding="utf-8")
+            self.assertIn("OOMScoreAdjust=-600", ub_oom)
+            self.assertIn("MemoryHigh=96M", ub_oom)
+            self.assertIn("MemoryMax=160M", ub_oom)
+            self.assertIn("OnFailure=vps-alert@%N.service", ub_oom)
+
+            ng_oom = (out / "landing/etc/systemd/system/nginx.service.d/oom.conf").read_text(encoding="utf-8")
+            self.assertIn("OOMScoreAdjust=-500", ng_oom)
+            self.assertIn("MemoryHigh=256M", ng_oom)
+            self.assertIn("MemoryMax=384M", ng_oom)
+            self.assertIn("OnFailure=vps-alert@%N.service", ng_oom)
+
+            f2b_oom = (out / "landing/etc/systemd/system/fail2ban.service.d/oom.conf").read_text(encoding="utf-8")
+            self.assertIn("OOMScoreAdjust=-300", f2b_oom)
+            self.assertIn("MemoryHigh=128M", f2b_oom)
+            self.assertIn("MemoryMax=256M", f2b_oom)
+
+    def test_deploy_helpers_tar_bundle_versions_and_backup_paths(self) -> None:
+        import io
+        import tarfile
+
+        mod = self._load_mod("kuroshio_deploy", "deploy.py")
+        self.assertFalse(mod.is_modern_nginx_http2("nginx version: nginx/1.22.1"))
+        self.assertTrue(mod.is_modern_nginx_http2("nginx version: nginx/1.25.1"))
+        self.assertTrue(mod.is_modern_nginx_http2("nginx version: nginx/1.26.2"))
+        self.assertEqual(mod.parse_systemd_version("systemd 252 (252.30-1~deb12u2)"), 252)
+        self.assertEqual(mod.parse_systemd_version("systemd 255 (255.4-1ubuntu8)"), 255)
+
+        stripped = mod.strip_log_filter_patterns("[Service]\nOOMScoreAdjust=-800\nLogFilterPatterns=~foo\n")
+        self.assertIn("OOMScoreAdjust=-800", stripped)
+        self.assertNotIn("LogFilterPatterns=", stripped)
+
+        with tempfile.TemporaryDirectory() as td:
+            py_file = Path(td) / "demo.py"
+            py_file.write_text("print('ok')\n", encoding="utf-8")
+            cfg_file = Path(td) / "oom.conf"
+            cfg_file.write_text("LogFilterPatterns=~foo\nOOMScoreAdjust=-800\n", encoding="utf-8")
+            sb_file = Path(td) / "config.json"
+            sb_file.write_text("{}\n", encoding="utf-8")
+            blob = mod._build_tar_bundle_bytes(
+                [
+                    (py_file, "/usr/local/bin/demo.py"),
+                    (cfg_file, "/etc/systemd/system/sing-box.service.d/oom.conf"),
+                    (sb_file, "/etc/sing-box/config.json"),
+                ],
+                text_overrides={
+                    "/etc/systemd/system/sing-box.service.d/oom.conf": "OOMScoreAdjust=-800\n",
+                    "/etc/nginx/conf.d/override-only.conf": "# gen\n",
+                },
+            )
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+                members = {m.name: m for m in tf.getmembers()}
+                self.assertIn("usr/local/bin/demo.py", members)
+                self.assertEqual(members["usr/local/bin/demo.py"].uid, 0)
+                self.assertEqual(members["usr/local/bin/demo.py"].gid, 0)
+                self.assertEqual(members["usr/local/bin/demo.py"].uname, "root")
+                self.assertEqual(members["usr/local/bin/demo.py"].gname, "root")
+                self.assertEqual(members["usr/local/bin/demo.py"].mode, 0o755)
+                self.assertGreater(members["usr/local/bin/demo.py"].mtime, 0)
+                self.assertEqual(members["etc/sing-box/config.json"].mode, 0o600)
+                self.assertGreater(members["etc/nginx/conf.d/override-only.conf"].mtime, 0)
+                oom_body = tf.extractfile(members["etc/systemd/system/sing-box.service.d/oom.conf"]).read().decode("utf-8")
+                self.assertEqual(oom_body, "OOMScoreAdjust=-800\n")
+
+        deploy_src = (REPO_ROOT / "deploy.py").read_text(encoding="utf-8")
+        self.assertIn("chown root:sing-box /etc/sing-box/config.json && chmod 0640 /etc/sing-box/config.json", deploy_src)
+        self.assertIn("chmod 0600 /etc/sing-box/config.json", deploy_src)
+
+        cmd = mod.build_remote_backup_cmd([
+            "etc/unbound/unbound.conf.d",
+            "etc/sysctl.d",
+            "etc/logrotate.d/kuroshio",
+            "etc/systemd/system/vps-alert@.service",
+            "etc/systemd/system/ai-egress-warmer.service",
+            "etc/systemd/system/ai-egress-warmer.timer",
+            "usr/local/bin/update-isp-geo.py",
+            "etc/systemd/system/*-fq.service",
+            "etc/systemd/system/*.service.d",
+        ])
+        self.assertTrue(cmd.startswith("cd / && "))
+        self.assertIn("etc/systemd/system/*-fq.service", cmd)
+        self.assertIn("etc/systemd/system/*.service.d", cmd)
+        self.assertIn('[ -e "$p" ]', cmd)
+
+
+class TestSelfUpdater(unittest.TestCase):
+    @staticmethod
+    def _load_updater():
+        path = REPO_ROOT / "server/landing/kuroshio-self-update.py"
+        spec = importlib.util.spec_from_file_location("kuroshio_self_update", path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_semver_tag_and_url_validation(self) -> None:
+        u = self._load_updater()
+        self.assertTrue(u.is_valid_version_tag("v1.3.7"))
+        self.assertTrue(u.is_valid_version_tag("v2.0.0-rc.1"))
+        self.assertFalse(u.is_valid_version_tag("1.3.7"))
+        self.assertFalse(u.is_valid_version_tag("v1.3"))
+        self.assertFalse(u.is_valid_version_tag("v1.3.7;id"))
+
+        self.assertTrue(u.is_newer_version("v1.3.7", "v1.3.8"))
+        self.assertTrue(u.is_newer_version("1.3.7", "v1.4.0"))
+        self.assertTrue(u.is_newer_version("v1.4.0-rc.1", "v1.4.0"))
+        self.assertTrue(u.is_newer_version("v1.4.0-alpha.2", "v1.4.0-alpha.10"))
+        self.assertFalse(u.is_newer_version("v1.3.7", "v1.3.7"))
+        self.assertFalse(u.is_newer_version("v1.4.0", "v1.3.9"))
+        self.assertFalse(u.is_newer_version("v1.4.0", "v1.4.0-rc.1"))
+
+        self.assertTrue(u.is_allowed_download_url("https://github.com/ZiPengWei/kuroshio/releases/download/v1.3.8/a", test_mode=False))
+        self.assertTrue(u.is_allowed_download_url("https://objects.githubusercontent.com/abc", test_mode=False))
+        self.assertTrue(u.is_allowed_download_url("https://release-assets.githubusercontent.com/abc", test_mode=False))
+        self.assertFalse(u.is_allowed_download_url("https://github.com:8443/ZiPengWei/kuroshio/a", test_mode=False))
+        self.assertFalse(u.is_allowed_download_url("https://example.com/evil", test_mode=False))
+        self.assertFalse(u.is_allowed_download_url("http://127.0.0.1:8080/a", test_mode=False))
+        self.assertTrue(u.is_allowed_download_url("http://127.0.0.1:8080/a", test_mode=True))
+        self.assertFalse(u.is_allowed_download_url("http://127.0.0.1:80@example.com/x", test_mode=True))
+        self.assertFalse(u._is_loopback_http("http://127.0.0.1:80@example.com/x"))
+        self.assertFalse(u._is_loopback_http("http://localhost:8080\r\n/x"))
+        self.assertFalse(u._is_loopback_http("http://127.0.0.1:99999/x"))
+
+        # API URL 生产态锁定 api.github.com，禁止任意 HTTPS 与本机回环 HTTP
+        self.assertTrue(u.is_allowed_api_url("https://api.github.com/repos/ZiPengWei/kuroshio/releases/latest", test_mode=False))
+        self.assertFalse(u.is_allowed_api_url("https://api.github.com:8443/repos/ZiPengWei/kuroshio/releases/latest", test_mode=False))
+        self.assertFalse(u.is_allowed_api_url("https://example.com/releases/latest", test_mode=False))
+        self.assertFalse(u.is_allowed_api_url("https://example.com/releases/latest", test_mode=True))
+        self.assertFalse(u.is_allowed_api_url("http://127.0.0.1:10090/internal", test_mode=False))
+        self.assertFalse(u.is_allowed_api_url("http://127.0.0.1:80@example.com/x", test_mode=True))
+        self.assertTrue(u.is_allowed_api_url("http://127.0.0.1:10090/releases/latest", test_mode=True))
+
+        # 健康检查 URL 仅允许严格校验的本机回环 HTTP
+        self.assertTrue(u._is_allowed_health_url("http://127.0.0.1:10090/console/api/auth/status"))
+        self.assertFalse(u._is_allowed_health_url("http://127.0.0.1:80@example.com/health"))
+        self.assertFalse(u._is_allowed_health_url("https://example.com/health"))
+
+        # Release 页面 URL 白名单
+        self.assertTrue(u._is_allowed_release_page_url("https://github.com/ZiPengWei/kuroshio/releases/tag/v1.4.0", test_mode=False))
+        self.assertFalse(u._is_allowed_release_page_url("https://example.com/releases/tag/v1.4.0", test_mode=False))
+        self.assertFalse(u._is_allowed_release_page_url("https://github.com:8443/x", test_mode=False))
+
+        # 错误文本脱敏
+        raw_err = (
+            "GET https://demo:demo@example.com/sub/0123456789abcdef/clash.yaml "
+            "and /rules/abcdef0123456789/landing_first Authorization: Bearer secret-tok-val "
+            "{'hy2_password': 'MyPassValue', 'sub_token': 'tokValue123', 'api_token': 'keyValue'}"
+        )
+        red = u._redact_text(raw_err)
+        self.assertNotIn("0123456789abcdef", red)
+        self.assertNotIn("abcdef0123456789", red)
+        self.assertNotIn("secret-tok-val", red)
+        self.assertNotIn("MyPassValue", red)
+        self.assertNotIn("tokValue123", red)
+        self.assertNotIn("keyValue", red)
+        self.assertNotIn("demo:demo@", red)
+        self.assertIn("/sub/[REDACTED]/", red)
+        self.assertIn("/rules/[REDACTED]/", red)
+        self.assertIn("Bearer [REDACTED]", red)
+        # 不误伤 12 位 SHA-256 摘要片段
+        sha_msg = "SHA-256 校验失败: 期望 2f43acdac093... 实际 923d877ee133..."
+        self.assertEqual(u._redact_text(sha_msg), sha_msg)
+
+    def test_safe_extract_blocks_traversal_and_symlinks(self) -> None:
+        import io
+        import tarfile
+
+        u = self._load_updater()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 路径穿越 tar
+            bad_trav = td_p / "trav.tar.gz"
+            with tarfile.open(bad_trav, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="../escape.txt")
+                data = b"nope"
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                u.safe_extract_bundle(bad_trav, td_p / "out1")
+
+            # 符号链接 tar
+            bad_sym = td_p / "sym.tar.gz"
+            with tarfile.open(bad_sym, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="server/landing/evil.py")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "/etc/passwd"
+                tf.addfile(ti)
+            with self.assertRaises(ValueError):
+                u.safe_extract_bundle(bad_sym, td_p / "out2")
+
+            # 绝对路径 tar
+            bad_abs = td_p / "abs.tar.gz"
+            with tarfile.open(bad_abs, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="/etc/evil.py")
+                data = b"nope"
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                u.safe_extract_bundle(bad_abs, td_p / "out3")
+
+            # ./../VERSION 绕过回归（禁止 lstrip("./") 洗白穿越前缀）
+            bad_dotdot = td_p / "dotdot.tar.gz"
+            with tarfile.open(bad_dotdot, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="./../VERSION")
+                data = b"evil"
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                u.safe_extract_bundle(bad_dotdot, td_p / "out4")
+
+            # ./.. 同样必须拒绝而非静默忽略
+            bad_dotdot_dir = td_p / "dotdot_dir.tar.gz"
+            with tarfile.open(bad_dotdot_dir, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="./..")
+                ti.type = tarfile.DIRTYPE
+                tf.addfile(ti)
+            with self.assertRaises(ValueError):
+                u.safe_extract_bundle(bad_dotdot_dir, td_p / "out5")
+
+            # 合法 ./ 前缀仍可正常解压
+            good_dot = td_p / "good_dot.tar.gz"
+            with tarfile.open(good_dot, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="./VERSION")
+                data = b"1.4.0\n"
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            extracted = u.safe_extract_bundle(good_dot, td_p / "out6")
+            self.assertEqual(extracted, ["VERSION"])
+            self.assertEqual((td_p / "out6" / "VERSION").read_text(encoding="utf-8"), "1.4.0\n")
+
+    def test_end_to_end_mock_http_check_apply_tamper_bundle_and_rollback(self) -> None:
+        import hashlib
+        import http.server
+        import io
+        import os
+        import tarfile
+        import threading
+
+        u = self._load_updater()
+
+        def build_bundle_bytes() -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                def add_bytes(name: str, data: bytes, mode: int = 0o644) -> None:
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(data)
+                    ti.mode = mode
+                    tf.addfile(ti, io.BytesIO(data))
+
+                add_bytes("VERSION", b"1.4.0\n")
+                add_bytes("console-rs/index.html", b"<!doctype html><title>v1.4.0</title>\n")
+                add_bytes(
+                    "server/landing/update-cf-sub.py",
+                    b"#!/usr/bin/env python3\nimport os, pathlib\n"
+                    b"p = pathlib.Path(os.environ['KUROSHIO_UPDATE_BASE_DIR']) / 'var/lib/kuroshio/sub-refreshed.flag'\n"
+                    b"p.write_text('ok', encoding='utf-8')\n",
+                    mode=0o755,
+                )
+                for py_name in ("__init__.py", "crypto.py", "geo.py", "schema.py", "renderer.py"):
+                    src = (REPO_ROOT / "kuroshio_lib" / py_name).read_bytes()
+                    add_bytes(f"kuroshio_lib/{py_name}", src)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "rootfs"
+            for rel in (
+                "etc/kuroshio",
+                "etc/sing-box",
+                "usr/local/bin",
+                "usr/local/share/kuroshio-console",
+                "var/lib/kuroshio",
+                "run/lock",
+            ):
+                (base / rel).mkdir(parents=True, exist_ok=True)
+
+            old_bin = b"\x7fELF-old-v1.3.7-binary"
+            new_bin = b"\x7fELF-new-v1.4.0-binary"
+            new_bin_sha = hashlib.sha256(new_bin).hexdigest()
+            bundle_bytes = build_bundle_bytes()
+            bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
+
+            (base / "usr/local/bin/kuroshio-console").write_bytes(old_bin)
+            os.chmod(base / "usr/local/bin/kuroshio-console", 0o755)
+            (base / "usr/local/share/kuroshio-console/index.html").write_text("old-index", encoding="utf-8")
+            (base / "etc/sing-box/clash-template.yaml").write_text("old-template\n", encoding="utf-8")
+            (base / "usr/local/bin/update-cf-sub.py").write_text("# old sub\n", encoding="utf-8")
+            os.chmod(base / "usr/local/bin/update-cf-sub.py", 0o755)
+
+            cluster_cfg = normalize_and_validate(make_default_config(domain="example.com", relays_count=0, generate_secrets=True))
+            (base / "var/lib/kuroshio/render-config.json").write_text(json.dumps(cluster_cfg), encoding="utf-8")
+            (base / "etc/kuroshio/console-config.json").write_text(json.dumps({
+                "version": "1.3.7",
+                "update_repo": "ZiPengWei/kuroshio",
+                "listen_addr": "127.0.0.1:10090",
+                "state_dir": "/var/lib/kuroshio",
+                "static_index": "/usr/local/share/kuroshio-console/index.html",
+            }), encoding="utf-8")
+            (base / "etc/kuroshio/cluster-runtime.json").write_text(json.dumps({
+                "update_repo": "ZiPengWei/kuroshio",
+                "paths": {
+                    "state_dir": "/var/lib/kuroshio",
+                    "clash_template": "/etc/sing-box/clash-template.yaml",
+                    "update_sub_script": "/usr/local/bin/update-cf-sub.py",
+                    "console_loopback_port": 10090,
+                },
+            }), encoding="utf-8")
+
+            server_state = {"mode": "full", "health_ok": True}
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+                def do_GET(self):  # noqa: N802
+                    host = f"http://127.0.0.1:{self.server.server_port}"
+                    if self.path == "/health":
+                        code = 200 if server_state["health_ok"] else 503
+                        body = json.dumps({"ok": server_state["health_ok"]}).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path in ("/releases/latest", "/releases/tags/v1.4.0"):
+                        assets = [
+                            {"name": "kuroshio-console-linux-x86_64", "browser_download_url": f"{host}/dl/bin"},
+                            {"name": "kuroshio-console-linux-x86_64.sha256", "browser_download_url": f"{host}/dl/bin.sha256"},
+                        ]
+                        if server_state["mode"] in ("full", "tampered"):
+                            assets.extend([
+                                {"name": "kuroshio-server-bundle.tar.gz", "browser_download_url": f"{host}/dl/bundle"},
+                                {"name": "kuroshio-server-bundle.tar.gz.sha256", "browser_download_url": f"{host}/dl/bundle.sha256"},
+                            ])
+                        payload = {
+                            "tag_name": "v1.4.0",
+                            "published_at": "2026-12-25T00:00:00Z",
+                            "html_url": f"{host}/releases/v1.4.0",
+                            "body": "测试更新说明 v1.4.0",
+                            "assets": assets,
+                        }
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps(payload).encode("utf-8"))
+                        return
+                    if self.path == "/dl/bin":
+                        data = new_bin if server_state["mode"] != "tampered" else b"\x7fELF-tampered"
+                    elif self.path == "/dl/bin.sha256":
+                        data = f"{new_bin_sha}  kuroshio-console-linux-x86_64\n".encode("utf-8")
+                    elif self.path == "/dl/bundle":
+                        data = bundle_bytes
+                    elif self.path == "/dl/bundle.sha256":
+                        data = f"{bundle_sha}  kuroshio-server-bundle.tar.gz\n".encode("utf-8")
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            port = srv.server_port
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+
+            old_env = dict(os.environ)
+            try:
+                os.environ["KUROSHIO_UPDATE_BASE_DIR"] = str(base)
+                os.environ["KUROSHIO_UPDATE_ARCH"] = "x86_64"
+                os.environ["KUROSHIO_UPDATE_API_URL"] = f"http://127.0.0.1:{port}/releases/latest"
+                os.environ["KUROSHIO_UPDATE_HEALTH_URL"] = f"http://127.0.0.1:{port}/health"
+                os.environ["KUROSHIO_UPDATE_HEALTH_TIMEOUT_SEC"] = "1.2"
+                os.environ["KUROSHIO_UPDATE_RESTART_CMD"] = f"{sys.executable} -c 'pass'"
+
+                # 1. --check 发现新版本
+                self.assertEqual(u.main(["--check", "--json"]), 0)
+                st = json.loads((base / "var/lib/kuroshio/update-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(st["state"], "available")
+                self.assertTrue(st["has_update"])
+                self.assertEqual(st["latest_version"], "v1.4.0")
+                self.assertTrue(st["has_server_bundle"])
+
+                # 2. SHA-256 篡改拒绝且零改动
+                server_state["mode"] = "tampered"
+                self.assertEqual(u.main(["--apply", "--json"]), 1)
+                st = json.loads((base / "var/lib/kuroshio/update-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(st["state"], "failed")
+                self.assertEqual((base / "usr/local/bin/kuroshio-console").read_bytes(), old_bin)
+                self.assertEqual((base / "usr/local/share/kuroshio-console/index.html").read_text(encoding="utf-8"), "old-index")
+
+                # 3. 健康检查失败自动回滚（且触发文件被删除防 .path 死循环）
+                server_state["mode"] = "full"
+                server_state["health_ok"] = False
+                trig = Path(td) / "update-trigger.json"
+                trig.write_text(json.dumps({"target_version": "v1.4.0", "force": False}), encoding="utf-8")
+                self.assertEqual(u.main(["--apply", "--trigger-file", str(trig), "--json"]), 1)
+                self.assertFalse(trig.exists())
+                st = json.loads((base / "var/lib/kuroshio/update-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(st["state"], "rolled_back")
+                self.assertEqual((base / "usr/local/bin/kuroshio-console").read_bytes(), old_bin)
+                self.assertEqual((base / "usr/local/share/kuroshio-console/index.html").read_text(encoding="utf-8"), "old-index")
+                self.assertEqual((base / "etc/sing-box/clash-template.yaml").read_text(encoding="utf-8"), "old-template\n")
+
+                # 4. 完整成功升级（原子替换 + 重渲染 clash-template.yaml + 刷新订阅 + 更新 version）
+                server_state["health_ok"] = True
+                self.assertEqual(u.main(["--apply", "--json"]), 0)
+                st = json.loads((base / "var/lib/kuroshio/update-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(st["state"], "succeeded")
+                self.assertEqual(st["current_version"], "v1.4.0")
+                self.assertEqual((base / "usr/local/bin/kuroshio-console").read_bytes(), new_bin)
+                self.assertIn("v1.4.0", (base / "usr/local/share/kuroshio-console/index.html").read_text(encoding="utf-8"))
+                tpl = (base / "etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+                self.assertIn("proxies:", tpl)
+                self.assertIn("proxy-groups:", tpl)
+                self.assertTrue((base / "var/lib/kuroshio/sub-refreshed.flag").is_file())
+                ccfg_after = json.loads((base / "etc/kuroshio/console-config.json").read_text(encoding="utf-8"))
+                self.assertEqual(ccfg_after["version"], "1.4.0")
+
+                # 5. 老 Release 无 server-bundle 兼容性（force=True 重装仅更新二进制）
+                server_state["mode"] = "bin_only"
+                (base / "usr/local/share/kuroshio-console/index.html").write_text("keep-me", encoding="utf-8")
+                self.assertEqual(u.main(["--apply", "--force", "--json"]), 0)
+                st = json.loads((base / "var/lib/kuroshio/update-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(st["state"], "succeeded")
+                self.assertIn("未附带服务端脚本包", st["message"])
+                self.assertEqual((base / "usr/local/share/kuroshio-console/index.html").read_text(encoding="utf-8"), "keep-me")
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+                srv.shutdown()
+                srv.server_close()
+
+    def test_schema_renderer_and_deploy_update_integration(self) -> None:
+        cfg = make_default_config(domain="example.com", relays_count=0, generate_secrets=True)
+        cfg = normalize_and_validate(cfg)
+        self.assertEqual(cfg["project"]["update_repo"], "ZiPengWei/kuroshio")
+
+        bad = make_default_config(domain="example.com", relays_count=0, generate_secrets=True)
+        bad["project"]["update_repo"] = "invalid repo/../x"
+        with self.assertRaises(ValueError):
+            normalize_and_validate(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg, out)
+            ccfg = json.loads((out / "landing/etc/kuroshio/console-config.json").read_text(encoding="utf-8"))
+            rtcfg = json.loads((out / "landing/etc/kuroshio/cluster-runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(ccfg["update_repo"], "ZiPengWei/kuroshio")
+            self.assertIn("version", ccfg)
+            self.assertEqual(rtcfg["update_repo"], "ZiPengWei/kuroshio")
+
+            svc = (out / "landing/etc/systemd/system/kuroshio-self-update.service").read_text(encoding="utf-8")
+            pth = (out / "landing/etc/systemd/system/kuroshio-self-update.path").read_text(encoding="utf-8")
+            con_svc = (out / "landing/etc/systemd/system/kuroshio-console.service").read_text(encoding="utf-8")
+            self.assertIn("Type=oneshot", svc)
+            self.assertIn("TimeoutStartSec=300s", svc)
+            self.assertIn("--trigger-file /var/lib/kuroshio/update-trigger.json", svc)
+            self.assertIn("PathExists=/var/lib/kuroshio/update-trigger.json", pth)
+            self.assertIn("Unit=kuroshio-self-update.service", pth)
+            self.assertIn("ProtectSystem=strict", con_svc)
+            self.assertIn("NoNewPrivileges=yes", con_svc)
+
+        # examples/single-node.toml relays = [] 位于 [project] 之前
+        solo_txt = (REPO_ROOT / "examples/single-node.toml").read_text(encoding="utf-8")
+        self.assertLess(solo_txt.find("relays = []"), solo_txt.find("[project]"))
+
+        deploy_src = (REPO_ROOT / "deploy.py").read_text(encoding="utf-8")
+        self.assertIn("/var/lib/kuroshio/render-config.json", deploy_src)
+        self.assertIn("kuroshio-self-update.path", deploy_src)
+        self.assertIn('sub.add_parser("update"', deploy_src)
 
 
 if __name__ == "__main__":

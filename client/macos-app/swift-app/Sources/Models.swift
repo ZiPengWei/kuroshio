@@ -26,17 +26,20 @@ struct GatewayOverview: Codable, Sendable {
     let aiAccel: AiAccelInfo
     let netGuard: NetGuardInfo
     let mihomo: MihomoInfo
+    let vpsTraffic: VpsTrafficInfo?
     let aiLearner: AiLearnerInfo
+    let update: UpdateInfo?
     let recentLogs: [GatewayLogEntry]
 
     enum CodingKeys: String, CodingKey {
-        case engine, network, mihomo
+        case engine, network, mihomo, update
         case brandName = "brand_name"
         case consoleUrl = "console_url"
         case activeCluster = "active_cluster"
         case smartProxy = "smart_proxy"
         case aiAccel = "ai_accel"
         case netGuard = "net_guard"
+        case vpsTraffic = "vps_traffic"
         case aiLearner = "ai_learner"
         case recentLogs = "recent_logs"
     }
@@ -52,7 +55,9 @@ struct GatewayOverview: Codable, Sendable {
         aiAccel = try c.decode(AiAccelInfo.self, forKey: .aiAccel)
         netGuard = try c.decode(NetGuardInfo.self, forKey: .netGuard)
         mihomo = try c.decode(MihomoInfo.self, forKey: .mihomo)
+        vpsTraffic = try c.decodeIfPresent(VpsTrafficInfo.self, forKey: .vpsTraffic)
         aiLearner = try c.decode(AiLearnerInfo.self, forKey: .aiLearner)
+        update = try c.decodeIfPresent(UpdateInfo.self, forKey: .update)
         recentLogs = try c.decode([GatewayLogEntry].self, forKey: .recentLogs)
     }
 }
@@ -284,6 +289,10 @@ struct MihomoInfo: Codable, Sendable {
     let activeConnections: Int
     let aiActiveConnections: Int
     let tunActiveConnections: Int
+    let uploadTotal: UInt64
+    let downloadTotal: UInt64
+    let uploadRateBps: UInt64
+    let downloadRateBps: UInt64
     let groups: [MihomoGroup]
 
     enum CodingKeys: String, CodingKey {
@@ -293,6 +302,10 @@ struct MihomoInfo: Codable, Sendable {
         case activeConnections = "active_connections"
         case aiActiveConnections = "ai_active_connections"
         case tunActiveConnections = "tun_active_connections"
+        case uploadTotal = "upload_total"
+        case downloadTotal = "download_total"
+        case uploadRateBps = "upload_rate_bps"
+        case downloadRateBps = "download_rate_bps"
     }
 
     init(from decoder: Decoder) throws {
@@ -303,7 +316,85 @@ struct MihomoInfo: Codable, Sendable {
         activeConnections = try c.decode(Int.self, forKey: .activeConnections)
         aiActiveConnections = try c.decodeIfPresent(Int.self, forKey: .aiActiveConnections) ?? 0
         tunActiveConnections = try c.decodeIfPresent(Int.self, forKey: .tunActiveConnections) ?? 0
+        uploadTotal = try c.decodeIfPresent(UInt64.self, forKey: .uploadTotal) ?? 0
+        downloadTotal = try c.decodeIfPresent(UInt64.self, forKey: .downloadTotal) ?? 0
+        uploadRateBps = try c.decodeIfPresent(UInt64.self, forKey: .uploadRateBps) ?? 0
+        downloadRateBps = try c.decodeIfPresent(UInt64.self, forKey: .downloadRateBps) ?? 0
         groups = try c.decode([MihomoGroup].self, forKey: .groups)
+    }
+}
+
+struct VpsTrafficInfo: Codable, Sendable {
+    let clusterId: String
+    let clusterLabel: String
+    let available: Bool
+    let loading: Bool
+    let reason: String
+    let fetchedAt: String
+    let nodes: [VpsTrafficNode]
+
+    enum CodingKeys: String, CodingKey {
+        case available, loading, reason, nodes
+        case clusterId = "cluster_id"
+        case clusterLabel = "cluster_label"
+        case fetchedAt = "fetched_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        clusterId = try c.decodeIfPresent(String.self, forKey: .clusterId) ?? ""
+        clusterLabel = try c.decodeIfPresent(String.self, forKey: .clusterLabel) ?? ""
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        fetchedAt = try c.decodeIfPresent(String.self, forKey: .fetchedAt) ?? ""
+        nodes = try c.decodeIfPresent([VpsTrafficNode].self, forKey: .nodes) ?? []
+    }
+}
+
+struct VpsTrafficNode: Codable, Sendable, Identifiable {
+    let id: String
+    let label: String
+    let mode: String
+    let quotaGb: Double
+    let accounting: String
+    let usedGb: Double
+    let dayUsedGb: Double
+    let monthUsedGb: Double
+    let rxGb: Double
+    let txGb: Double
+    let pct: Double
+    let nextResetCst: String
+
+    var hasFiniteQuota: Bool {
+        mode != "unlimited" && quotaGb > 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, mode, accounting, pct
+        case quotaGb = "quota_gb"
+        case usedGb = "used_gb"
+        case dayUsedGb = "day_used_gb"
+        case monthUsedGb = "month_used_gb"
+        case rxGb = "rx_gb"
+        case txGb = "tx_gb"
+        case nextResetCst = "next_reset_cst"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "unlimited"
+        quotaGb = try c.decodeIfPresent(Double.self, forKey: .quotaGb) ?? 0
+        accounting = try c.decodeIfPresent(String.self, forKey: .accounting) ?? "both"
+        usedGb = try c.decodeIfPresent(Double.self, forKey: .usedGb) ?? 0
+        dayUsedGb = try c.decodeIfPresent(Double.self, forKey: .dayUsedGb) ?? 0
+        monthUsedGb = try c.decodeIfPresent(Double.self, forKey: .monthUsedGb) ?? 0
+        rxGb = try c.decodeIfPresent(Double.self, forKey: .rxGb) ?? 0
+        txGb = try c.decodeIfPresent(Double.self, forKey: .txGb) ?? 0
+        pct = try c.decodeIfPresent(Double.self, forKey: .pct) ?? 0
+        nextResetCst = try c.decodeIfPresent(String.self, forKey: .nextResetCst) ?? ""
     }
 }
 
@@ -358,6 +449,73 @@ struct GatewayLogEntry: Codable, Sendable, Identifiable {
     let message: String
 
     var id: String { "\(ts)-\(module)-\(message.hashValue)" }
+}
+
+struct UpdateInfo: Codable, Sendable, Equatable {
+    let currentVersion: String
+    let latestVersion: String
+    let hasUpdate: Bool
+    let state: String
+    let message: String
+    let releaseUrl: String
+    let publishedAt: String
+    let notesPreview: String
+    let assetName: String
+    let assetUrl: String
+    let sha256Url: String
+    let checkedAt: String
+    let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case state, message, error
+        case currentVersion = "current_version"
+        case latestVersion = "latest_version"
+        case hasUpdate = "has_update"
+        case releaseUrl = "release_url"
+        case publishedAt = "published_at"
+        case notesPreview = "notes_preview"
+        case assetName = "asset_name"
+        case assetUrl = "asset_url"
+        case sha256Url = "sha256_url"
+        case checkedAt = "checked_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        currentVersion = try c.decodeIfPresent(String.self, forKey: .currentVersion) ?? ""
+        latestVersion = try c.decodeIfPresent(String.self, forKey: .latestVersion) ?? ""
+        hasUpdate = try c.decodeIfPresent(Bool.self, forKey: .hasUpdate) ?? false
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "idle"
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        releaseUrl = try c.decodeIfPresent(String.self, forKey: .releaseUrl) ?? ""
+        publishedAt = try c.decodeIfPresent(String.self, forKey: .publishedAt) ?? ""
+        notesPreview = try c.decodeIfPresent(String.self, forKey: .notesPreview) ?? ""
+        assetName = try c.decodeIfPresent(String.self, forKey: .assetName) ?? ""
+        assetUrl = try c.decodeIfPresent(String.self, forKey: .assetUrl) ?? ""
+        sha256Url = try c.decodeIfPresent(String.self, forKey: .sha256Url) ?? ""
+        checkedAt = try c.decodeIfPresent(String.self, forKey: .checkedAt) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+
+    var isInProgress: Bool {
+        ["downloading", "verifying", "installing", "restarting"].contains(state)
+    }
+
+    var isChecking: Bool {
+        state == "checking"
+    }
+
+    var shouldShowBanner: Bool {
+        ["available", "downloading", "verifying", "installing", "restarting", "failed"].contains(state)
+    }
+
+    var hasSafeReleaseUrl: Bool {
+        guard let url = URL(string: releaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https"
+        else { return false }
+        return url.host != nil
+    }
 }
 
 struct GatewayActionResponse: Codable, Sendable {
@@ -419,5 +577,43 @@ enum GatewayFormatters {
             return "\(Int(value)) B"
         }
         return String(format: value >= 100 ? "%.0f %@" : "%.1f %@", value, units[idx])
+    }
+
+    static func bytes(_ count: UInt64) -> String {
+        if count == 0 { return "0 B" }
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var value = Double(count)
+        var idx = 0
+        while value >= 1024.0 && idx < units.count - 1 {
+            value /= 1024.0
+            idx += 1
+        }
+        if idx == 0 {
+            return "\(count) B"
+        }
+        return String(format: value >= 100 ? "%.0f %@" : "%.1f %@", value, units[idx])
+    }
+
+    static func rate(_ bytesPerSec: UInt64) -> String {
+        "\(bytes(bytesPerSec))/s"
+    }
+
+    static func gb(_ value: Double) -> String {
+        let v = max(0, value)
+        if v < 0.1 {
+            let mb = v * 1024.0
+            if mb <= 0 { return "0 MB" }
+            return mb >= 10 ? String(format: "%.0f MB", mb) : String(format: "%.1f MB", mb)
+        }
+        if v >= 1000 {
+            return String(format: "%.2f TB", v / 1024.0)
+        }
+        if v >= 100 {
+            return String(format: "%.0f GB", v)
+        }
+        if v >= 10 {
+            return String(format: "%.1f GB", v)
+        }
+        return String(format: "%.2f GB", v)
     }
 }

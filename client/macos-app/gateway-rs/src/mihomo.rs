@@ -1,12 +1,101 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::{decode_chunked_body, find_header_end};
+
+const MIN_RATE_SAMPLE_SECS: f64 = 0.25;
+const MAX_RATE_SAMPLE_SECS: f64 = 15.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrafficRateSampler {
+    last_at: Instant,
+    last_up: u64,
+    last_down: u64,
+    last_up_rate: u64,
+    last_down_rate: u64,
+}
+
+static TRAFFIC_SAMPLER: OnceLock<Mutex<Option<TrafficRateSampler>>> = OnceLock::new();
+
+fn sampler_cell() -> &'static Mutex<Option<TrafficRateSampler>> {
+    TRAFFIC_SAMPLER.get_or_init(|| Mutex::new(None))
+}
+
+fn compute_traffic_rates(
+    prev: Option<&TrafficRateSampler>,
+    now: Instant,
+    upload_total: u64,
+    download_total: u64,
+) -> (TrafficRateSampler, u64, u64) {
+    let Some(p) = prev else {
+        let base = TrafficRateSampler {
+            last_at: now,
+            last_up: upload_total,
+            last_down: download_total,
+            last_up_rate: 0,
+            last_down_rate: 0,
+        };
+        return (base, 0, 0);
+    };
+
+    if now < p.last_at {
+        return (p.clone(), p.last_up_rate, p.last_down_rate);
+    }
+
+    let dt = now.duration_since(p.last_at).as_secs_f64();
+    if dt < MIN_RATE_SAMPLE_SECS {
+        return (p.clone(), p.last_up_rate, p.last_down_rate);
+    }
+    if dt > MAX_RATE_SAMPLE_SECS {
+        let reset = TrafficRateSampler {
+            last_at: now,
+            last_up: upload_total,
+            last_down: download_total,
+            last_up_rate: 0,
+            last_down_rate: 0,
+        };
+        return (reset, 0, 0);
+    }
+
+    let up_rate = if upload_total >= p.last_up {
+        ((upload_total - p.last_up) as f64 / dt).round() as u64
+    } else {
+        0
+    };
+    let down_rate = if download_total >= p.last_down {
+        ((download_total - p.last_down) as f64 / dt).round() as u64
+    } else {
+        0
+    };
+
+    let next = TrafficRateSampler {
+        last_at: now,
+        last_up: upload_total,
+        last_down: download_total,
+        last_up_rate: up_rate,
+        last_down_rate: down_rate,
+    };
+    (next, up_rate, down_rate)
+}
+
+fn update_global_traffic_rates(upload_total: u64, download_total: u64) -> (u64, u64) {
+    let mut guard = sampler_cell().lock();
+    let (next, up_rate, down_rate) =
+        compute_traffic_rates(guard.as_ref(), Instant::now(), upload_total, download_total);
+    *guard = Some(next);
+    (up_rate, down_rate)
+}
+
+fn reset_global_traffic_sampler() {
+    *sampler_cell().lock() = None;
+}
 
 pub fn find_mihomo_socket() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
@@ -178,6 +267,7 @@ pub async fn query_overview() -> Value {
     );
 
     if cfg_res.0 != 200 {
+        reset_global_traffic_sampler();
         return json!({
             "online": false,
             "tun_enable": false,
@@ -185,6 +275,10 @@ pub async fn query_overview() -> Value {
             "active_connections": 0,
             "ai_active_connections": 0,
             "tun_active_connections": 0,
+            "upload_total": 0u64,
+            "download_total": 0u64,
+            "upload_rate_bps": 0u64,
+            "download_rate_bps": 0u64,
             "groups": []
         });
     }
@@ -205,46 +299,70 @@ pub async fn query_overview() -> Value {
         .and_then(|p| p.as_u64())
         .unwrap_or(0);
 
-    let (active_connections, ai_active_connections, tun_active_connections) = if conn_res.0 == 200 {
+    let (
+        active_connections,
+        ai_active_connections,
+        tun_active_connections,
+        upload_total,
+        download_total,
+        upload_rate_bps,
+        download_rate_bps,
+    ) = if conn_res.0 == 200 {
         serde_json::from_str::<Value>(&conn_res.1)
             .ok()
-            .and_then(|v| {
-                v.get("connections").and_then(|c| c.as_array()).map(|arr| {
-                    let ai_cnt = arr
-                        .iter()
-                        .filter(|item| {
-                            item.get("chains")
-                                .and_then(|ch| ch.as_array())
-                                .map(|chains| {
-                                    chains.iter().filter_map(|s| s.as_str()).any(|s| {
-                                        let low = s.to_ascii_lowercase();
-                                        s.contains("AI 服务")
-                                            || s.contains("AI 零丢包")
-                                            || s.starts_with("🤖 AI")
-                                            || s.starts_with("🛡️ AI")
-                                            || low.contains("openai")
-                                            || low.contains("claude")
-                                            || low.contains("gemini")
+            .map(|v| {
+                let up_total = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                let down_total = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                let (up_rate, down_rate) = update_global_traffic_rates(up_total, down_total);
+                let (total_cnt, ai_cnt, tun_cnt) = v
+                    .get("connections")
+                    .and_then(|c| c.as_array())
+                    .map(|arr| {
+                        let ai_cnt = arr
+                            .iter()
+                            .filter(|item| {
+                                item.get("chains")
+                                    .and_then(|ch| ch.as_array())
+                                    .map(|chains| {
+                                        chains.iter().filter_map(|s| s.as_str()).any(|s| {
+                                            let low = s.to_ascii_lowercase();
+                                            s.contains("AI 服务")
+                                                || s.contains("AI 零丢包")
+                                                || s.starts_with("🤖 AI")
+                                                || s.starts_with("🛡️ AI")
+                                                || low.contains("openai")
+                                                || low.contains("claude")
+                                                || low.contains("gemini")
+                                        })
                                     })
-                                })
-                                .unwrap_or(false)
-                        })
-                        .count();
-                    let tun_cnt = arr
-                        .iter()
-                        .filter(|item| {
-                            item.get("metadata")
-                                .and_then(|m| m.get("type"))
-                                .and_then(|t| t.as_str())
-                                == Some("Tun")
-                        })
-                        .count();
-                    (arr.len(), ai_cnt, tun_cnt)
-                })
+                                    .unwrap_or(false)
+                            })
+                            .count();
+                        let tun_cnt = arr
+                            .iter()
+                            .filter(|item| {
+                                item.get("metadata")
+                                    .and_then(|m| m.get("type"))
+                                    .and_then(|t| t.as_str())
+                                    == Some("Tun")
+                            })
+                            .count();
+                        (arr.len(), ai_cnt, tun_cnt)
+                    })
+                    .unwrap_or((0, 0, 0));
+                (
+                    total_cnt,
+                    ai_cnt,
+                    tun_cnt,
+                    up_total,
+                    down_total,
+                    up_rate,
+                    down_rate,
+                )
             })
-            .unwrap_or((0, 0, 0))
+            .unwrap_or((0, 0, 0, 0, 0, 0, 0))
     } else {
-        (0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0)
     };
 
     let groups_out = if proxy_res.0 == 200 {
@@ -268,6 +386,10 @@ pub async fn query_overview() -> Value {
         "active_connections": active_connections,
         "ai_active_connections": ai_active_connections,
         "tun_active_connections": tun_active_connections,
+        "upload_total": upload_total,
+        "download_total": download_total,
+        "upload_rate_bps": upload_rate_bps,
+        "download_rate_bps": download_rate_bps,
         "groups": groups_out,
     })
 }
@@ -377,5 +499,48 @@ mod tests {
             .filter_map(|v| v.get("name").and_then(|s| s.as_str()))
             .collect();
         assert_eq!(names, vec!["MainProxy", "OpenAI"]);
+    }
+
+    #[test]
+    fn compute_traffic_rates_covers_initial_normal_burst_stale_and_rollback() {
+        let t0 = Instant::now();
+
+        // 首次采样：返回 (0, 0) 并建立基线
+        let (s1, up1, down1) = compute_traffic_rates(None, t0, 1_000, 2_000);
+        assert_eq!((up1, down1), (0, 0));
+        assert_eq!(s1.last_up, 1_000);
+        assert_eq!(s1.last_down, 2_000);
+        assert_eq!(s1.last_up_rate, 0);
+        assert_eq!(s1.last_down_rate, 0);
+
+        // 正常增量（间隔 2.0s）：按差值除以 dt 计算
+        let t1 = t0 + Duration::from_secs(2);
+        let (s2, up2, down2) = compute_traffic_rates(Some(&s1), t1, 5_000, 12_000);
+        assert_eq!((up2, down2), (2_000, 5_000));
+        assert_eq!(s2.last_at, t1);
+        assert_eq!(s2.last_up, 5_000);
+        assert_eq!(s2.last_down, 12_000);
+
+        // 短突发（间隔 0.1s < 0.25s）：复用上次速率且不覆盖基线
+        let t_burst = t1 + Duration::from_millis(100);
+        let (s_burst, up_b, down_b) = compute_traffic_rates(Some(&s2), t_burst, 9_000, 30_000);
+        assert_eq!((up_b, down_b), (2_000, 5_000));
+        assert_eq!(s_burst, s2);
+
+        // 陈旧窗口（间隔 20.0s > 15.0s）：重置基线并返回 (0, 0)
+        let t_stale = t1 + Duration::from_secs(20);
+        let (s_stale, up_s, down_s) = compute_traffic_rates(Some(&s2), t_stale, 25_000, 52_000);
+        assert_eq!((up_s, down_s), (0, 0));
+        assert_eq!(s_stale.last_at, t_stale);
+        assert_eq!(s_stale.last_up, 25_000);
+        assert_eq!(s_stale.last_down, 52_000);
+
+        // 计数器回退清零（Mihomo 重启）：安全归 0 不下溢并更新基线
+        let t_rb = t_stale + Duration::from_secs(2);
+        let (s_rb, up_rb, down_rb) = compute_traffic_rates(Some(&s_stale), t_rb, 400, 800);
+        assert_eq!((up_rb, down_rb), (0, 0));
+        assert_eq!(s_rb.last_at, t_rb);
+        assert_eq!(s_rb.last_up, 400);
+        assert_eq!(s_rb.last_down, 800);
     }
 }

@@ -233,6 +233,19 @@ pub fn resolve_region_badge(
     "GLOBAL · AUTO".to_string()
 }
 
+pub fn build_public_meta(
+    cfg: &ConsoleRuntimeConfig,
+    anti_cn: &Option<Value>,
+    cf_state: &Option<Value>,
+) -> Value {
+    json!({
+        "console_version": env!("CARGO_PKG_VERSION"),
+        "brand_name": cfg.brand_name,
+        "brand_emblem": cfg.brand_emblem,
+        "region_badge": resolve_region_badge(cfg, anti_cn, cf_state),
+    })
+}
+
 pub fn build_meta(
     cfg: &ConsoleRuntimeConfig,
     anti_cn: &Option<Value>,
@@ -243,6 +256,8 @@ pub fn build_meta(
     let nodes_cf = format!("https://{}/sub/{}/nodes.txt", cfg.edge_host, cfg.sub_token);
     let nodes_direct = format!("https://{}/sub/{}/nodes.txt", cfg.landing_host, cfg.sub_token);
     json!({
+        "console_version": env!("CARGO_PKG_VERSION"),
+        "update_repo": cfg.update_repo,
         "brand_name": cfg.brand_name,
         "brand_emblem": cfg.brand_emblem,
         "sub_profile_name": cfg.sub_profile_name,

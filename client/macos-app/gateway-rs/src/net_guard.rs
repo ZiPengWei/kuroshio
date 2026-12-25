@@ -62,6 +62,20 @@ const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
     "gvt1.com",
     "gvt2.com",
     "microsoft.com",
+    "challenges.cloudflare.com",
+    "cloudflare.com",
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "openai.com",
+    "chatgpt.com",
+    "antigravity.google",
+    "openrouter.ai",
+    "x.ai",
+    "perplexity.ai",
+    "cursor.sh",
+    "cursor.com",
+    "panstar.ai",
     "cn",
     "local",
     "lan",
@@ -796,6 +810,7 @@ struct GuardInner {
 
 pub struct NetGuardState {
     _log: Arc<LogHub>,
+    base_domains: Vec<String>,
     inner: Mutex<GuardInner>,
     sync_lock: AsyncMutex<()>,
     sync_in_progress: AtomicBool,
@@ -804,9 +819,18 @@ pub struct NetGuardState {
 }
 
 impl NetGuardState {
-    pub fn new(log: Arc<LogHub>) -> Self {
+    pub fn new(log: Arc<LogHub>, base_domains: Vec<String>) -> Self {
+        let mut norm_bases: Vec<String> = Vec::new();
+        for raw in base_domains {
+            let b = normalize_domain_bare(&raw);
+            if !b.is_empty() && !norm_bases.iter().any(|x| x == &b) {
+                norm_bases.push(b);
+            }
+        }
+        let bulk_domains = load_learned_bulk(&norm_bases);
         Self {
             _log: log,
+            base_domains: norm_bases,
             inner: Mutex::new(GuardInner {
                 last_net: NetworkState::default(),
                 env_exported: false,
@@ -818,7 +842,7 @@ impl NetGuardState {
                 last_relay_mode: "unknown".to_string(),
                 last_slots: Vec::new(),
                 last_sync_at: String::new(),
-                bulk_domains: load_learned_bulk(),
+                bulk_domains,
             }),
             sync_lock: AsyncMutex::new(()),
             sync_in_progress: AtomicBool::new(false),
@@ -921,12 +945,11 @@ impl NetGuardState {
         })
     }
 
-    pub fn render_learned_bulk_yaml(&self) -> String {
+    pub fn render_learned_bulk_yaml(&self, extra_skip_domains: &HashSet<String>) -> String {
         let now = unix_now_secs();
         let mut g = self.inner.lock();
-        let before = g.bulk_domains.len();
-        g.bulk_domains.retain(|_, &mut ts| now - ts < BULK_LEARN_TTL_SEC);
-        let snapshot = if g.bulk_domains.len() != before {
+        let pruned = prune_bulk_domains(&mut g.bulk_domains, &self.base_domains, extra_skip_domains, now);
+        let snapshot = if pruned {
             Some(g.bulk_domains.clone())
         } else {
             None
@@ -948,7 +971,29 @@ impl NetGuardState {
     }
 }
 
-fn load_learned_bulk() -> HashMap<String, f64> {
+fn host_matches_extra_skip(host: &str, extra_skip_domains: &HashSet<String>) -> bool {
+    extra_skip_domains.iter().any(|raw| {
+        let s = normalize_domain_bare(raw);
+        !s.is_empty() && (host == s || host.ends_with(&format!(".{}", s)))
+    })
+}
+
+fn prune_bulk_domains(
+    map: &mut HashMap<String, f64>,
+    base_domains: &[String],
+    extra_skip_domains: &HashSet<String>,
+    now: f64,
+) -> bool {
+    let before = map.len();
+    map.retain(|dom, &mut ts| {
+        now - ts < BULK_LEARN_TTL_SEC
+            && !should_skip_bulk_host(dom, base_domains)
+            && !host_matches_extra_skip(dom, extra_skip_domains)
+    });
+    map.len() != before
+}
+
+fn load_learned_bulk(base_domains: &[String]) -> HashMap<String, f64> {
     let Ok(txt) = fs::read_to_string(learned_bulk_path()) else {
         return HashMap::new();
     };
@@ -957,14 +1002,22 @@ fn load_learned_bulk() -> HashMap<String, f64> {
     };
     let now = unix_now_secs();
     let mut out = HashMap::new();
+    let mut pruned = false;
     if let Some(obj) = v.get("domains").and_then(|d| d.as_object()) {
         for (k, val) in obj {
             if let (Some(dom), Some(ts)) = (normalize_bulk_host(k), val.as_f64()) {
-                if now - ts < BULK_LEARN_TTL_SEC && !should_skip_bulk_host(&dom, &[]) {
+                if now - ts < BULK_LEARN_TTL_SEC && !should_skip_bulk_host(&dom, base_domains) {
                     out.insert(dom, ts);
+                } else {
+                    pruned = true;
                 }
+            } else {
+                pruned = true;
             }
         }
+    }
+    if pruned {
+        save_learned_bulk(&out);
     }
     out
 }
@@ -3626,18 +3679,23 @@ pub async fn run(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_clash_verge_active_profile, read_cluster_isp_entry, replace_or_insert_tun_block,
-        resolve_active_cluster_from_yaml, sanitize_tun_direct_bypass_domains,
-        should_skip_bulk_host, write_cluster_isp_entry, ActiveClusterResolution,
+        parse_clash_verge_active_profile, prune_bulk_domains, read_cluster_isp_entry,
+        replace_or_insert_tun_block, resolve_active_cluster_from_yaml,
+        sanitize_tun_direct_bypass_domains, should_skip_bulk_host, write_cluster_isp_entry,
+        ActiveClusterResolution,
     };
     use crate::{ClientConfigFile, ClusterProfileConfig};
     use serde_json::json;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn bulk_skip_protects_github_play_and_apple_cdns() {
-        let base_domains = vec!["example.com".to_string(), "example.org".to_string()];
+        let base_domains = vec![
+            "example.com".to_string(),
+            "example.org".to_string(),
+        ];
         for host in [
             "release-assets.githubusercontent.com",
             "rr2---sn-oguelnsl.xn--ngstr-lra8j.com",
@@ -3648,6 +3706,23 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             "edge.example.com",
             "lax.example.org",
+            "example.org",
+            "sub.example.org",
+            "challenges.cloudflare.com",
+            "api.cloudflare.com",
+            "panstar.ai",
+            "api.panstar.ai",
+            "api.anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "api.openai.com",
+            "chatgpt.com",
+            "antigravity.google",
+            "openrouter.ai",
+            "api.x.ai",
+            "api.perplexity.ai",
+            "cursor.sh",
+            "api2.cursor.com",
         ] {
             assert!(
                 should_skip_bulk_host(host, &base_domains),
@@ -3656,6 +3731,28 @@ mod tests {
             );
         }
         assert!(!should_skip_bulk_host("downloads.example.net", &base_domains));
+    }
+
+    #[test]
+    fn prune_bulk_domains_cleans_cluster_cf_ai_and_extra_hosts() {
+        let now = 1_800_000_000.0;
+        let base_domains = vec!["example.org".to_string()];
+        let mut extra_skip = HashSet::new();
+        extra_skip.insert("custom-ai.example.net".to_string());
+
+        let mut map = HashMap::new();
+        map.insert("example.org".to_string(), now);
+        map.insert("challenges.cloudflare.com".to_string(), now);
+        map.insert("panstar.ai".to_string(), now);
+        map.insert("api.anthropic.com".to_string(), now);
+        map.insert("sub.custom-ai.example.net".to_string(), now);
+        map.insert("expired.example.net".to_string(), now - 8.0 * 86400.0);
+        map.insert("downloads.blackmagicdesign.com".to_string(), now);
+
+        let pruned = prune_bulk_domains(&mut map, &base_domains, &extra_skip, now);
+        assert!(pruned);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("downloads.blackmagicdesign.com"));
     }
 
     #[test]

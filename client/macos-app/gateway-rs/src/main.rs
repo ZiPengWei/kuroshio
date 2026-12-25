@@ -22,6 +22,8 @@ pub mod ai_learner;
 pub mod mihomo;
 pub mod net_guard;
 pub mod smart_proxy;
+pub mod updater;
+pub mod vps_traffic;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -157,6 +159,12 @@ pub struct ClientConfigFile {
     pub cf_probe_seeds: Vec<String>,
     #[serde(default)]
     pub route_aliases: HashMap<String, String>,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
+}
+
+fn default_update_repo() -> String {
+    updater::DEFAULT_UPDATE_REPO.to_string()
 }
 
 fn default_brand() -> String {
@@ -204,6 +212,7 @@ impl Default for ClientConfigFile {
             extra_no_proxy: Vec::new(),
             cf_probe_seeds: Vec::new(),
             route_aliases: aliases,
+            update_repo: default_update_repo(),
         }
     }
 }
@@ -856,6 +865,8 @@ pub struct AppState {
     pub accel: Arc<ai_accel::AiAccelState>,
     pub guard: Arc<net_guard::NetGuardState>,
     pub learner: Arc<ai_learner::LearnerState>,
+    pub updater: Arc<updater::UpdaterState>,
+    pub vps_traffic: Arc<vps_traffic::VpsTrafficState>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub flush_notify: Notify,
@@ -901,6 +912,7 @@ impl AppState {
             self.cfg.client.brand_name.trim().to_string()
         };
         let active_res = self.guard.active_cluster_snapshot(&self.cfg.client);
+        let vps_traffic_st = self.vps_traffic.snapshot_and_trigger(&active_res);
         let (brand_name, console_url, active_cluster_json) = match active_res {
             net_guard::ActiveClusterResolution::Matched {
                 cluster,
@@ -991,7 +1003,9 @@ impl AppState {
             "ai_accel": accel_st,
             "net_guard": guard_st,
             "mihomo": mihomo_st,
+            "vps_traffic": vps_traffic_st,
             "ai_learner": learner_st,
+            "update": self.updater.status_json(),
             "recent_logs": logs,
         })
     }
@@ -1196,8 +1210,13 @@ async fn main() {
         &cfg.client.route_aliases,
         log.clone(),
     ));
-    let guard = Arc::new(net_guard::NetGuardState::new(log.clone()));
+    let guard = Arc::new(net_guard::NetGuardState::new(
+        log.clone(),
+        cfg.client.all_base_domains(),
+    ));
     let learner = Arc::new(ai_learner::LearnerState::new(log.clone()));
+    let updater = Arc::new(updater::UpdaterState::new(log.clone()));
+    let vps_traffic = Arc::new(vps_traffic::VpsTrafficState::new(log.clone()));
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
@@ -1207,6 +1226,8 @@ async fn main() {
         accel,
         guard,
         learner,
+        updater,
+        vps_traffic,
         shutdown_tx: shutdown_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
         flush_notify: Notify::new(),
@@ -1272,6 +1293,11 @@ async fn main() {
         ai_learner::run(st_learner).await;
     });
 
+    let st_updater = state.clone();
+    let h_updater = tokio::spawn(async move {
+        updater::run(st_updater).await;
+    });
+
     if let Some(ppid) = cfg.parent_pid {
         let tx = shutdown_tx.clone();
         let l = log.clone();
@@ -1315,7 +1341,7 @@ async fn main() {
     let _ = tokio::time::timeout(Duration::from_millis(800), async {
         h_smart.abort();
         h_accel.abort();
-        let _ = tokio::join!(h_guard, h_learner);
+        let _ = tokio::join!(h_guard, h_learner, h_updater);
     })
     .await;
 
