@@ -408,7 +408,30 @@ async fn api_action_cf(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 }
 
 async fn api_action_watchdog(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    run_script_action(state, headers, "/usr/local/bin/relay-watchdog.py", "中转池巡检与三网回程探测").await
+    if let Err(r) = require_auth(&state, &headers, true) {
+        return r;
+    }
+    let label = if state.cfg.relays_configured > 0 {
+        "中转池巡检与三网回程探测"
+    } else {
+        "国内三网回程延迟探测"
+    };
+    match Command::new("python3")
+        .arg("/usr/local/bin/relay-watchdog.py")
+        .env("FORCE_BW_PROBE", "1")
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {
+            persist_tick(&state.cfg, &state.ledger, &state.history, &state.sampler);
+            Json(json!({ "ok": true, "message": format!("{} 已完成", label) })).into_response()
+        }
+        Ok(o) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("{} 失败: {}", label, String::from_utf8_lossy(&o.stderr).trim()),
+        ),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("执行异常: {}", e)),
+    }
 }
 
 async fn api_action_anticn(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

@@ -801,7 +801,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
           </div>
 
           <div class="sub-head" id="relayListHead">
-            <span>阶梯节点池（按优先级自动切换）</span>
+            <span id="relayListTitle">阶梯节点池（按优先级自动切换）</span>
             <span class="mono" id="relayModeLabel">--</span>
           </div>
           <div class="relay-list" id="relayBody"></div>
@@ -814,7 +814,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 
           <div class="port-section">
             <div class="sub-head">
-              <span>关键入口端口连通性（TCP + QUIC）</span>
+              <span id="portSectionTitle">关键入口端口连通性（TCP + QUIC）</span>
               <span class="pill ok" id="portSummary">--</span>
             </div>
             <div class="port-grid" id="portGrid"></div>
@@ -827,7 +827,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
         <div class="card">
           <div class="card-head">
             <div class="card-title-wrap">
-              <h2 class="card-title">探针带宽与三网回程历史趋势</h2>
+              <h2 class="card-title" id="histCardTitle">探针带宽与三网回程历史趋势</h2>
             </div>
             <div class="chip-bar">
               <button type="button" class="chip active hist-range" data-range="24h">24h (2m)</button>
@@ -1101,7 +1101,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
             <div class="card-head">
               <div class="card-title-wrap">
                 <h2 class="card-title">国内三网回程探测锚点</h2>
-                <div class="card-sub">用于中转看门狗 ICMP 回程延迟与丢包监控（最多 6 条公网 IPv4）</div>
+                <div class="card-sub">用于单机与中转看门狗的国内三网 ICMP 回程延迟与丢包监控（最多 6 条公网 IPv4）</div>
               </div>
               <button type="button" class="btn sm" id="btnAddIspTarget">+ 新增锚点</button>
             </div>
@@ -1768,6 +1768,27 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     }).join("");
     $("cfTelStrip").innerHTML = '<span>客户端遥测池</span>' + telHtml;
 
+    // Sync history metric & auxiliary tab labels for solo vs multi-relay topology
+    const hasRelays = (m.relays_configured || 0) > 0;
+    syncHistoryModeForTopology(hasRelays);
+    const portTitleEl = $("portSectionTitle");
+    if (portTitleEl) {
+      portTitleEl.textContent = hasRelays ? "关键入口端口连通性（TCP + QUIC）" : "本机核心协议与引擎端口（TCP + UDP）";
+    }
+    const relayFilterBtn = document.querySelector('#nodeFilterBar [data-cat="relay"]');
+    const relayDirectBtn = document.querySelector('#nodeFilterBar [data-cat="relay_direct"]');
+    if (relayFilterBtn) relayFilterBtn.classList.toggle("hidden", !hasRelays);
+    if (relayDirectBtn) relayDirectBtn.classList.toggle("hidden", !hasRelays);
+    if (!hasRelays && (state.nodeFilter === "relay" || state.nodeFilter === "relay_direct")) {
+      state.nodeFilter = "all";
+      document.querySelectorAll("#nodeFilterBar [data-cat]").forEach((x) => {
+        x.classList.toggle("active", x.dataset.cat === "all");
+      });
+      renderNodeList();
+    }
+    const wdLogBtn = document.querySelector('#logSourceBar [data-src="watchdog"]');
+    if (wdLogBtn) wdLogBtn.textContent = hasRelays ? "中转巡检" : "三网回程";
+
     // Relay Pool (Right Flush Column)
     renderRelayPool(d);
 
@@ -1778,7 +1799,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     $("portSummary").className = "pill " + (okPorts === ports.length ? "ok" : "warn");
     $("portGrid").innerHTML = ports.map((p) => {
       const cls = p.ok ? "ok" : (p.note ? "warn" : "err");
-      const badge = p.ok ? (Number(p.rtt_ms || 0).toFixed(1) + " ms") : (p.note || "离线");
+      const badge = p.ok ? (p.badge || (Number(p.rtt_ms || 0).toFixed(1) + " ms")) : (p.note || "离线");
       return '<div class="port-cell"><div class="port-top"><span class="mono" style="display:inline-flex;align-items:center;gap:5px"><span class="dot ' + cls + '"></span>'
         + esc(p.proto) + ' :' + esc(p.port) + '</span><span class="pill ' + cls + '" style="font-size:10.5px;padding:1px 6px">' + esc(badge) + '</span></div>'
         + '<div class="port-sub">' + esc(p.label) + '</div></div>';
@@ -1845,28 +1866,158 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     return '<svg class="relay-mini-svg" viewBox="0 0 96 22"><path d="' + path + '" fill="none" stroke="' + color + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   }
 
+  function syncHistoryModeForTopology(hasRelays) {
+    const titleEl = $("histCardTitle");
+    if (titleEl) {
+      titleEl.textContent = hasRelays ? "探针带宽与三网回程历史趋势" : "落地吞吐与三网回程历史趋势";
+    }
+    const bwBtn = document.querySelector('.hist-metric[data-metric="bw"]');
+    if (bwBtn) bwBtn.classList.toggle("hidden", !hasRelays);
+    if (!hasRelays && state.histMetric === "bw") {
+      state.histMetric = "landing";
+      document.querySelectorAll(".hist-metric").forEach((x) => {
+        x.classList.toggle("active", x.dataset.metric === "landing");
+      });
+      if (state.histPoints.length > 0) drawHistoryChart();
+    }
+  }
+
+  function renderCnIspRow(rs, isSolo) {
+    const isps = (rs && rs.cn_isp_rtt) || {};
+    const keys = Object.keys(isps);
+    const show = isSolo || keys.length > 0;
+    $("ispSectionHead").classList.toggle("hidden", !show);
+    $("ispRow").classList.toggle("hidden", !show);
+    if (!keys.length) {
+      $("ispRow").innerHTML = isSolo
+        ? '<div class="empty-state" style="grid-column:1/-1;padding:12px">等待首次三网回程探测，点击右上角「探测回程」立即采集或等待 2 分钟定时更新</div>'
+        : "";
+      return;
+    }
+    $("ispRow").innerHTML = keys.map((k) => {
+      const v = isps[k] || {};
+      const ms = v.rtt_ms != null && v.rtt_ms >= 0 ? v.rtt_ms : v.ms;
+      const loss = Number(v.loss_pct || 0);
+      const valCls = !v.ok || ms == null ? "err" : (loss >= 15 ? "warn" : "");
+      const tip = v.host ? ("探测目标 " + v.host) : "";
+      return '<div class="isp-chip" title="' + esc(tip) + '"><div class="isp-chip-k">' + esc(v.label || k.toUpperCase()) + '</div>'
+        + '<div class="isp-chip-v mono' + (valCls ? (' ' + valCls) : '') + '" style="' + (valCls === 'err' ? 'color:var(--err)' : (valCls === 'warn' ? 'color:var(--warn)' : '')) + '">'
+        + (v.ok && ms != null ? (Number(ms).toFixed(1) + ' ms') : '不可达') + '</div>'
+        + '<div class="kpi-sub">丢包 ' + loss.toFixed(0) + '%</div></div>';
+    }).join("");
+  }
+
   function renderRelayPool(d) {
     if (!d) return;
     const m = d.meta || {};
+    const h = d.host || {};
+    const c = d.cert || {};
+    const ac = d.anti_cn || {};
     const ra = d.running_actions || {};
-    const hasRelays = (m.relays_configured || 0) > 0 && d.relay_state;
-    $("btnRunWatchdog").disabled = !!ra.watchdog;
-    $("btnRunWatchdog").textContent = ra.watchdog ? "巡检中..." : "立即巡检";
-    $("btnRunWatchdog").classList.toggle("hidden", !hasRelays);
+    const hasRelays = (m.relays_configured || 0) > 0;
+    const rs = d.relay_state || null;
+
     if (!hasRelays) {
-      $("relayCardTitle").textContent = "单机直连与 Cloudflare 优选模式";
-      $("poolTitle").textContent = "纯单机落地 · " + (m.landing_host || "-");
-      $("poolDnsBadge").textContent = "0 中转";
-      $("poolStatusBadge").textContent = "SOLO";
-      $("poolIcmpMeta").textContent = "所有流量经 Reality / Hysteria2 直连或 CF 优选出口";
-      $("poolUpdatedAt").textContent = "";
-      $("relayBody").innerHTML = '<div class="empty-state">当前为 0 中转极简模式，可随时在 cluster.toml 添加 [[relays]] 扩容为阶梯中转池。</div>';
-      $("ispSectionHead").classList.add("hidden");
-      $("ispRow").classList.add("hidden");
+      $("btnRunWatchdog").classList.remove("hidden");
+      $("btnRunWatchdog").disabled = !!ra.watchdog;
+      $("btnRunWatchdog").textContent = ra.watchdog ? "探测中..." : "探测回程";
+      $("relayCardTitle").textContent = "单机直连与回程链路";
+      $("relayCardSub").textContent = "零中转原生直连 · 国内三网回程定时探测与本机协议栈体检";
+
+      const isps = (rs && rs.cn_isp_rtt) || {};
+      const ispKeys = Object.keys(isps);
+      const okIsps = ispKeys.map((k) => isps[k]).filter((v) => v && v.ok && (v.rtt_ms != null ? v.rtt_ms >= 0 : v.ms != null));
+      const allDown = ispKeys.length > 0 && okIsps.length === 0;
+      const ccTxt = (h.tcp_cc && h.tcp_cc !== "-") ? String(h.tcp_cc).toUpperCase() : "";
+      const qdTxt = (h.qdisc && h.qdisc !== "-") ? String(h.qdisc).toUpperCase() : "";
+      const stackTxt = [ccTxt, qdTxt].filter(Boolean).join(" + ") || "BBR + FQ";
+
+      $("poolBanner").className = "pool-banner" + (allDown ? " warn" : "");
+      $("poolTitle").textContent = "纯单机原生直连 · " + (m.landing_host || "-");
+      $("poolDnsBadge").textContent = m.landing_has_ipv6 ? "双栈 IPv4+IPv6" : "纯 IPv4";
+      $("poolStatusBadge").textContent = allDown ? "回程异常" : "SOLO 直连";
+      $("poolStatusBadge").className = "pill " + (allDown ? "warn" : "ok");
+      if (okIsps.length > 0) {
+        const avgMs = okIsps.reduce((s, v) => s + Number(v.rtt_ms != null && v.rtt_ms >= 0 ? v.rtt_ms : v.ms), 0) / okIsps.length;
+        const avgLoss = ispKeys.reduce((s, k) => s + Number((isps[k] && isps[k].loss_pct) || 0), 0) / ispKeys.length;
+        $("poolIcmpMeta").textContent = "三网均延迟 " + avgMs.toFixed(1) + " ms · 平均丢包 " + avgLoss.toFixed(0) + "% · " + stackTxt;
+      } else if (allDown) {
+        $("poolIcmpMeta").textContent = "三网回程当前均不可达，请检查防火墙或探测锚点 · " + stackTxt;
+      } else {
+        $("poolIcmpMeta").textContent = "等待首次三网回程探测 · 可点击右上角「探测回程」";
+      }
+      $("poolUpdatedAt").textContent = (rs && rs.updated_at) ? ("更新 " + String(rs.updated_at).replace(/^\d{4}-/, "")) : "尚未探测";
+
+      $("relayListTitle").textContent = "单机接入架构与协议栈";
+      $("relayModeLabel").textContent = "solo · direct";
+
+      const hopTxt = m.hy2_port_hop_range || ((m.hy2_up_mbps || m.hy2_down_mbps) ? ((m.hy2_up_mbps || "-") + "/" + (m.hy2_down_mbps || "-") + " Mbps") : "443 UDP");
+      const hopTip = (m.hy2_up_mbps || m.hy2_down_mbps)
+        ? ("端口跳跃 " + (m.hy2_port_hop_range || "-") + " · 限速 " + (m.hy2_up_mbps || "-") + " / " + (m.hy2_down_mbps || "-") + " Mbps")
+        : hopTxt;
+      const aiPrimaryLabel = m.solo_ai_primary === "hysteria2" ? "AI 主路 · Hysteria2 极速" : "AI 主路 · Reality 极稳";
+
+      const wh = ac.warp_health || {};
+      const warpEnabled = wh.enabled != null ? wh.enabled : !!ac.warp_enabled;
+      const warpHealthy = !warpEnabled || !!wh.ok;
+      const certDays = Number(c.days_left != null ? c.days_left : -1);
+      const certTxt = c.ok && certDays >= 0 ? (certDays + " 天") : (c.ok ? "有效" : "待检");
+      const certCls = !c.ok ? " warn" : (c.healthy_30d ? " ok" : " warn");
+      const plats = Array.isArray(ac.platforms) ? ac.platforms : [];
+      const nativeCnt = plats.filter((p) => p && !p.poisoned && p.route !== "WARP").length;
+      const managedCnt = Number(ac.managed_domains_count || 0);
+      const ecoTxt = plats.length ? (nativeCnt + "/" + plats.length + " 原生 · " + managedCnt + " 托管") : ("托管 " + managedCnt + " 域");
+      const ecoDotCls = (!c.ok || !warpHealthy) ? "warn" : "ok";
+      const ecoPillCls = !warpEnabled ? "ok" : (wh.ok ? "violet" : "warn");
+      const ecoPillTxt = !warpEnabled ? "纯原生直出" : (wh.ok ? "WARP 正常" : "WARP 异常");
+
+      $("relayBody").innerHTML =
+        '<div class="relay-card is-active">'
+        + '<div class="relay-card-head">'
+        + '<span class="relay-title"><span class="dot ok"></span>'
+        + '<span>直连入口 · ' + esc(m.landing_host || "-") + '</span>'
+        + '<span class="relay-spec mono">Reality + Hy2 + WS</span></span>'
+        + '<span class="pill ok">' + (m.landing_has_ipv6 ? "双栈直连" : "IPv4 直连") + '</span>'
+        + '</div>'
+        + '<div class="relay-metrics-grid">'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">CDN 边缘域</div><div class="relay-metric-v mono" title="' + esc(m.edge_host || "-") + '">' + esc(m.edge_host || "-") + '</div></div>'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">IPv6 入口</div><div class="relay-metric-v mono" title="' + esc(m.landing_has_ipv6 ? (m.ipv6_host || "已启用") : "未启用") + '">' + esc(m.landing_has_ipv6 ? (m.ipv6_host || "已启用") : "未启用") + '</div></div>'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">Hy2 跳跃 / 限速</div><div class="relay-metric-v mono" title="' + esc(hopTip) + '">' + esc(hopTxt) + '</div></div>'
+        + '</div>'
+        + '<div class="relay-mini-row">'
+        + '<span class="relay-mini-spark mono">拥塞控制 ' + esc(stackTxt) + '</span>'
+        + '<span class="pill accent" style="font-size:10.5px;padding:1px 7px">' + esc(aiPrimaryLabel) + '</span>'
+        + '</div></div>'
+        + '<div class="relay-card">'
+        + '<div class="relay-card-head">'
+        + '<span class="relay-title"><span class="dot ' + ecoDotCls + '"></span>'
+        + '<span>出站安全与 DNS 引擎</span></span>'
+        + '<span class="pill ' + ecoPillCls + '">' + esc(ecoPillTxt) + '</span>'
+        + '</div>'
+        + '<div class="relay-metrics-grid">'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">TLS 证书余期</div><div class="relay-metric-v mono' + certCls + '">' + esc(certTxt) + '</div></div>'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">本地加密 DNS</div><div class="relay-metric-v mono">' + (m.unbound_enabled ? "Unbound DoT :5353" : "DoH 直连") + '</div></div>'
+        + '<div class="relay-metric-cell"><div class="relay-metric-k">生态原生状态</div><div class="relay-metric-v mono" title="' + esc(ecoTxt) + '">' + esc(ecoTxt) + '</div></div>'
+        + '</div>'
+        + '<div class="relay-mini-row">'
+        + '<span class="relay-mini-spark">支持在 cluster.toml 添加 [[relays]] 无缝平滑扩容为阶梯中转池</span>'
+        + '</div></div>';
+
+      renderCnIspRow(rs, true);
       return;
     }
 
-    const rs = d.relay_state;
+    $("btnRunWatchdog").classList.remove("hidden");
+    $("btnRunWatchdog").disabled = !!ra.watchdog;
+    $("btnRunWatchdog").textContent = ra.watchdog ? "巡检中..." : "立即巡检";
+    $("relayCardTitle").textContent = "阶梯中转专线池与跨海链路";
+    $("relayCardSub").textContent = "按优先级自动巡检带宽与延迟 · 限速自动切备";
+    $("relayListTitle").textContent = "阶梯节点池（按优先级自动切换）";
+    if (!rs) {
+      $("relayBody").innerHTML = '<div class="empty-state">等待中转池首次巡检数据...</div>';
+      renderCnIspRow(null, false);
+      return;
+    }
     const act = String(rs.active_relay || "-").toUpperCase();
     const allThr = rs.relay_mode === "throttled";
     $("poolBanner").className = "pool-banner" + (allThr ? " warn" : "");
@@ -1967,17 +2118,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
         + '</div>';
     }).join("");
 
-    const isps = rs.cn_isp_rtt || {};
-    const keys = Object.keys(isps);
-    $("ispSectionHead").classList.toggle("hidden", !keys.length);
-    $("ispRow").classList.toggle("hidden", !keys.length);
-    $("ispRow").innerHTML = keys.map((k) => {
-      const v = isps[k] || {};
-      const ms = v.rtt_ms != null && v.rtt_ms >= 0 ? v.rtt_ms : v.ms;
-      return '<div class="isp-chip"><div class="isp-chip-k">' + esc(v.label || k.toUpperCase()) + '</div>'
-        + '<div class="isp-chip-v mono">' + (v.ok && ms != null ? (Number(ms).toFixed(1) + ' ms') : '不可达') + '</div>'
-        + '<div class="kpi-sub">丢包 ' + Number(v.loss_pct || 0).toFixed(0) + '%</div></div>';
-    }).join("");
+    renderCnIspRow(rs, false);
   }
 
   function renderAiRoutes() {
@@ -2970,7 +3111,15 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     finally { btn.disabled = false; }
   }
   $("btnUpdateCf").addEventListener("click", () => runAction($("btnUpdateCf"), "/api/actions/update-cf", "正在运行 CF 三网优选...", "CF 优选完成"));
-  $("btnRunWatchdog").addEventListener("click", () => runAction($("btnRunWatchdog"), "/api/actions/run-watchdog", "正在运行中转池巡检...", "巡检完成"));
+  $("btnRunWatchdog").addEventListener("click", () => {
+    const isMulti = !!(state.overview && state.overview.meta && state.overview.meta.relays_configured > 0);
+    runAction(
+      $("btnRunWatchdog"),
+      "/api/actions/run-watchdog",
+      isMulti ? "正在运行中转池巡检..." : "正在探测国内三网回程...",
+      isMulti ? "巡检完成" : "三网回程探测完成"
+    );
+  });
   $("btnRunAntiCn").addEventListener("click", () => runAction($("btnRunAntiCn"), "/api/actions/run-anticn", "正在检测 5 大生态与 WARP 出口...", "检测完成"));
 
   $("closeQrBtn").addEventListener("click", () => $("qrModal").classList.add("hidden"));

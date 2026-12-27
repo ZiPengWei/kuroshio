@@ -465,11 +465,28 @@ def sync_floating_dns(rt: Dict[str, Any], active_relay: Dict[str, Any]) -> str:
         return f"error({str(exc)[:60]})"
 
 
+def _load_cn_isp_targets(rt: Dict[str, Any], state_dir: Path) -> Any:
+    user_settings = load_json(state_dir / "user-settings.json", None)
+    cn_targets = (rt.get("telemetry") or {}).get("cn_isp_targets") or {}
+    if isinstance(user_settings, dict):
+        tele_ov = user_settings.get("telemetry")
+        if isinstance(tele_ov, dict) and isinstance(tele_ov.get("cn_isp_targets"), list) and tele_ov["cn_isp_targets"]:
+            cn_targets = tele_ov["cn_isp_targets"]
+    return cn_targets
+
+
+def _append_watchdog_log(log_line: str) -> None:
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as lf:
+            lf.write(log_line + "\n")
+    except Exception:
+        pass
+
+
 def main() -> int:
     rt = load_json(RUNTIME_CFG_PATH, {})
     relays: List[Dict[str, Any]] = sorted(rt.get("relays") or [], key=lambda r: int(r.get("priority", 10)))
-    if not relays:
-        return 0
 
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = open(LOCK_PATH, "w")
@@ -480,12 +497,46 @@ def main() -> int:
 
     state_dir = Path(rt.get("paths", {}).get("state_dir", "/var/lib/kuroshio"))
     state_path = state_dir / "relay-state.json"
+    now = int(time.time())
+
+    if not relays:
+        cn_targets = _load_cn_isp_targets(rt, state_dir)
+        cn_isp_rtt = probe_cn_isp_targets(cn_targets)
+        state_doc = {
+            "ts": now,
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            "active_relay": "",
+            "active_host": "",
+            "relay_mode": "solo",
+            "floating_fqdn": "",
+            "dns_sync": "solo",
+            "icmp_v4_ms": None,
+            "loss_v4_pct": None,
+            "icmp_v6_ms": None,
+            "loss_v6_pct": None,
+            "bw_mbps": None,
+            "bw_checked_at": "",
+            "throttled": False,
+            "high_loss": False,
+            "relays": {},
+            "relay_order": [],
+            "cn_isp_rtt": cn_isp_rtt,
+        }
+        atomic_write_json(state_path, state_doc)
+        isp_tokens = [f"{k}={v['rtt_ms']:.1f}" for k, v in cn_isp_rtt.items() if v.get("ok")]
+        log_line = (
+            f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))} "
+            "mode=solo"
+            + (" cn_isp(" + " ".join(isp_tokens) + ")" if isp_tokens else "")
+        )
+        _append_watchdog_log(log_line)
+        return 0
+
     prev_state = load_json(state_path, {})
     prev_relays = prev_state.get("relays") or {}
     token_path = Path(rt.get("paths", {}).get("probe_token", "/var/lib/kuroshio/probe-token"))
     probe_token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else ""
 
-    now = int(time.time())
     force_bw = ("--force-bw" in sys.argv) or (os.environ.get("FORCE_BW_PROBE") == "1")
     egress_cache: Dict[str, Optional[bool]] = {"val": None}
 
@@ -685,12 +736,7 @@ def main() -> int:
     sync_nft_throttled_sets(relays, new_relays)
     dns_status = sync_floating_dns(rt, chosen)
 
-    user_settings = load_json(state_dir / "user-settings.json", None)
-    cn_targets = (rt.get("telemetry") or {}).get("cn_isp_targets") or {}
-    if isinstance(user_settings, dict):
-        tele_ov = user_settings.get("telemetry")
-        if isinstance(tele_ov, dict) and isinstance(tele_ov.get("cn_isp_targets"), list) and tele_ov["cn_isp_targets"]:
-            cn_targets = tele_ov["cn_isp_targets"]
+    cn_targets = _load_cn_isp_targets(rt, state_dir)
     cn_isp_rtt = probe_cn_isp_targets(cn_targets)
 
     prev_active = prev_state.get("active_relay")
@@ -749,12 +795,7 @@ def main() -> int:
         + " ".join(relay_tokens)
         + (" cn_isp(" + " ".join(isp_tokens) + ")" if isp_tokens else "")
     )
-    try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as lf:
-            lf.write(log_line + "\n")
-    except Exception:
-        pass
+    _append_watchdog_log(log_line)
     return 0
 
 

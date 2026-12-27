@@ -62,10 +62,15 @@ class TestTomlCompatAndSchema(unittest.TestCase):
             self.assertEqual(summary["mode"], "single-node")
             self.assertTrue((out / "landing/etc/kuroshio/console-config.json").is_file())
             self.assertTrue((out / "landing/etc/sing-box/clash-template.yaml").is_file())
-            self.assertFalse((out / "landing/etc/systemd/system/relay-watchdog.timer").exists())
+            self.assertTrue((out / "landing/etc/systemd/system/relay-watchdog.service").is_file())
+            self.assertTrue((out / "landing/etc/systemd/system/relay-watchdog.timer").is_file())
             ccfg = json.loads((out / "landing/etc/kuroshio/console-config.json").read_text(encoding="utf-8"))
             self.assertEqual(ccfg["relays_configured"], 0)
             self.assertEqual(len(ccfg["ledger_nodes"]), 1)
+            for key in ("https_port", "landing_has_ipv6", "hy2_port_hop_range", "hy2_up_mbps", "hy2_down_mbps"):
+                self.assertIn(key, ccfg)
+            self.assertEqual(ccfg["https_port"], 9443)
+            self.assertIsInstance(ccfg["landing_has_ipv6"], bool)
 
     def test_multi_relay_example_renders_all_relays(self) -> None:
         raw = load_config_file(REPO_ROOT / "examples/multi-relay-pool.toml")
@@ -692,6 +697,76 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             clean_narrow_st = {"ok": True, "throttled": False, "high_loss": False, "effective_loss_pct": 0.0, "bw_mbps": 4.23}
             self.assertFalse(mod._relay_kind_blocked(hk3_relay, clean_narrow_st, "relay"))
             self.assertFalse(mod._relay_kind_blocked(hk3_relay, clean_narrow_st, "ai"))
+
+    def test_relay_watchdog_solo_mode_probes_cn_isp(self) -> None:
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "kuroshio_relay_watchdog_solo",
+            REPO_ROOT / "server/landing/relay-watchdog.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            rt_path = root / "cluster-runtime.json"
+            rt_path.write_text(
+                json.dumps({
+                    "relays": [],
+                    "telemetry": {"cn_isp_targets": [{"id": "ct", "label": "默认电信", "ip": "202.96.134.133"}]},
+                    "paths": {"state_dir": str(state_dir)},
+                }),
+                encoding="utf-8",
+            )
+            override_targets = [
+                {"id": "ct", "label": "广东电信", "ip": "202.96.134.133"},
+                {"id": "cu", "label": "华东联通", "ip": "221.12.1.227"},
+                {"id": "cm", "label": "广东移动", "ip": "211.136.192.6"},
+            ]
+            (state_dir / "user-settings.json").write_text(
+                json.dumps({"telemetry": {"cn_isp_targets": override_targets}}),
+                encoding="utf-8",
+            )
+            fake_isp = {
+                "ct": {"id": "ct", "label": "广东电信", "host": "202.96.134.133", "ms": 160.3, "rtt_ms": 160.3, "loss_pct": 0.0, "ok": True},
+                "cu": {"id": "cu", "label": "华东联通", "host": "221.12.1.227", "ms": 172.5, "rtt_ms": 172.5, "loss_pct": 0.0, "ok": True},
+                "cm": {"id": "cm", "label": "广东移动", "host": "211.136.192.6", "ms": None, "rtt_ms": -1.0, "loss_pct": 100.0, "ok": False},
+            }
+            lock_path = root / "watchdog.lock"
+            log_path = root / "relay-watchdog.log"
+            with (
+                mock.patch.object(mod, "RUNTIME_CFG_PATH", rt_path),
+                mock.patch.object(mod, "LOCK_PATH", lock_path),
+                mock.patch.object(mod, "LOG_PATH", log_path),
+                mock.patch.object(mod, "probe_cn_isp_targets", return_value=fake_isp) as m_probe,
+                mock.patch.object(mod, "update_probe_sentinels") as m_sent,
+                mock.patch.object(mod, "sync_nft_throttled_sets") as m_nft,
+                mock.patch.object(mod, "sync_floating_dns") as m_dns,
+                mock.patch.object(mod, "notify") as m_notify,
+            ):
+                rc = mod.main()
+            self.assertEqual(rc, 0)
+            m_probe.assert_called_once_with(override_targets)
+            m_sent.assert_not_called()
+            m_nft.assert_not_called()
+            m_dns.assert_not_called()
+            m_notify.assert_not_called()
+
+            st = json.loads((state_dir / "relay-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["relay_mode"], "solo")
+            self.assertEqual(st["dns_sync"], "solo")
+            self.assertEqual(st["relays"], {})
+            self.assertEqual(st["relay_order"], [])
+            self.assertEqual(st["cn_isp_rtt"], fake_isp)
+
+            log_txt = log_path.read_text(encoding="utf-8")
+            self.assertIn("mode=solo cn_isp(ct=160.3 cu=172.5)", log_txt)
+            self.assertNotIn("cm=", log_txt)
 
     def test_update_cf_sub_prefers_client_verified_ips_over_origin_seeds(self) -> None:
         spec = importlib.util.spec_from_file_location(

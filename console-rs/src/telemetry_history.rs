@@ -388,6 +388,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_solo_watchdog_line_cn_isp() {
+        let line = "2026-12-28 00:40:00 mode=solo cn_isp(ct=160.3 cu=172.5 cm=185.1)";
+        let pt = parse_watchdog_line(line).unwrap();
+        assert_eq!(pt.active_relay, "");
+        assert!(pt.relays_bw.is_empty());
+        assert_eq!(pt.isp_rtt.get("ct"), Some(&160.3));
+        assert_eq!(pt.isp_rtt.get("cu"), Some(&172.5));
+        assert_eq!(pt.isp_rtt.get("cm"), Some(&185.1));
+    }
+
+    #[test]
     fn converts_legacy_tier_format() {
         let v = serde_json::json!({"ts": 1700000000, "jp_rx": 12.5, "jp_tx": 8.2, "hk1_bw": 95.0, "ct_ms": 42.0, "hk_act": "hk1"});
         let pt = convert_legacy_point(&v).unwrap();

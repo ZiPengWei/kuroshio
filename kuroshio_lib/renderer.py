@@ -183,6 +183,11 @@ def render_console_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "sub_profile_name": proj["sub_profile_name"],
         "region_badge": proj["region_badge"],
         "listen_addr": f"127.0.0.1:{con['loopback_port']}",
+        "https_port": int(con["https_port"]),
+        "landing_has_ipv6": bool(str(land.get("public_ipv6") or "").strip()),
+        "hy2_port_hop_range": str(land.get("hy2_port_hop_range") or ""),
+        "hy2_up_mbps": int(land.get("hy2_up_mbps") or 0),
+        "hy2_down_mbps": int(land.get("hy2_down_mbps") or 0),
         "static_index": "/usr/local/share/kuroshio-console/index.html",
         "base_domain": dom["base_domain"],
         "landing_host": dom["landing_fqdn"],
@@ -2359,9 +2364,8 @@ WantedBy=multi-user.target
 
     _write_text(landing_dir / "etc/tmpfiles.d/kuroshio.conf", "d /run/kuroshio-probe 0755 root root -\n")
 
-    # Timers & services for landing agents
-    if cfg["relays"]:
-        _write_text(landing_dir / "etc/systemd/system/relay-watchdog.service", """[Unit]
+    # Timers & services for landing agents (runs in solo mode too for China 3-ISP return RTT probes)
+    _write_text(landing_dir / "etc/systemd/system/relay-watchdog.service", """[Unit]
 Description=Kuroshio Tiered Relay Pool Watchdog & 3-ISP Return RTT Probe
 After=network-online.target
 
@@ -2377,7 +2381,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/kuroshio /var/log /run/lock -/run/kuroshio-probe /var/www/kuroshio-site
 """)
-        _write_text(landing_dir / "etc/systemd/system/relay-watchdog.timer", """[Unit]
+    _write_text(landing_dir / "etc/systemd/system/relay-watchdog.timer", """[Unit]
 Description=Run Kuroshio Relay Watchdog every 2 minutes
 
 [Timer]

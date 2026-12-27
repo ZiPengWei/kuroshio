@@ -270,6 +270,12 @@ pub fn build_meta(
         "ipv6_host": cfg.ipv6_host,
         "relay_floating_host": cfg.relay_floating_host,
         "relays_configured": cfg.relays_configured,
+        "landing_has_ipv6": cfg.landing_has_ipv6,
+        "hy2_port_hop_range": cfg.hy2_port_hop_range,
+        "hy2_up_mbps": cfg.hy2_up_mbps,
+        "hy2_down_mbps": cfg.hy2_down_mbps,
+        "solo_ai_primary": settings.routing.solo_ai_primary,
+        "unbound_enabled": cfg.monitored_services.iter().any(|s| s == "unbound"),
         "sub_url_cf": sub_cf,
         "sub_url_direct": sub_direct,
         "nodes_url_cf": nodes_cf,
@@ -377,6 +383,16 @@ fn read_host_metrics(sampler: &LiveSampler) -> Value {
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         })
         .unwrap_or_else(|| "-".to_string());
+    let tcp_cc = fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let qdisc = fs::read_to_string("/proc/sys/net/core/default_qdisc")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
 
     let snap = sampler.snapshot();
     let rx_mbps = round2((snap.net_rx_bps as f64 * 8.0) / 1_000_000.0);
@@ -385,6 +401,8 @@ fn read_host_metrics(sampler: &LiveSampler) -> Value {
     json!({
         "hostname": hostname,
         "kernel": kernel,
+        "tcp_cc": tcp_cc,
+        "qdisc": qdisc,
         "uptime_sec": uptime_sec,
         "uptime_human": format_uptime(uptime_sec),
         "cpu_percent": snap.cpu_percent,
@@ -705,6 +723,50 @@ fn tcp_probe_ms(host: &str, port: u16) -> (bool, f64) {
     }
 }
 
+fn parse_proc_net_listening_port(content: &str, target_port: u16) -> bool {
+    for line in content.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else {
+            continue;
+        };
+        let Some(local_addr) = cols.next() else {
+            continue;
+        };
+        let Some(_rem_addr) = cols.next() else {
+            continue;
+        };
+        let Some(state) = cols.next() else {
+            continue;
+        };
+        if state != "07" {
+            continue;
+        }
+        if let Some((_, port_hex)) = local_addr.rsplit_once(':') {
+            if u16::from_str_radix(port_hex, 16).ok() == Some(target_port) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn udp_port_listening(port: u16) -> bool {
+    ["/proc/net/udp", "/proc/net/udp6"].iter().any(|p| {
+        fs::read_to_string(p)
+            .map(|txt| parse_proc_net_listening_port(&txt, port))
+            .unwrap_or(false)
+    })
+}
+
+fn parse_listen_port(listen_addr: &str) -> u16 {
+    listen_addr
+        .trim()
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(19443)
+}
+
 fn probe_ports_cached(cfg: &ConsoleRuntimeConfig, relay_state: &Option<Value>, caches: &MetricsCaches) -> Vec<Value> {
     if let Ok(g) = caches.ports.lock() {
         if let Some((ts, ref v)) = *g {
@@ -714,14 +776,14 @@ fn probe_ports_cached(cfg: &ConsoleRuntimeConfig, relay_state: &Option<Value>, c
         }
     }
     let mut out = Vec::new();
-    for (proto, host, port, label) in [
-        ("TCP", "127.0.0.1", 443u16, "落地主控入口 · Reality"),
-        ("TCP", "127.0.0.1", 10086u16, "落地 WS 引擎 · sing-box"),
-    ] {
-        let (ok, rtt_ms) = tcp_probe_ms(host, port);
-        out.push(json!({"proto": proto, "port": port, "label": label, "ok": ok, "rtt_ms": rtt_ms}));
-    }
     if cfg.relays_configured > 0 && !cfg.relay_floating_host.is_empty() {
+        for (proto, host, port, label) in [
+            ("TCP", "127.0.0.1", 443u16, "落地主控入口 · Reality"),
+            ("TCP", "127.0.0.1", 10086u16, "落地 WS 引擎 · sing-box"),
+        ] {
+            let (ok, rtt_ms) = tcp_probe_ms(host, port);
+            out.push(json!({"proto": proto, "port": port, "label": label, "ok": ok, "rtt_ms": rtt_ms}));
+        }
         let active_relay = relay_state
             .as_ref()
             .and_then(|st| {
@@ -740,6 +802,54 @@ fn probe_ports_cached(cfg: &ConsoleRuntimeConfig, relay_state: &Option<Value>, c
         out.push(json!({"proto": "UDP", "port": 443, "label": "高速 QUIC 中转 · UDP", "ok": quic_ok && !throttled, "rtt_ms": if quic_ok && !throttled { quic_ms } else { -1.0 }, "note": if throttled { "限速熔断" } else { "" }}));
         out.push(json!({"proto": "TCP", "port": 10443, "label": "中转精品直出 · Reality", "ok": tdir_ok, "rtt_ms": tdir_ms}));
         out.push(json!({"proto": "UDP", "port": 10443, "label": "中转极速直出 · Hysteria2", "ok": quic_ok, "rtt_ms": if quic_ok { quic_ms } else { -1.0 }}));
+    } else {
+        // Solo mode: 2x3 local core protocol & engine matrix
+        let (t443_ok, t443_ms) = tcp_probe_ms("127.0.0.1", 443);
+        out.push(json!({"proto": "TCP", "port": 443, "label": "落地主控入口 · Reality", "ok": t443_ok, "rtt_ms": t443_ms}));
+
+        let hy2_ok = udp_port_listening(443);
+        out.push(json!({
+            "proto": "UDP",
+            "port": 443,
+            "label": "落地极速直连 · Hysteria2",
+            "ok": hy2_ok,
+            "rtt_ms": -1.0,
+            "badge": if hy2_ok { "监听中" } else { "" },
+            "note": if hy2_ok { "" } else { "未监听" },
+        }));
+
+        let (ws_ok, ws_ms) = tcp_probe_ms("127.0.0.1", 10086);
+        out.push(json!({"proto": "TCP", "port": 10086, "label": "落地 WS 引擎 · sing-box", "ok": ws_ok, "rtt_ms": ws_ms}));
+
+        let https_port = if cfg.https_port == 0 { 9443 } else { cfg.https_port };
+        let (ngx_ok, ngx_ms) = tcp_probe_ms("127.0.0.1", https_port);
+        out.push(json!({"proto": "TCP", "port": https_port, "label": "回环 HTTPS · Nginx", "ok": ngx_ok, "rtt_ms": ngx_ms}));
+
+        if cfg.monitored_services.iter().any(|s| s == "unbound") {
+            let (dns_ok, dns_ms) = tcp_probe_ms("127.0.0.1", 5353);
+            if dns_ok {
+                out.push(json!({"proto": "TCP", "port": 5353, "label": "加密 DNS · Unbound DoT", "ok": true, "rtt_ms": dns_ms}));
+            } else {
+                let udp_ok = udp_port_listening(5353);
+                out.push(json!({
+                    "proto": "UDP",
+                    "port": 5353,
+                    "label": "加密 DNS · Unbound DoT",
+                    "ok": udp_ok,
+                    "rtt_ms": -1.0,
+                    "badge": if udp_ok { "UDP 监听" } else { "" },
+                    "note": if udp_ok { "" } else { "未监听" },
+                }));
+            }
+            let (site_ok, site_ms) = tcp_probe_ms("127.0.0.1", 9080);
+            out.push(json!({"proto": "TCP", "port": 9080, "label": "伪装与订阅源 · Nginx", "ok": site_ok, "rtt_ms": site_ms}));
+        } else {
+            let (site_ok, site_ms) = tcp_probe_ms("127.0.0.1", 9080);
+            out.push(json!({"proto": "TCP", "port": 9080, "label": "伪装与订阅源 · Nginx", "ok": site_ok, "rtt_ms": site_ms}));
+            let con_port = parse_listen_port(&cfg.listen_addr);
+            let (con_ok, con_ms) = tcp_probe_ms("127.0.0.1", con_port);
+            out.push(json!({"proto": "TCP", "port": con_port, "label": "本地管制台 · Console", "ok": con_ok, "rtt_ms": con_ms}));
+        }
     }
     if let Ok(mut g) = caches.ports.lock() {
         *g = Some((Instant::now(), out.clone()));
@@ -1006,6 +1116,50 @@ mod tests {
         assert_eq!(parse_timesync_offset_us("       Offset: -1.256ms\n"), Some(-1256.0));
         assert_eq!(parse_timesync_offset_us("Offset: +42.5us"), Some(42.5));
         assert_eq!(parse_timesync_offset_us("Offset: 0.002 s"), Some(2000.0));
+    }
+
+    #[test]
+    fn parses_proc_net_udp_listening_ports_v4_and_v6() {
+        let udp6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+ 232: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000   988        0 1527805 2 ffff89f583d70fc0 0
+ 233: 00000000000000000000000000000000:14E9 00000000000000000000000000000000:0000 01 00000000:00000000 00:00000000 00000000   988        0 1527806 2 ffff89f583d70fc1 0
+";
+        assert!(parse_proc_net_listening_port(udp6, 443));
+        assert!(!parse_proc_net_listening_port(udp6, 5353)); // state 01 != 07
+        assert!(!parse_proc_net_listening_port(udp6, 8443));
+
+        let udp4 = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+  12: 0100007F:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   101        0 12345 2 0 0
+";
+        assert!(parse_proc_net_listening_port(udp4, 5353));
+        assert!(!parse_proc_net_listening_port(udp4, 443));
+    }
+
+    #[test]
+    fn probe_ports_solo_returns_six_slots_with_or_without_unbound() {
+        let mut cfg = ConsoleRuntimeConfig::default();
+        cfg.relays_configured = 0;
+        let caches = MetricsCaches::new();
+        let ports_with_unbound = probe_ports_cached(&cfg, &None, &caches);
+        assert_eq!(ports_with_unbound.len(), 6);
+        assert_eq!(ports_with_unbound[0]["port"], 443);
+        assert_eq!(ports_with_unbound[0]["proto"], "TCP");
+        assert_eq!(ports_with_unbound[1]["port"], 443);
+        assert_eq!(ports_with_unbound[1]["proto"], "UDP");
+        assert_eq!(ports_with_unbound[4]["port"], 5353);
+        assert_eq!(ports_with_unbound[5]["port"], 9080);
+
+        cfg.monitored_services.retain(|s| s != "unbound");
+        cfg.listen_addr = "127.0.0.1:19444".to_string();
+        let caches2 = MetricsCaches::new();
+        let ports_no_unbound = probe_ports_cached(&cfg, &None, &caches2);
+        assert_eq!(ports_no_unbound.len(), 6);
+        assert_eq!(ports_no_unbound[4]["port"], 9080);
+        assert_eq!(ports_no_unbound[5]["port"], 19444);
+        assert_eq!(parse_listen_port("127.0.0.1:19444"), 19444);
+        assert_eq!(parse_listen_port("invalid"), 19443);
     }
 
     #[test]

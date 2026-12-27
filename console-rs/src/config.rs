@@ -44,6 +44,16 @@ pub struct ConsoleRuntimeConfig {
     pub region_badge: String,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
+    #[serde(default = "default_https_port")]
+    pub https_port: u16,
+    #[serde(default)]
+    pub landing_has_ipv6: bool,
+    #[serde(default)]
+    pub hy2_port_hop_range: String,
+    #[serde(default)]
+    pub hy2_up_mbps: u32,
+    #[serde(default)]
+    pub hy2_down_mbps: u32,
     #[serde(default = "default_static_index")]
     pub static_index: String,
     #[serde(default = "default_base_domain")]
@@ -104,6 +114,9 @@ fn default_region_badge() -> String {
 }
 fn default_listen_addr() -> String {
     "127.0.0.1:19443".to_string()
+}
+fn default_https_port() -> u16 {
+    9443
 }
 fn default_static_index() -> String {
     "/usr/local/share/kuroshio-console/index.html".to_string()
@@ -184,6 +197,11 @@ impl Default for ConsoleRuntimeConfig {
             sub_profile_name: default_sub_profile_name(),
             region_badge: default_region_badge(),
             listen_addr: default_listen_addr(),
+            https_port: default_https_port(),
+            landing_has_ipv6: false,
+            hy2_port_hop_range: String::new(),
+            hy2_up_mbps: 0,
+            hy2_down_mbps: 0,
             static_index: default_static_index(),
             base_domain: default_base_domain(),
             landing_host: default_landing_host(),
@@ -234,6 +252,19 @@ mod tests {
         assert_eq!(cfg.base_domain, "example.com");
         assert_eq!(cfg.brand_name, "Kuroshio");
         assert_eq!(cfg.relays_configured, 0);
+        assert_eq!(cfg.https_port, 9443);
+        assert!(!cfg.landing_has_ipv6);
         assert!(cfg.monitored_services.iter().any(|s| s == "kuroshio-console"));
+    }
+
+    #[test]
+    fn legacy_json_without_solo_meta_fields_deserializes_with_defaults() {
+        let cfg: ConsoleRuntimeConfig = serde_json::from_str(r#"{"base_domain":"example.invalid"}"#).unwrap();
+        assert_eq!(cfg.base_domain, "example.invalid");
+        assert_eq!(cfg.https_port, 9443);
+        assert!(!cfg.landing_has_ipv6);
+        assert_eq!(cfg.hy2_port_hop_range, "");
+        assert_eq!(cfg.hy2_up_mbps, 0);
+        assert_eq!(cfg.hy2_down_mbps, 0);
     }
 }
