@@ -412,6 +412,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "etc/sing-box/clash-template.yaml",
         "etc/nginx/conf.d/kuroshio-landing.conf",
         "etc/nftables.conf",
+        "etc/tmpfiles.d/kuroshio.conf",
         "etc/sysctl.d/99-kuroshio-turbo.conf",
         "etc/sysctl.d/99-kuroshio-hardening.conf",
         "etc/systemd/system/kuroshio-console.service",
@@ -505,6 +506,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             "(! command -v nft >/dev/null 2>&1 || nft -c -f /etc/nftables.conf) && "
             "(! command -v nginx >/dev/null 2>&1 || nginx -t) && "
             "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
+            "(test -f /etc/tmpfiles.d/kuroshio.conf && systemd-tmpfiles --create /etc/tmpfiles.d/kuroshio.conf || true) && "
             "systemctl daemon-reload && "
             "(systemctl list-unit-files unbound.service --no-legend 2>/dev/null | grep -q . && systemctl restart unbound || true) && "
             "(systemctl list-unit-files sing-box.service --no-legend 2>/dev/null | grep -q . && systemctl restart sing-box || true) && "
@@ -809,6 +811,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         "etc/nginx",
         "etc/nftables.conf",
         "etc/unbound/unbound.conf.d",
+        "etc/tmpfiles.d/kuroshio.conf",
         "etc/sysctl.d",
         "etc/logrotate.d/kuroshio",
         "etc/systemd/system/vps-alert@.service",

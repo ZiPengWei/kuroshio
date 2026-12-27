@@ -2357,6 +2357,8 @@ Unit=kuroshio-settings-sync.service
 WantedBy=multi-user.target
 """)
 
+    _write_text(landing_dir / "etc/tmpfiles.d/kuroshio.conf", "d /run/kuroshio-probe 0755 root root -\n")
+
     # Timers & services for landing agents
     if cfg["relays"]:
         _write_text(landing_dir / "etc/systemd/system/relay-watchdog.service", """[Unit]
@@ -2368,10 +2370,12 @@ Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/bin/relay-watchdog.py
 TimeoutStartSec=180s
 OOMScoreAdjust=300
+RuntimeDirectory=kuroshio-probe
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/kuroshio /var/log /run/lock /run/kuroshio-probe /var/www/kuroshio-site
+ReadWritePaths=/var/lib/kuroshio /var/log /run/lock -/run/kuroshio-probe /var/www/kuroshio-site
 """)
         _write_text(landing_dir / "etc/systemd/system/relay-watchdog.timer", """[Unit]
 Description=Run Kuroshio Relay Watchdog every 2 minutes
