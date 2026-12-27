@@ -5,6 +5,7 @@ mod config;
 mod fs_util;
 mod notify;
 mod redact;
+mod settings;
 mod system;
 mod telemetry_history;
 mod time_util;
@@ -20,6 +21,10 @@ use crate::cf_telemetry::{ingest_telemetry, CfTelemetryReq};
 use crate::config::ConsoleRuntimeConfig;
 use crate::notify::{get_notify_view, save_notify_config, trigger_test_notify, NotifyUpdateReq};
 use crate::redact::read_log_tail;
+use crate::settings::{
+    default_settings_from_cfg, load_effective_settings, reset_user_settings, save_user_settings,
+    write_singbox_sync_trigger, PersonalSettings,
+};
 use crate::system::{
     build_meta, build_public_meta, collect_overview, generate_qr_svg, persist_tick, LiveSampler,
     MetricsCaches,
@@ -410,6 +415,147 @@ async fn api_action_anticn(State(state): State<Arc<AppState>>, headers: HeaderMa
     run_script_action(state, headers, "/usr/local/bin/anti-cn-guard.py", "Anti-CN 生态原生体检").await
 }
 
+fn no_store_json(status: StatusCode, body: Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn run_subscription_rebuild(cfg: &ConsoleRuntimeConfig, fast: bool) -> (bool, String) {
+    let script = cfg.update_sub_script.trim();
+    if script.is_empty() || !std::path::Path::new(script).is_file() {
+        return (false, "未找到订阅生成脚本".to_string());
+    }
+    let mut cmd = Command::new("python3");
+    cmd.arg(script);
+    let timeout_secs = if fast {
+        cmd.arg("--fast");
+        15
+    } else {
+        30
+    };
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(o)) if o.status.success() => (true, "ok".to_string()),
+        Ok(Ok(o)) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            (false, if err.is_empty() { format!("exit {:?}", o.status.code()) } else { err.chars().take(180).collect() })
+        }
+        Ok(Err(e)) => (false, e.to_string()),
+        Err(_) => (false, format!("timeout ({timeout_secs}s)")),
+    }
+}
+
+async fn api_settings_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&state, &headers, false) {
+        return r;
+    }
+    let (settings, has_override) = load_effective_settings(&state.cfg);
+    let defaults = default_settings_from_cfg(&state.cfg);
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "has_override": has_override,
+            "settings": settings,
+            "defaults": defaults,
+            "relays_configured": state.cfg.relays_configured,
+        }),
+    )
+}
+
+async fn api_settings_save(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PersonalSettings>,
+) -> Response {
+    let sess = match require_auth(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (_, had_override) = load_effective_settings(&state.cfg);
+    let (saved, diff) = match save_user_settings(&state.cfg, req, &sess.username) {
+        Ok(res) => res,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+
+    let need_sub = diff.sub_changed || !had_override;
+    let (sub_rebuilt, sub_msg) = if need_sub {
+        run_subscription_rebuild(&state.cfg, !diff.cf_seeds_changed).await
+    } else {
+        (false, "skipped".to_string())
+    };
+    let singbox_triggered = if diff.singbox_changed {
+        write_singbox_sync_trigger(&state.cfg, &sess.username).unwrap_or(false)
+    } else {
+        false
+    };
+    let mut parts = Vec::new();
+    if need_sub {
+        parts.push(if sub_rebuilt {
+            "订阅已即时重渲染".to_string()
+        } else {
+            format!("订阅重渲染未完成（{sub_msg}）")
+        });
+    }
+    if diff.singbox_changed {
+        parts.push(if singbox_triggered {
+            "已触发 sing-box 同步".to_string()
+        } else {
+            "将在下次巡检时同步 sing-box".to_string()
+        });
+    }
+    if parts.is_empty() {
+        parts.push("配置已保存".to_string());
+    }
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "has_override": true,
+            "settings": saved,
+            "apply": {
+                "sub_rebuilt": sub_rebuilt,
+                "sub_message": sub_msg,
+                "singbox_triggered": singbox_triggered,
+                "message": parts.join(" · "),
+            },
+        }),
+    )
+}
+
+async fn api_settings_reset(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let sess = match require_auth(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let defaults = match reset_user_settings(&state.cfg) {
+        Ok(d) => d,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let (sub_rebuilt, sub_msg) = run_subscription_rebuild(&state.cfg, true).await;
+    let singbox_triggered = write_singbox_sync_trigger(&state.cfg, &sess.username).unwrap_or(false);
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "has_override": false,
+            "settings": defaults,
+            "apply": {
+                "sub_rebuilt": sub_rebuilt,
+                "sub_message": sub_msg,
+                "singbox_triggered": singbox_triggered,
+                "message": if sub_rebuilt {
+                    "已恢复集群默认并重渲染订阅"
+                } else {
+                    "已恢复集群默认"
+                },
+            },
+        }),
+    )
+}
+
 async fn api_update_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(r) = require_auth(&state, &headers, false) {
         return r;
@@ -715,6 +861,8 @@ async fn main() {
         .route("/console/api/traffic-ledger/config", post(api_traffic_ledger_config))
         .route("/console/api/notify", get(api_notify_get).post(api_notify_save))
         .route("/console/api/notify/test", post(api_notify_test))
+        .route("/console/api/settings", get(api_settings_get).post(api_settings_save))
+        .route("/console/api/settings/reset", post(api_settings_reset))
         .route("/console/api/actions/update-cf", post(api_action_cf))
         .route("/console/api/actions/run-watchdog", post(api_action_watchdog))
         .route("/console/api/actions/run-anticn", post(api_action_anticn))
@@ -1132,6 +1280,104 @@ mod tests {
         assert_eq!(n1["month_used_gb"], 5.0);
         assert_eq!(n1["pct"], 0.0);
         assert_eq!(n1["next_reset_cst"], "-");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_settings_enforces_auth_csrf_validation_reset_and_unauth_privacy() {
+        let dir = format!("/tmp/kuroshio-console-settings-test-{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ConsoleRuntimeConfig::default();
+        cfg.state_dir = dir.clone();
+        cfg.base_domain = "example.invalid".to_string();
+        cfg.edge_host = "edge.example.invalid".to_string();
+        cfg.landing_host = "node.example.invalid".to_string();
+        cfg.allowed_hosts = vec!["edge.example.invalid".to_string()];
+        cfg.update_sub_script = format!("{}/missing-sub.py", dir);
+
+        let state = Arc::new(AppState {
+            auth: AuthManager::new(&cfg),
+            ledger: TrafficLedger::new(&cfg),
+            history: TelemetryHistory::new(&cfg),
+            sampler: LiveSampler::new(),
+            caches: MetricsCaches::new(),
+            cfg,
+        });
+
+        // 1. Unauthenticated requests rejected 401
+        assert_eq!(api_settings_get(State(Arc::clone(&state)), HeaderMap::new()).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(api_settings_reset(State(Arc::clone(&state)), HeaderMap::new()).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            api_settings_save(State(Arc::clone(&state)), HeaderMap::new(), Json(PersonalSettings::default()))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Authenticated without CSRF rejected 403
+        let (sid, info, _) = state.auth.create_session(false);
+        let mut auth_hdrs = HeaderMap::new();
+        auth_hdrs.insert(header::HOST, HeaderValue::from_static("edge.example.invalid"));
+        auth_hdrs.insert(header::ORIGIN, HeaderValue::from_static("https://edge.example.invalid"));
+        auth_hdrs.insert(header::COOKIE, HeaderValue::from_str(&format!("{}={}", COOKIE_NAME, sid)).unwrap());
+        assert_eq!(
+            api_settings_save(State(Arc::clone(&state)), auth_hdrs.clone(), Json(PersonalSettings::default()))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api_settings_reset(State(Arc::clone(&state)), auth_hdrs.clone()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Authenticated with CSRF: conflict rejected 400
+        auth_hdrs.insert("x-csrf-token", HeaderValue::from_str(&info.csrf_token).unwrap());
+        let mut bad_req = default_settings_from_cfg(&state.cfg);
+        bad_req.routing.direct_bypass_domains = vec!["portal.example.org".to_string()];
+        bad_req.routing.proxy_force_domains = vec!["portal.example.org".to_string()];
+        assert_eq!(
+            api_settings_save(State(Arc::clone(&state)), auth_hdrs.clone(), Json(bad_req))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 4. Valid save returns 200, persists user-settings.json, and does NOT leak domains when unauthenticated
+        let mut good_req = default_settings_from_cfg(&state.cfg);
+        good_req.routing.direct_bypass_domains = vec!["portal.example.org".to_string(), "intranet".to_string()];
+        good_req.project.brand_name = "CustomOps".to_string();
+        let save_resp = api_settings_save(State(Arc::clone(&state)), auth_hdrs.clone(), Json(good_req)).await;
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        assert_eq!(
+            save_resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let save_body: Value = serde_json::from_slice(&axum::body::to_bytes(save_resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(save_body["ok"], true);
+        assert_eq!(save_body["has_override"], true);
+        assert_eq!(save_body["settings"]["routing"]["direct_bypass_domains"], json!(["portal.example.org", "intranet"]));
+
+        let unauth_status = api_auth_status(State(Arc::clone(&state)), HeaderMap::new()).await;
+        let unauth_txt = String::from_utf8(axum::body::to_bytes(unauth_status.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(unauth_txt.contains("CustomOps"));
+        assert!(!unauth_txt.contains("portal.example.org"));
+        assert!(!unauth_txt.contains("intranet"));
+
+        // 5. GET returns saved settings; RESET restores defaults
+        let get_resp = api_settings_get(State(Arc::clone(&state)), auth_hdrs.clone()).await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body: Value = serde_json::from_slice(&axum::body::to_bytes(get_resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(get_body["has_override"], true);
+
+        let rst_resp = api_settings_reset(State(Arc::clone(&state)), auth_hdrs).await;
+        assert_eq!(rst_resp.status(), StatusCode::OK);
+        let rst_body: Value = serde_json::from_slice(&axum::body::to_bytes(rst_resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(rst_body["has_override"], false);
+        assert_eq!(rst_body["settings"]["routing"]["direct_bypass_domains"], json!([]));
+        assert_eq!(rst_body["settings"]["project"]["brand_name"], "Kuroshio");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -99,10 +99,11 @@ pub fn read_update_status(cfg: &ConsoleRuntimeConfig) -> Value {
         }
     };
 
+    let (settings, _) = crate::settings::load_effective_settings(cfg);
     obj.entry("current_version".to_string())
         .or_insert_with(|| json!(format!("v{console_ver}")));
     obj.insert("console_version".to_string(), json!(console_ver));
-    obj.insert("update_repo".to_string(), json!(cfg.update_repo));
+    obj.insert("update_repo".to_string(), json!(settings.project.update_repo));
     obj.insert("in_progress".to_string(), json!(in_progress));
     Value::Object(obj)
 }
@@ -157,8 +158,9 @@ pub fn write_update_trigger(
     next_status.insert("target_version".to_string(), json!(clean_target.unwrap_or("")));
     next_status.insert("progress".to_string(), json!(5));
     next_status.insert("error".to_string(), json!(""));
+    let (settings, _) = crate::settings::load_effective_settings(cfg);
     next_status.insert("updated_at".to_string(), json!(now));
-    next_status.insert("update_repo".to_string(), json!(cfg.update_repo));
+    next_status.insert("update_repo".to_string(), json!(settings.project.update_repo));
     next_status.insert("console_version".to_string(), json!(console_ver));
     next_status.insert(
         "message".to_string(),

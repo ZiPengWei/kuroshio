@@ -318,6 +318,7 @@ def load_env_context() -> Dict[str, Any]:
         "console_bin": console_bin,
         "console_index": _bpath(str(console_cfg.get("static_index") or "/usr/local/share/kuroshio-console/index.html")),
         "bin_dir": _bpath("/usr/local/bin"),
+        "lib_dir": _bpath("/usr/local/lib/kuroshio/kuroshio_lib"),
         "clash_template": _bpath(str((runtime_cfg.get("paths") or {}).get("clash_template") or "/etc/sing-box/clash-template.yaml")),
         "update_cf_sub": _bpath(str((runtime_cfg.get("paths") or {}).get("update_sub_script") or "/usr/local/bin/update-cf-sub.py")),
     }
@@ -612,6 +613,7 @@ def _backup_current(ctx: Dict[str, Any]) -> Dict[str, Any]:
         "clash_template": False,
         "console_cfg": False,
         "bin_scripts": [],
+        "lib_files": [],
     }
     if ctx["console_bin"].is_file():
         shutil.copy2(ctx["console_bin"], rdir / "kuroshio-console")
@@ -632,11 +634,24 @@ def _backup_current(ctx: Dict[str, Any]) -> Dict[str, Any]:
                 shutil.copy2(fp, rdir / "bin" / fp.name)
                 manifest["bin_scripts"].append(fp.name)
 
+    if ctx["lib_dir"].is_dir():
+        (rdir / "lib").mkdir(parents=True, exist_ok=True)
+        os.chmod(rdir / "lib", 0o700)
+        for fp in sorted(ctx["lib_dir"].glob("*.py")):
+            if fp.is_file():
+                shutil.copy2(fp, rdir / "lib" / fp.name)
+                manifest["lib_files"].append(fp.name)
+
     atomic_write_json(rdir / "manifest.json", manifest, mode=0o600)
     return manifest
 
 
-def _rollback_from_backup(ctx: Dict[str, Any], manifest: Dict[str, Any], created_scripts: List[str]) -> None:
+def _rollback_from_backup(
+    ctx: Dict[str, Any],
+    manifest: Dict[str, Any],
+    created_scripts: List[str],
+    created_libs: Optional[List[str]] = None,
+) -> None:
     rdir: Path = ctx["rollback_dir"]
     if manifest.get("console_bin") and (rdir / "kuroshio-console").is_file():
         atomic_write_bytes(ctx["console_bin"], (rdir / "kuroshio-console").read_bytes(), mode=0o755)
@@ -650,8 +665,19 @@ def _rollback_from_backup(ctx: Dict[str, Any], manifest: Dict[str, Any], created
         src = rdir / "bin" / sname
         if src.is_file():
             atomic_write_bytes(ctx["bin_dir"] / sname, src.read_bytes(), mode=0o755)
+    for lname in manifest.get("lib_files") or []:
+        src = rdir / "lib" / lname
+        if src.is_file():
+            atomic_write_bytes(ctx["lib_dir"] / lname, src.read_bytes(), mode=0o644)
     for sname in created_scripts:
         tgt = ctx["bin_dir"] / sname
+        if tgt.is_file():
+            try:
+                tgt.unlink()
+            except OSError:
+                pass
+    for lname in created_libs or []:
+        tgt = ctx["lib_dir"] / lname
         if tgt.is_file():
             try:
                 tgt.unlink()
@@ -701,19 +727,34 @@ def _wait_for_health(ctx: Dict[str, Any]) -> Tuple[bool, str]:
     return False, last_err
 
 
-def _rerender_clash_template(staging_dir: Path, render_cfg_path: Path) -> str:
+def _rerender_clash_template(
+    staging_dir: Path,
+    render_cfg_path: Path,
+    user_settings_path: Optional[Path] = None,
+) -> str:
     """在独立子进程中使用新版 kuroshio_lib 渲染 clash-template.yaml，避免污染当前进程 sys.modules。"""
     helper = (
-        "import json, sys\n"
+        "import json, os, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "from kuroshio_lib.schema import normalize_and_validate\n"
         "from kuroshio_lib.renderer import render_clash_template\n"
         "raw = json.load(open(sys.argv[2], encoding='utf-8'))\n"
         "cfg = normalize_and_validate(raw)\n"
+        "us_path = sys.argv[3] if len(sys.argv) > 3 else ''\n"
+        "if us_path and os.path.isfile(us_path):\n"
+        "    try:\n"
+        "        from kuroshio_lib.schema import apply_user_settings_overlay\n"
+        "        ov = json.load(open(us_path, encoding='utf-8'))\n"
+        "        cfg = apply_user_settings_overlay(cfg, ov)\n"
+        "    except ImportError:\n"
+        "        pass\n"
         "sys.stdout.write(render_clash_template(cfg))\n"
     )
+    args = [sys.executable, "-c", helper, str(staging_dir), str(render_cfg_path)]
+    if user_settings_path is not None:
+        args.append(str(user_settings_path))
     proc = subprocess.run(
-        [sys.executable, "-c", helper, str(staging_dir), str(render_cfg_path)],
+        args,
         capture_output=True,
         text=True,
         timeout=30,
@@ -795,6 +836,7 @@ def run_apply(
     manifest: Optional[Dict[str, Any]] = None
     installed_any = False
     created_scripts: List[str] = []
+    created_libs: List[str] = []
     notes: List[str] = []
 
     try:
@@ -940,8 +982,20 @@ def run_apply(
 
                 staged_lib = staging_dir / "kuroshio_lib"
                 render_cfg_path: Path = ctx["render_config_path"]
+                user_settings_path: Path = ctx["state_dir"] / "user-settings.json"
+                if staged_lib.is_dir():
+                    backed_up_libs = set(manifest.get("lib_files") or [])
+                    updated_libs = 0
+                    for fp in sorted(staged_lib.glob("*.py")):
+                        if fp.is_file():
+                            if fp.name not in backed_up_libs:
+                                created_libs.append(fp.name)
+                            atomic_write_bytes(ctx["lib_dir"] / fp.name, fp.read_bytes(), mode=0o644)
+                            updated_libs += 1
+                    if updated_libs:
+                        notes.append(f"已更新 {updated_libs} 个运行时库模块")
                 if staged_lib.is_dir() and render_cfg_path.is_file():
-                    new_yaml = _rerender_clash_template(staging_dir, render_cfg_path)
+                    new_yaml = _rerender_clash_template(staging_dir, render_cfg_path, user_settings_path)
                     atomic_write_bytes(ctx["clash_template"], new_yaml.encode("utf-8"), mode=0o644)
                     if os.geteuid() == 0:
                         try:
@@ -999,7 +1053,7 @@ def run_apply(
         err_msg = _redact_text(str(exc).strip())[:400]
         if installed_any and manifest is not None:
             try:
-                _rollback_from_backup(ctx, manifest, created_scripts)
+                _rollback_from_backup(ctx, manifest, created_scripts, created_libs)
                 _restart_service()
             except Exception as rb_exc:
                 err_msg = _redact_text(f"{err_msg}（回滚附加异常: {rb_exc}）")[:400]

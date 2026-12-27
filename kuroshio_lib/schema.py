@@ -14,9 +14,18 @@ from .crypto import (
 from .geo import country_to_flag, format_region_badge, normalize_region_code
 
 DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+SINGLE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 SUBLABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 UPDATE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SUB_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+REGION_2_RE = re.compile(r"^[A-Z]{2}$")
+COLO_3_RE = re.compile(r"^[A-Z]{3}$")
+MAX_PERSONAL_DOMAINS = 200
+MAX_LAN_SUFFIXES = 64
+MAX_BAD_REGIONS = 20
+MAX_ISP_TARGETS = 6
+MAX_CF_SEEDS = 12
 
 DEFAULT_SEEDS_CT = [
     "172.64.229.50",
@@ -209,6 +218,7 @@ def make_default_config(
             "warp_v6": "",
             "warp_reserved": [0, 0, 0],
             "enable_google_gfe_sticky": True,
+            "warp_google_scholar": True,
             "warp_domains": [],
             "sticky_hosts": {},
         },
@@ -219,17 +229,11 @@ def make_default_config(
             "media_apps_via_landing": True,
             "quant_high_freq_via_landing": True,
             "solo_ai_primary": "reality",
-            "relay_locked_domains": [
-                "polymarket.com",
-                "poly.market",
-                "polymarket.io",
-                "sunbreak.com",
-                "fun.xyz",
-                "magic.link",
-                "magiclabs.com",
-            ],
+            "relay_locked_domains": [],
             "direct_bypass_domains": [],
+            "proxy_force_domains": [],
             "landing_locked_domains": [],
+            "media_offload_domains": [],
             "extra_lan_suffixes": [
                 ".local",
                 ".lan",
@@ -275,6 +279,192 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
         else:
             out[k] = copy.deepcopy(v)
     return out
+
+
+def _normalize_domain_token(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if s.startswith("https://"):
+        s = s[8:]
+    elif s.startswith("http://"):
+        s = s[7:]
+    for sep in ("/", "?", "#", ":"):
+        if sep in s:
+            s = s.split(sep, 1)[0]
+    while s.startswith("*.") or s.startswith("+."):
+        s = s[2:]
+    return s.strip(".")
+
+
+def _normalize_domain_list(
+    raw_list: Any,
+    field_name: str,
+    errors: List[str],
+    allow_single_label: bool = False,
+) -> List[str]:
+    if not isinstance(raw_list, list):
+        errors.append(f"{field_name} 必须为数组")
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw_list:
+        dom = _normalize_domain_token(str(item or ""))
+        if not dom:
+            continue
+        if len(dom) > 253:
+            errors.append(f"{field_name} 存在过长域名: {dom!r}")
+            continue
+        is_ip = False
+        try:
+            ipaddress.ip_address(dom)
+            is_ip = True
+        except ValueError:
+            pass
+        if is_ip:
+            errors.append(f"{field_name} 不允许填写 IP 地址: {dom!r}")
+            continue
+        valid = bool(DOMAIN_RE.match(dom)) or (
+            allow_single_label
+            and len(dom) >= 2
+            and bool(SINGLE_LABEL_RE.match(dom))
+            and not dom.isdigit()
+        )
+        if not valid:
+            errors.append(f"{field_name} 域名格式无效: {dom!r}")
+            continue
+        if dom not in seen:
+            seen.add(dom)
+            out.append(dom)
+    if len(out) > MAX_PERSONAL_DOMAINS:
+        errors.append(f"{field_name} 条目数超出上限 ({MAX_PERSONAL_DOMAINS})")
+    return out
+
+
+def _normalize_lan_suffixes(raw_list: Any, errors: List[str]) -> List[str]:
+    if not isinstance(raw_list, list):
+        errors.append("routing.extra_lan_suffixes 必须为数组")
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw_list:
+        s = str(item or "").strip().lower().lstrip("*+").strip(".")
+        if not s:
+            continue
+        if "." in s:
+            ok = all(SINGLE_LABEL_RE.match(lbl) for lbl in s.split(".")) and len(s) <= 128
+        else:
+            ok = 2 <= len(s) <= 63 and bool(SINGLE_LABEL_RE.match(s)) and not s.isdigit()
+        if not ok:
+            errors.append(f"routing.extra_lan_suffixes 后缀无效: {item!r}")
+            continue
+        norm = f".{s}"
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    if len(out) > MAX_LAN_SUFFIXES:
+        errors.append(f"routing.extra_lan_suffixes 条目数超出上限 ({MAX_LAN_SUFFIXES})")
+    return out
+
+
+def extract_personal_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract non-sensitive personal preference settings suitable for the Console UI."""
+    routing = cfg.get("routing") or {}
+    cli = cfg.get("client") or {}
+    anti = cfg.get("anti_cn") or {}
+    tele = cfg.get("telemetry") or {}
+    cf = cfg.get("cloudflare") or {}
+    proj = cfg.get("project") or {}
+    return {
+        "routing": {
+            "direct_bypass_domains": list(routing.get("direct_bypass_domains") or []),
+            "proxy_force_domains": list(routing.get("proxy_force_domains") or []),
+            "landing_locked_domains": list(routing.get("landing_locked_domains") or []),
+            "relay_locked_domains": list(routing.get("relay_locked_domains") or []),
+            "media_offload_domains": list(routing.get("media_offload_domains") or []),
+            "extra_lan_suffixes": list(routing.get("extra_lan_suffixes") or []),
+            "media_apps_via_landing": bool(routing.get("media_apps_via_landing", True)),
+            "solo_ai_primary": str(routing.get("solo_ai_primary", "reality") or "reality"),
+        },
+        "client": {
+            "tun_enable": bool(cli.get("tun_enable", False)),
+        },
+        "anti_cn": {
+            "bad_regions": list(anti.get("bad_regions") or ["CN", "HK", "MO"]),
+            "warp_domains": list(anti.get("warp_domains") or []),
+            "warp_google_scholar": bool(anti.get("warp_google_scholar", True)),
+            "enable_google_gfe_sticky": bool(anti.get("enable_google_gfe_sticky", True)),
+        },
+        "telemetry": {
+            "cn_isp_targets": copy.deepcopy(tele.get("cn_isp_targets") or []),
+        },
+        "cloudflare": {
+            "target_colo": str(cf.get("target_colo") or "AUTO"),
+            "preferred_seeds_ct": list(cf.get("preferred_seeds_ct") or []),
+            "preferred_seeds_cmcc": list(cf.get("preferred_seeds_cmcc") or []),
+            "preferred_seeds_cu": list(cf.get("preferred_seeds_cu") or []),
+        },
+        "project": {
+            "brand_name": str(proj.get("brand_name") or "Kuroshio"),
+            "brand_emblem": str(proj.get("brand_emblem") or "KS"),
+            "sub_profile_name": str(proj.get("sub_profile_name") or "Kuroshio-Edge"),
+            "region_badge": str(proj.get("region_badge") or "AUTO"),
+            "update_repo": str(proj.get("update_repo") or "ZiPengWei/kuroshio"),
+        },
+        "updated_at": 0,
+        "updated_by": "",
+    }
+
+
+def apply_user_settings_overlay(
+    cfg: Dict[str, Any],
+    user_settings: Any,
+) -> Dict[str, Any]:
+    """Safely overlay whitelisted Console personal settings onto a cluster config dict."""
+    base = copy.deepcopy(cfg)
+    if not isinstance(user_settings, dict):
+        return normalize_and_validate(base)
+
+    allow_map = {
+        "routing": (
+            "direct_bypass_domains",
+            "proxy_force_domains",
+            "landing_locked_domains",
+            "relay_locked_domains",
+            "media_offload_domains",
+            "extra_lan_suffixes",
+            "media_apps_via_landing",
+            "solo_ai_primary",
+        ),
+        "client": ("tun_enable",),
+        "anti_cn": (
+            "bad_regions",
+            "warp_domains",
+            "warp_google_scholar",
+            "enable_google_gfe_sticky",
+        ),
+        "telemetry": ("cn_isp_targets",),
+        "cloudflare": (
+            "target_colo",
+            "preferred_seeds_ct",
+            "preferred_seeds_cmcc",
+            "preferred_seeds_cu",
+        ),
+        "project": (
+            "brand_name",
+            "brand_emblem",
+            "sub_profile_name",
+            "region_badge",
+            "update_repo",
+        ),
+    }
+    for section, keys in allow_map.items():
+        incoming_sec = user_settings.get(section)
+        if not isinstance(incoming_sec, dict):
+            continue
+        target_sec = base.setdefault(section, {})
+        for key in keys:
+            if key in incoming_sec:
+                target_sec[key] = copy.deepcopy(incoming_sec[key])
+    return normalize_and_validate(base)
 
 
 def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -388,10 +578,31 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     # Validate anti_cn optional routing/sticky maps
     anti = cfg["anti_cn"]
-    if not isinstance(anti.get("warp_domains"), list):
-        anti["warp_domains"] = []
+    anti["warp_google_scholar"] = bool(anti.get("warp_google_scholar", True))
+    anti["warp_domains"] = _normalize_domain_list(
+        anti.get("warp_domains") if anti.get("warp_domains") is not None else [],
+        "anti_cn.warp_domains",
+        errors,
+        allow_single_label=False,
+    )
+    raw_bad = anti.get("bad_regions") if anti.get("bad_regions") is not None else ["CN", "HK", "MO"]
+    if not isinstance(raw_bad, list):
+        errors.append("anti_cn.bad_regions 必须为数组")
+        anti["bad_regions"] = ["CN", "HK", "MO"]
     else:
-        anti["warp_domains"] = [str(d).strip().lower() for d in anti["warp_domains"] if str(d).strip()]
+        clean_bad: List[str] = []
+        for item in raw_bad:
+            cc = str(item or "").strip().upper()
+            if not cc:
+                continue
+            if not REGION_2_RE.fullmatch(cc):
+                errors.append(f"anti_cn.bad_regions 必须为 2 位国家/地区码: {item!r}")
+                continue
+            if cc not in clean_bad:
+                clean_bad.append(cc)
+        if len(clean_bad) > MAX_BAD_REGIONS:
+            errors.append(f"anti_cn.bad_regions 条目数超出上限 ({MAX_BAD_REGIONS})")
+        anti["bad_regions"] = clean_bad
     if not isinstance(anti.get("sticky_hosts"), dict):
         anti["sticky_hosts"] = {}
     else:
@@ -414,6 +625,41 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
     if solo_ai_primary not in ("reality", "hysteria2"):
         errors.append(f"routing.solo_ai_primary 必须为 'reality' 或 'hysteria2': {solo_ai_primary!r}")
     routing_cfg["solo_ai_primary"] = solo_ai_primary
+    routing_cfg["media_apps_via_landing"] = bool(routing_cfg.get("media_apps_via_landing", True))
+    routing_cfg["direct_bypass_domains"] = _normalize_domain_list(
+        routing_cfg.get("direct_bypass_domains") if routing_cfg.get("direct_bypass_domains") is not None else [],
+        "routing.direct_bypass_domains",
+        errors,
+        allow_single_label=True,
+    )
+    routing_cfg["proxy_force_domains"] = _normalize_domain_list(
+        routing_cfg.get("proxy_force_domains") if routing_cfg.get("proxy_force_domains") is not None else [],
+        "routing.proxy_force_domains",
+        errors,
+        allow_single_label=False,
+    )
+    routing_cfg["landing_locked_domains"] = _normalize_domain_list(
+        routing_cfg.get("landing_locked_domains") if routing_cfg.get("landing_locked_domains") is not None else [],
+        "routing.landing_locked_domains",
+        errors,
+        allow_single_label=False,
+    )
+    routing_cfg["relay_locked_domains"] = _normalize_domain_list(
+        routing_cfg.get("relay_locked_domains") if routing_cfg.get("relay_locked_domains") is not None else [],
+        "routing.relay_locked_domains",
+        errors,
+        allow_single_label=False,
+    )
+    routing_cfg["media_offload_domains"] = _normalize_domain_list(
+        routing_cfg.get("media_offload_domains") if routing_cfg.get("media_offload_domains") is not None else [],
+        "routing.media_offload_domains",
+        errors,
+        allow_single_label=False,
+    )
+    routing_cfg["extra_lan_suffixes"] = _normalize_lan_suffixes(
+        routing_cfg.get("extra_lan_suffixes") if routing_cfg.get("extra_lan_suffixes") is not None else [],
+        errors,
+    )
 
     # Validate relays (0..N)
     if raw_relays is not None:

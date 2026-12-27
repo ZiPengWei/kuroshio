@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from . import __version__
+from .schema import extract_personal_settings
 
 
 def _derive_mux_uuid(vless_uuid: str) -> str:
@@ -34,6 +35,7 @@ def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
     tele = cfg["telemetry"]
     con = cfg["console"]
     proj = cfg["project"]
+    routing = cfg["routing"]
 
     sub_dir = f"/var/www/kuroshio-site/sub/{sec['sub_token']}"
     relays_rt = []
@@ -116,6 +118,11 @@ def render_cluster_runtime_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "bad_regions": anti["bad_regions"],
             "enable_warp_outbound": anti["enable_warp_outbound"],
             "enable_google_gfe_sticky": anti["enable_google_gfe_sticky"],
+            "warp_google_scholar": bool(anti.get("warp_google_scholar", True)),
+            "warp_domains": list(anti.get("warp_domains") or []),
+        },
+        "routing": {
+            "extra_lan_suffixes": list(routing.get("extra_lan_suffixes") or []),
         },
         "telemetry": {
             "cn_isp_targets": tele["cn_isp_targets"],
@@ -189,10 +196,12 @@ def render_console_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "state_dir": "/var/lib/kuroshio",
         "notify_script": "/usr/local/bin/kuroshio-notify.py",
         "notify_env_path": "/var/lib/kuroshio/notify.env",
+        "update_sub_script": "/usr/local/bin/update-cf-sub.py",
         "watchdog_log_path": "/var/log/relay-watchdog.log",
         "relays_configured": len(cfg["relays"]),
         "monitored_services": services,
         "ledger_nodes": ledger_nodes,
+        "default_settings": extract_personal_settings(cfg),
     }
 
 
@@ -247,8 +256,10 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     route_rules: List[Dict[str, Any]] = [
         {"action": "sniff"},
         {"protocol": "dns", "action": "hijack-dns"},
-        {"domain_suffix": routing.get("extra_lan_suffixes") or [".local", ".lan", ".internal"], "action": "reject"},
     ]
+    lan_suffixes = list(routing.get("extra_lan_suffixes") or [])
+    if lan_suffixes:
+        route_rules.append({"domain_suffix": lan_suffixes, "action": "reject"})
     # Loopback hairpin route rules so inner-tunnel HTTPS probes to landing_fqdn:443
     # hit per-relay Nginx SSL probe lanes (9450+idx) or landing_hy2 (9447) / direct (9443).
     for idx, r in enumerate(cfg.get("relays") or []):
@@ -1297,15 +1308,22 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - AND,((PROCESS-NAME,language_server),(DST-PORT,19302-19309)),⚡ 实时远程直出",
         "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy)),REJECT",
     ])
-    for d in routing.get("landing_locked_domains") or []:
-        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🤖 AI 服务")
     seen_quic_doms = set()
+    for d in routing.get("landing_locked_domains") or []:
+        if d not in seen_quic_doms:
+            rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
+            seen_quic_doms.add(d)
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🤖 AI 服务")
     if has_relays:
         for d in routing.get("relay_locked_domains") or []:
             if d not in seen_quic_doms:
                 rules_lines.append(f"  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")
                 seen_quic_doms.add(d)
             rules_lines.append(f"  - DOMAIN-SUFFIX,{d},{r_flag} 中转直出专线")
+    for d in routing.get("proxy_force_domains") or []:
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},🚀 节点选择")
+    for d in routing.get("media_offload_domains") or []:
+        rules_lines.append(f"  - DOMAIN-SUFFIX,{d},📺 视频与大流量分流")
     if routing.get("media_apps_via_landing", True):
         # Pre-position bulk binary & AI model weight CDN offload (plus UDP:443 QUIC block)
         # BEFORE AI service rules so `*.cdn.hf.co` / `*.xethub.hf.co` bypass low-bandwidth AI relays.
@@ -1634,6 +1652,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         for k in ns_policy_keys
     ]
     nameserver_policy_yaml = "\n".join(ns_policy_overseas_lines + ns_policy_domestic_lines)
+
+    rules_hdr_idx = rules_lines.index("rules:")
+    deduped_rules = list(dict.fromkeys(rules_lines[rules_hdr_idx + 1 :]))
+    rules_lines = rules_lines[: rules_hdr_idx + 1] + deduped_rules
 
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
 # Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}
@@ -2307,6 +2329,29 @@ Description=Watch Kuroshio Console Online Update Trigger
 [Path]
 PathExists=/var/lib/kuroshio/update-trigger.json
 Unit=kuroshio-self-update.service
+
+[Install]
+WantedBy=multi-user.target
+""")
+
+    # Privileged root oneshot settings sync triggered via PathExists
+    _write_text(landing_dir / "etc/systemd/system/kuroshio-settings-sync.service", """[Unit]
+Description=Kuroshio Personal Settings sing-box Sync (Root One-Shot)
+After=network-online.target
+Wants=network-online.target
+OnFailure=vps-alert@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45s
+ExecStart=/usr/bin/python3 /usr/local/bin/anti-cn-guard.py --sync-settings --trigger-file /var/lib/kuroshio/settings-sync.trigger
+""")
+    _write_text(landing_dir / "etc/systemd/system/kuroshio-settings-sync.path", """[Unit]
+Description=Watch Kuroshio Console Personal Settings Sync Trigger
+
+[Path]
+PathExists=/var/lib/kuroshio/settings-sync.trigger
+Unit=kuroshio-settings-sync.service
 
 [Install]
 WantedBy=multi-user.target

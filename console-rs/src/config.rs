@@ -70,6 +70,8 @@ pub struct ConsoleRuntimeConfig {
     pub notify_script: String,
     #[serde(default = "default_notify_env_path")]
     pub notify_env_path: String,
+    #[serde(default = "default_update_sub_script")]
+    pub update_sub_script: String,
     #[serde(default = "default_watchdog_log_path")]
     pub watchdog_log_path: String,
     #[serde(default)]
@@ -78,6 +80,8 @@ pub struct ConsoleRuntimeConfig {
     pub monitored_services: Vec<String>,
     #[serde(default = "default_ledger_nodes")]
     pub ledger_nodes: Vec<LedgerNodeSeed>,
+    #[serde(default)]
+    pub default_settings: Option<serde_json::Value>,
 }
 
 fn default_console_version() -> String {
@@ -141,6 +145,9 @@ fn default_notify_script() -> String {
 fn default_notify_env_path() -> String {
     "/var/lib/kuroshio/notify.env".to_string()
 }
+fn default_update_sub_script() -> String {
+    "/usr/local/bin/update-cf-sub.py".to_string()
+}
 fn default_watchdog_log_path() -> String {
     "/var/log/relay-watchdog.log".to_string()
 }
@@ -190,10 +197,12 @@ impl Default for ConsoleRuntimeConfig {
             state_dir: default_state_dir(),
             notify_script: default_notify_script(),
             notify_env_path: default_notify_env_path(),
+            update_sub_script: default_update_sub_script(),
             watchdog_log_path: default_watchdog_log_path(),
             relays_configured: 0,
             monitored_services: default_monitored_services(),
             ledger_nodes: default_ledger_nodes(),
+            default_settings: None,
         }
     }
 }

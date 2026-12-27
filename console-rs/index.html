@@ -163,7 +163,42 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink);
   font-size: 13px; transition: border-color 0.14s, box-shadow 0.14s;
 }
-.input:focus, .select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.input:focus, .select:focus, .textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.textarea {
+  width: 100%; min-height: 92px; padding: 8px 11px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink);
+  font: 12.5px/1.55 var(--font-mono); resize: vertical;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+.domain-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.field-hint { font-size: 11px; color: var(--ink-3); line-height: 1.4; }
+.toggle-list { display: flex; flex-direction: column; gap: 10px; }
+.toggle-item {
+  display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px;
+  border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border);
+  cursor: pointer; user-select: none;
+}
+.toggle-item input { width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--accent); flex-shrink: 0; }
+.toggle-title { font-size: 12.5px; font-weight: 650; color: var(--ink); line-height: 1.35; }
+.toggle-desc { font-size: 11px; color: var(--ink-3); line-height: 1.4; margin-top: 2px; }
+.isp-edit-list { display: flex; flex-direction: column; gap: 8px; }
+.isp-edit-row {
+  display: grid; grid-template-columns: 78px minmax(92px, 1fr) minmax(126px, 1.15fr) auto;
+  gap: 8px; align-items: center;
+}
+.settings-fold {
+  margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-2); padding: 9px 12px;
+}
+.settings-fold summary {
+  cursor: pointer; font-size: 12px; font-weight: 650; color: var(--ink-2); user-select: none;
+}
+.settings-fold[open] summary { margin-bottom: 10px; }
+.settings-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.settings-bar-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .input-wrap { position: relative; display: flex; align-items: center; }
 .input-wrap .input { padding-right: 36px; }
 .pwd-eye {
@@ -524,11 +559,12 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   .eco-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mobile-nav {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
-    display: grid; grid-template-columns: repeat(4, 1fr);
+    display: grid; grid-template-columns: repeat(5, 1fr);
     background: var(--nav-glass); backdrop-filter: blur(14px);
     border-top: 1px solid var(--border);
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
   }
+  .domain-grid { grid-template-columns: 1fr; }
   .m-nav-btn {
     display: flex; flex-direction: column; align-items: center; gap: 2px;
     font-size: 11px; color: var(--ink-3); padding: 4px 0;
@@ -537,6 +573,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 @media (max-width: 520px) {
   .kpi-grid, .ledger-grid.cols-4, .cf-grid, .port-grid, .svc-grid, .isp-row, .field-grid { grid-template-columns: 1fr; }
+  .isp-edit-row { grid-template-columns: 1fr 1fr; }
+  .isp-edit-row .input-ip { grid-column: 1 / -1; }
   .relay-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .relay-metric-cell:last-child { grid-column: 1 / -1; }
 }
@@ -597,6 +635,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
       <nav class="desktop-nav" aria-label="主导航">
         <button type="button" class="nav-btn active" data-tab="overview">监控总览</button>
         <button type="button" class="nav-btn" data-tab="subscriptions">订阅与节点</button>
+        <button type="button" class="nav-btn" data-tab="settings">个人配置</button>
         <button type="button" class="nav-btn" data-tab="security">告警与安全</button>
         <button type="button" class="nav-btn" data-tab="logs">运行日志</button>
       </nav>
@@ -898,7 +937,242 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
       </div>
     </section>
 
-    <!-- TAB 3: Alerts & Security -->
+    <!-- TAB 3: Personal Settings -->
+    <section id="tab-settings" class="stack hidden">
+      <div class="card">
+        <div class="settings-bar">
+          <div class="card-title-wrap">
+            <h2 class="card-title">个人配置中心
+              <span class="pill" id="settingsSourcePill">使用集群默认</span>
+              <span class="pill warn hidden" id="settingsDirtyPill">有未保存修改</span>
+            </h2>
+            <div class="card-sub">集中管理个人域名分流、内网后缀、WARP / 防送中策略、探测锚点、品牌与 CF 优选种子 · 零密钥存储，保存后即时重渲染订阅</div>
+          </div>
+          <div class="settings-bar-actions">
+            <span class="muted mono" style="font-size:11px" id="settingsUpdatedMeta">--</span>
+            <button type="button" class="btn sm" id="btnResetSettings">恢复集群默认</button>
+            <button type="button" class="btn primary sm" id="btnSaveSettings">保存并立即生效</button>
+          </div>
+        </div>
+        <div class="upd-msg hidden" id="settingsApplyMsg"></div>
+      </div>
+
+      <form id="settingsForm" class="stack">
+        <!-- Card 1: Personal Domain Routing -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title-wrap">
+              <h2 class="card-title">个人分流域名规则</h2>
+              <div class="card-sub">每行一个域名，也支持逗号或空格分隔（自动清洗协议、路径、端口与通配前缀，最多 200 条/组）</div>
+            </div>
+            <span class="pill accent mono" id="setRelayModeNote">规则实时生效</span>
+          </div>
+          <div class="domain-grid">
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setDirectBypass">直连白名单 <span class="pill">DIRECT + 国内 DoH</span></label>
+                <span class="mono muted" style="font-size:11px" id="cntDirectBypass">0 条</span>
+              </div>
+              <textarea id="setDirectBypass" class="textarea" spellcheck="false" placeholder="每行一个域名或单标签内网名，如：&#10;corp.example.cn&#10;portal.example.org&#10;intranet"></textarea>
+              <div class="field-hint">国内站点/WAF 站点或办公内网域名强制本地直连；公网域名自动走国内加密 DoH，单标签名自动加入 Fake-IP 放行。</div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setProxyForce">强制代理域名 <span class="pill accent">🚀 节点选择</span></label>
+                <span class="mono muted" style="font-size:11px" id="cntProxyForce">0 条</span>
+              </div>
+              <textarea id="setProxyForce" class="textarea" spellcheck="false" placeholder="如：&#10;docs.example.net&#10;tools.example.org"></textarea>
+              <div class="field-hint">优先于通用直连规则集，强制经主力「节点选择」代理组访问。</div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setLandingLocked">落地原生 / AI 专线锁定 <span class="pill accent">🤖 AI 服务</span></label>
+                <span class="mono muted" style="font-size:11px" id="cntLandingLocked">0 条</span>
+              </div>
+              <textarea id="setLandingLocked" class="textarea" spellcheck="false" placeholder="如：&#10;ai-api.example.org"></textarea>
+              <div class="field-hint">锁定走「AI 服务」容灾组并阻断 UDP:443 QUIC 防断流，适合自建或小众 AI 站点。</div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setRelayLocked">中转直出专线锁定 <span class="pill ok">中转直出</span></label>
+                <span class="mono muted" style="font-size:11px" id="cntRelayLocked">0 条</span>
+              </div>
+              <textarea id="setRelayLocked" class="textarea" spellcheck="false" placeholder="如：&#10;region-locked.example.org"></textarea>
+              <div class="field-hint" id="setRelayLockedHint">锁区站点经中转精品 IP 直出（仅多节点中转模式生效，单机模式会自动保留等待扩容）。</div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setMediaOffload">视频与大流量分流 <span class="pill violet">免耗中转</span></label>
+                <span class="mono muted" style="font-size:11px" id="cntMediaOffload">0 条</span>
+              </div>
+              <textarea id="setMediaOffload" class="textarea" spellcheck="false" placeholder="如：&#10;cdn.example.org&#10;mirror.example.net"></textarea>
+              <div class="field-hint">强制走「视频与大流量分流」组（CF 优选/落地直连），避免大文件下载占用 AI 专线带宽。</div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setExtraLan">企业 / 局域网内网后缀 <span class="pill">Fake-IP 放行</span></label>
+                <span class="mono muted" style="font-size:11px" id="cntExtraLan">0 条</span>
+              </div>
+              <textarea id="setExtraLan" class="textarea" spellcheck="false" placeholder=".local&#10;.lan&#10;.internal&#10;.corp"></textarea>
+              <div class="field-hint">自动补齐前导点号，同时同步至订阅 fake-ip-filter 与服务端 sing-box 防止内网流量泄露。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 2: Routing Strategy & Anti-CN / WARP -->
+        <div class="pair-grid">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">分流与订阅策略偏好</h2>
+              </div>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <input type="checkbox" id="setMediaAppsViaLanding">
+                <div>
+                  <div class="toggle-title">视频与大流量应用免耗中转分流</div>
+                  <div class="toggle-desc">开启后 YouTube、Netflix、模型权重/容器镜像 CDN 与下载工具自动走 CF 优选及落地直连池。</div>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="setTunEnable">
+                <div>
+                  <div class="toggle-title">订阅模板默认启用混合 TUN 模式</div>
+                  <div class="toggle-desc">关闭时默认系统代理/零 TUN；开启后下发的 Clash 模板将置 tun.enable: true（含防自环规则）。</div>
+                </div>
+              </label>
+            </div>
+            <div class="field" style="margin-top:12px;margin-bottom:0">
+              <label for="setSoloAiPrimary">纯单机模式 AI 首选协议</label>
+              <select id="setSoloAiPrimary" class="select">
+                <option value="reality">VLESS-Reality TCP 首选（默认，通用稳健）</option>
+                <option value="hysteria2">Hysteria2 UDP 首选（适合高 RTT / TCP 易乱序线路）</option>
+              </select>
+              <div class="field-hint">仅在 0 中转纯单机模式下生效；切换至 Hysteria2 时 :7895 异构逃生组会自动正交翻转为 Reality TCP 首选。</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">防送中与 WARP 纯净出口策略</h2>
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <label for="setBadRegions">异常归属地区码（触发防送中判定）</label>
+                <span class="mono muted" style="font-size:11px" id="cntBadRegions">0 项</span>
+              </div>
+              <input id="setBadRegions" class="input mono" type="text" placeholder="CN, HK, MO">
+              <div class="field-hint">2 位大写 ISO 国家/地区码，逗号或空格分隔（留空表示不判定送中）。</div>
+            </div>
+            <div class="toggle-list" style="margin-bottom:12px">
+              <label class="toggle-item">
+                <input type="checkbox" id="setWarpScholar">
+                <div>
+                  <div class="toggle-title">Google Scholar 固定经 WARP 纯净出口</div>
+                  <div class="toggle-desc">避免学术检索因机房 IP 触发频繁验证码拦截（仅在服务端已启用 WARP 时生效）。</div>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="setGoogleSticky">
+                <div>
+                  <div class="toggle-title">启用 Google AI GFE 粘性 IP 锁</div>
+                  <div class="toggle-desc">为 7 个核心 Google AI 域名锁定低延迟 GFE IPv4，减少长对话/推理请求抖动。</div>
+                </div>
+              </label>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head">
+                <label for="setWarpDomains">自定义 WARP 固定分流域名</label>
+                <span class="mono muted" style="font-size:11px" id="cntWarpDomains">0 条</span>
+              </div>
+              <textarea id="setWarpDomains" class="textarea" style="min-height:76px" spellcheck="false" placeholder="如：&#10;news.example.org"></textarea>
+              <div class="field-hint">保存后将自动触发服务端 sing-box 校验与热重载（仅在服务端已配置 WARP 出口时生效）。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 3: ISP Targets & Branding / CF Seeds -->
+        <div class="pair-grid">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">国内三网回程探测锚点</h2>
+                <div class="card-sub">用于中转看门狗 ICMP 回程延迟与丢包监控（最多 6 条公网 IPv4）</div>
+              </div>
+              <button type="button" class="btn sm" id="btnAddIspTarget">+ 新增锚点</button>
+            </div>
+            <div class="isp-edit-list" id="ispTargetList"></div>
+            <div class="field-hint" style="margin-top:10px">ID 仅支持字母/数字/下划线/短横线，IP 必须为公网 IPv4（如 202.96.134.133），禁止私网或保留地址。</div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">品牌展示与 Cloudflare 优选偏好</h2>
+                <div class="card-sub">保存后立即刷新顶部标题、徽标、订阅名称与更新源</div>
+              </div>
+            </div>
+            <div class="field-grid">
+              <div class="field" style="margin-bottom:0">
+                <label for="setBrandName">品牌名称</label>
+                <input id="setBrandName" class="input" type="text" maxlength="40" placeholder="Kuroshio">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="setBrandEmblem">品牌徽标（1-6 字符）</label>
+                <input id="setBrandEmblem" class="input mono" type="text" maxlength="6" placeholder="KS">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="setSubProfileName">订阅文件名 / 配置名</label>
+                <input id="setSubProfileName" class="input mono" type="text" maxlength="48" placeholder="Kuroshio-Edge">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="setRegionBadge">地区徽标（可填 AUTO）</label>
+                <input id="setRegionBadge" class="input mono" type="text" maxlength="32" placeholder="AUTO">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="setTargetColo">目标 CF 机房（AUTO/3 位码）</label>
+                <input id="setTargetColo" class="input mono" type="text" maxlength="4" placeholder="AUTO">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="setUpdateRepo">自更新 GitHub 仓库</label>
+                <input id="setUpdateRepo" class="input mono" type="text" placeholder="owner/repo">
+              </div>
+            </div>
+            <details class="settings-fold">
+              <summary>展开编辑三网 Cloudflare 优选种子 IPv4</summary>
+              <div class="field">
+                <div class="field-head"><label for="setSeedsCt">电信 (CT) 种子池</label><span class="mono muted" style="font-size:11px" id="cntSeedsCt">0 条</span></div>
+                <textarea id="setSeedsCt" class="textarea" style="min-height:66px" spellcheck="false"></textarea>
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="setSeedsCmcc">移动 (CMCC) 种子池</label><span class="mono muted" style="font-size:11px" id="cntSeedsCmcc">0 条</span></div>
+                <textarea id="setSeedsCmcc" class="textarea" style="min-height:66px" spellcheck="false"></textarea>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <div class="field-head"><label for="setSeedsCu">联通 (CU) 种子池</label><span class="mono muted" style="font-size:11px" id="cntSeedsCu">0 条</span></div>
+                <textarea id="setSeedsCu" class="textarea" style="min-height:66px" spellcheck="false"></textarea>
+              </div>
+              <div class="field-hint" style="margin-top:8px">每组 1-12 个官方 Cloudflare IPv4 地址；修改种子后会执行完整 TLS 优选探测。</div>
+            </details>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="settings-bar">
+            <span class="card-sub">保存仅覆盖个人偏好层（user-settings.json），绝不影响节点密钥、证书或管理员账号。</span>
+            <div class="settings-bar-actions">
+              <button type="button" class="btn sm" id="btnResetSettingsBottom">恢复集群默认</button>
+              <button type="submit" class="btn primary sm" id="btnSaveSettingsBottom">保存并立即生效</button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- TAB 4: Alerts & Security -->
     <section id="tab-security" class="stack hidden">
       <div class="card">
         <div class="card-head">
@@ -1038,6 +1312,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   <nav class="mobile-nav" aria-label="移动端导航">
     <button type="button" class="m-nav-btn active" data-tab="overview">总览</button>
     <button type="button" class="m-nav-btn" data-tab="subscriptions">订阅</button>
+    <button type="button" class="m-nav-btn" data-tab="settings">配置</button>
     <button type="button" class="m-nav-btn" data-tab="security">告警</button>
     <button type="button" class="m-nav-btn" data-tab="logs">日志</button>
   </nav>
@@ -1152,7 +1427,13 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
     updateInfo: null,
     updatePollTimer: null,
     updatePollAttempts: 0,
-    updateChecking: false
+    updateChecking: false,
+    settingsData: null,
+    settingsDefaults: null,
+    settingsHasOverride: false,
+    settingsDirty: false,
+    settingsSaving: false,
+    settingsIspTargets: []
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2058,13 +2339,220 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   function switchTab(tab) {
     state.tab = tab;
     document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    ["overview", "subscriptions", "security", "logs"].forEach((t) => $("tab-" + t).classList.toggle("hidden", t !== tab));
+    ["overview", "subscriptions", "settings", "security", "logs"].forEach((t) => $("tab-" + t).classList.toggle("hidden", t !== tab));
     if (tab === "subscriptions") fetchOverview(true, true).catch(() => {});
+    if (tab === "settings" && !state.settingsDirty) loadSettings().catch((e) => showToast("加载个人配置失败: " + e.message));
     if (tab === "security") {
       api("/api/notify").then((r) => renderNotifyForm(r.notify)).catch(() => {});
       loadUpdateStatus(true);
     }
     if (tab === "logs") loadLogs();
+  }
+
+  function parseTokenList(raw) {
+    return String(raw || "")
+      .split(/[\s,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function setSettingsDirty(dirty) {
+    state.settingsDirty = !!dirty;
+    $("settingsDirtyPill").classList.toggle("hidden", !state.settingsDirty);
+  }
+
+  function updateSettingsCounts() {
+    $("cntDirectBypass").textContent = parseTokenList($("setDirectBypass").value).length + " 条";
+    $("cntProxyForce").textContent = parseTokenList($("setProxyForce").value).length + " 条";
+    $("cntLandingLocked").textContent = parseTokenList($("setLandingLocked").value).length + " 条";
+    $("cntRelayLocked").textContent = parseTokenList($("setRelayLocked").value).length + " 条";
+    $("cntMediaOffload").textContent = parseTokenList($("setMediaOffload").value).length + " 条";
+    $("cntExtraLan").textContent = parseTokenList($("setExtraLan").value).length + " 条";
+    $("cntBadRegions").textContent = parseTokenList($("setBadRegions").value).length + " 项";
+    $("cntWarpDomains").textContent = parseTokenList($("setWarpDomains").value).length + " 条";
+    $("cntSeedsCt").textContent = parseTokenList($("setSeedsCt").value).length + " 条";
+    $("cntSeedsCmcc").textContent = parseTokenList($("setSeedsCmcc").value).length + " 条";
+    $("cntSeedsCu").textContent = parseTokenList($("setSeedsCu").value).length + " 条";
+  }
+
+  function renderIspTargetRows() {
+    const list = state.settingsIspTargets || [];
+    if (!list.length) {
+      $("ispTargetList").innerHTML = '<div class="empty-state" style="padding:10px">未配置锚点，可点击右上角「+ 新增锚点」添加。</div>';
+      return;
+    }
+    $("ispTargetList").innerHTML = list.map((t, idx) =>
+      '<div class="isp-edit-row" data-idx="' + idx + '">'
+      + '<input class="input mono isp-in-id" type="text" maxlength="24" value="' + esc(t.id || "") + '" placeholder="如 ct">'
+      + '<input class="input isp-in-label" type="text" maxlength="32" value="' + esc(t.label || "") + '" placeholder="如 广东电信">'
+      + '<input class="input mono input-ip isp-in-ip" type="text" value="' + esc(t.ip || "") + '" placeholder="如 202.96.134.133">'
+      + '<button type="button" class="btn sm danger isp-del-row" data-idx="' + idx + '">删除</button>'
+      + '</div>'
+    ).join("");
+  }
+
+  function collectIspTargetsFromDom() {
+    const rows = Array.from($("ispTargetList").querySelectorAll(".isp-edit-row"));
+    return rows.map((row) => ({
+      id: (row.querySelector(".isp-in-id").value || "").trim(),
+      label: (row.querySelector(".isp-in-label").value || "").trim(),
+      ip: (row.querySelector(".isp-in-ip").value || "").trim()
+    }));
+  }
+
+  function renderSettingsForm(s, hasOverride, relaysConfigured) {
+    if (!s || typeof s !== "object") return;
+    state.settingsData = s;
+    state.settingsHasOverride = !!hasOverride;
+    const rt = s.routing || {};
+    const cli = s.client || {};
+    const anti = s.anti_cn || {};
+    const tele = s.telemetry || {};
+    const cf = s.cloudflare || {};
+    const proj = s.project || {};
+
+    $("settingsSourcePill").textContent = hasOverride ? "已自定义" : "使用集群默认";
+    $("settingsSourcePill").className = "pill " + (hasOverride ? "accent" : "");
+    $("settingsUpdatedMeta").textContent = s.updated_at ? ("上次保存 " + fmtTs(s.updated_at) + (s.updated_by ? (" · " + s.updated_by) : "")) : "未写入覆盖层";
+
+    const relayCnt = Number(relaysConfigured != null ? relaysConfigured : ((state.overview && state.overview.meta && state.overview.meta.relays_configured) || 0));
+    $("setRelayModeNote").textContent = relayCnt > 0 ? ("多中转模式 · " + relayCnt + " 节点") : "纯单机模式 (SOLO)";
+    $("setRelayLockedHint").textContent = relayCnt > 0
+      ? "命中域名将强制走「中转直出专线」并阻断 UDP:443 QUIC。"
+      : "当前为纯单机模式，此列表会先保存，扩容中转节点后自动生效。";
+
+    $("setDirectBypass").value = (rt.direct_bypass_domains || []).join("\n");
+    $("setProxyForce").value = (rt.proxy_force_domains || []).join("\n");
+    $("setLandingLocked").value = (rt.landing_locked_domains || []).join("\n");
+    $("setRelayLocked").value = (rt.relay_locked_domains || []).join("\n");
+    $("setMediaOffload").value = (rt.media_offload_domains || []).join("\n");
+    $("setExtraLan").value = (rt.extra_lan_suffixes || []).join("\n");
+    $("setMediaAppsViaLanding").checked = rt.media_apps_via_landing !== false;
+    $("setTunEnable").checked = !!cli.tun_enable;
+    $("setSoloAiPrimary").value = rt.solo_ai_primary === "hysteria2" ? "hysteria2" : "reality";
+
+    $("setBadRegions").value = (anti.bad_regions || []).join(", ");
+    $("setWarpScholar").checked = anti.warp_google_scholar !== false;
+    $("setGoogleSticky").checked = anti.enable_google_gfe_sticky !== false;
+    $("setWarpDomains").value = (anti.warp_domains || []).join("\n");
+
+    state.settingsIspTargets = Array.isArray(tele.cn_isp_targets) ? tele.cn_isp_targets.map((x) => Object.assign({}, x)) : [];
+    renderIspTargetRows();
+
+    $("setBrandName").value = proj.brand_name || "";
+    $("setBrandEmblem").value = proj.brand_emblem || "";
+    $("setSubProfileName").value = proj.sub_profile_name || "";
+    $("setRegionBadge").value = proj.region_badge || "AUTO";
+    $("setTargetColo").value = cf.target_colo || "AUTO";
+    $("setUpdateRepo").value = proj.update_repo || "";
+    $("setSeedsCt").value = (cf.preferred_seeds_ct || []).join("\n");
+    $("setSeedsCmcc").value = (cf.preferred_seeds_cmcc || []).join("\n");
+    $("setSeedsCu").value = (cf.preferred_seeds_cu || []).join("\n");
+
+    updateSettingsCounts();
+    setSettingsDirty(false);
+  }
+
+  function collectSettingsPayload() {
+    return {
+      routing: {
+        direct_bypass_domains: parseTokenList($("setDirectBypass").value),
+        proxy_force_domains: parseTokenList($("setProxyForce").value),
+        landing_locked_domains: parseTokenList($("setLandingLocked").value),
+        relay_locked_domains: parseTokenList($("setRelayLocked").value),
+        media_offload_domains: parseTokenList($("setMediaOffload").value),
+        extra_lan_suffixes: parseTokenList($("setExtraLan").value),
+        media_apps_via_landing: $("setMediaAppsViaLanding").checked,
+        solo_ai_primary: $("setSoloAiPrimary").value
+      },
+      client: {
+        tun_enable: $("setTunEnable").checked
+      },
+      anti_cn: {
+        bad_regions: parseTokenList($("setBadRegions").value),
+        warp_domains: parseTokenList($("setWarpDomains").value),
+        warp_google_scholar: $("setWarpScholar").checked,
+        enable_google_gfe_sticky: $("setGoogleSticky").checked
+      },
+      telemetry: {
+        cn_isp_targets: collectIspTargetsFromDom()
+      },
+      cloudflare: {
+        target_colo: ($("setTargetColo").value || "AUTO").trim(),
+        preferred_seeds_ct: parseTokenList($("setSeedsCt").value),
+        preferred_seeds_cmcc: parseTokenList($("setSeedsCmcc").value),
+        preferred_seeds_cu: parseTokenList($("setSeedsCu").value)
+      },
+      project: {
+        brand_name: $("setBrandName").value.trim(),
+        brand_emblem: $("setBrandEmblem").value.trim(),
+        sub_profile_name: $("setSubProfileName").value.trim(),
+        region_badge: $("setRegionBadge").value.trim(),
+        update_repo: $("setUpdateRepo").value.trim()
+      }
+    };
+  }
+
+  function showSettingsApplyMsg(txt, cls) {
+    const el = $("settingsApplyMsg");
+    if (!txt) { el.classList.add("hidden"); return; }
+    el.textContent = txt;
+    el.className = "upd-msg" + (cls ? (" " + cls) : "");
+    el.classList.remove("hidden");
+  }
+
+  async function loadSettings() {
+    const r = await api("/api/settings");
+    state.settingsDefaults = r.defaults || null;
+    renderSettingsForm(r.settings, r.has_override, r.relays_configured);
+  }
+
+  async function saveSettings() {
+    if (state.settingsSaving) return;
+    state.settingsSaving = true;
+    const btns = [$("btnSaveSettings"), $("btnSaveSettingsBottom"), $("btnResetSettings"), $("btnResetSettingsBottom")];
+    btns.forEach((b) => { if (b) b.disabled = true; });
+    $("btnSaveSettings").textContent = "保存中...";
+    $("btnSaveSettingsBottom").textContent = "保存中...";
+    try {
+      const r = await api("/api/settings", { method: "POST", body: collectSettingsPayload() });
+      renderSettingsForm(r.settings, r.has_override, null);
+      const msg = (r.apply && r.apply.message) || "配置已保存";
+      const cls = r.apply && r.apply.sub_rebuilt === false && r.apply.sub_message !== "skipped" ? "warn" : "ok";
+      showSettingsApplyMsg(msg, cls);
+      showToast(msg);
+      await fetchOverview(true, true).catch(() => {});
+    } catch (err) {
+      showSettingsApplyMsg("保存失败：" + err.message, "err");
+      showToast("保存失败: " + err.message);
+    } finally {
+      state.settingsSaving = false;
+      btns.forEach((b) => { if (b) b.disabled = false; });
+      $("btnSaveSettings").textContent = "保存并立即生效";
+      $("btnSaveSettingsBottom").textContent = "保存并立即生效";
+    }
+  }
+
+  async function resetSettings() {
+    if (state.settingsSaving) return;
+    if (!window.confirm("确认清除所有后台自定义覆盖并恢复为 cluster.toml 默认配置？")) return;
+    state.settingsSaving = true;
+    const btns = [$("btnSaveSettings"), $("btnSaveSettingsBottom"), $("btnResetSettings"), $("btnResetSettingsBottom")];
+    btns.forEach((b) => { if (b) b.disabled = true; });
+    try {
+      const r = await api("/api/settings/reset", { method: "POST" });
+      renderSettingsForm(r.settings, r.has_override, null);
+      const msg = (r.apply && r.apply.message) || "已恢复集群默认配置";
+      showSettingsApplyMsg(msg, "ok");
+      showToast(msg);
+      await fetchOverview(true, true).catch(() => {});
+    } catch (err) {
+      showSettingsApplyMsg("恢复失败：" + err.message, "err");
+      showToast("恢复失败: " + err.message);
+    } finally {
+      state.settingsSaving = false;
+      btns.forEach((b) => { if (b) b.disabled = false; });
+    }
   }
 
   const UPDATE_STATE_META = {
@@ -2381,6 +2869,33 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   });
 
   $("nProvider").addEventListener("change", renderProviderFields);
+  $("settingsForm").addEventListener("submit", (e) => { e.preventDefault(); saveSettings(); });
+  $("btnSaveSettings").addEventListener("click", saveSettings);
+  $("btnResetSettings").addEventListener("click", resetSettings);
+  $("btnResetSettingsBottom").addEventListener("click", resetSettings);
+  $("settingsForm").addEventListener("input", () => { updateSettingsCounts(); setSettingsDirty(true); });
+  $("settingsForm").addEventListener("change", () => { updateSettingsCounts(); setSettingsDirty(true); });
+  $("btnAddIspTarget").addEventListener("click", () => {
+    state.settingsIspTargets = collectIspTargetsFromDom();
+    if (state.settingsIspTargets.length >= 6) {
+      showToast("最多支持 6 个三网探测锚点");
+      return;
+    }
+    state.settingsIspTargets.push({ id: "", label: "", ip: "" });
+    renderIspTargetRows();
+    setSettingsDirty(true);
+  });
+  $("ispTargetList").addEventListener("click", (e) => {
+    const del = e.target.closest(".isp-del-row");
+    if (!del) return;
+    const idx = Number(del.dataset.idx);
+    state.settingsIspTargets = collectIspTargetsFromDom();
+    if (idx >= 0 && idx < state.settingsIspTargets.length) {
+      state.settingsIspTargets.splice(idx, 1);
+      renderIspTargetRows();
+      setSettingsDirty(true);
+    }
+  });
   $("notifyForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const val = (id) => ($(id) ? $(id).value.trim() : "");

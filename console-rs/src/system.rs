@@ -203,12 +203,12 @@ impl MetricsCaches {
     }
 }
 
-pub fn resolve_region_badge(
-    cfg: &ConsoleRuntimeConfig,
+pub fn resolve_region_badge_with_override(
+    raw_override: &str,
     anti_cn: &Option<Value>,
     cf_state: &Option<Value>,
 ) -> String {
-    let raw = cfg.region_badge.trim();
+    let raw = raw_override.trim();
     if !raw.is_empty() && !raw.eq_ignore_ascii_case("AUTO") {
         return raw.to_string();
     }
@@ -238,11 +238,12 @@ pub fn build_public_meta(
     anti_cn: &Option<Value>,
     cf_state: &Option<Value>,
 ) -> Value {
+    let (settings, _) = crate::settings::load_effective_settings(cfg);
     json!({
         "console_version": env!("CARGO_PKG_VERSION"),
-        "brand_name": cfg.brand_name,
-        "brand_emblem": cfg.brand_emblem,
-        "region_badge": resolve_region_badge(cfg, anti_cn, cf_state),
+        "brand_name": settings.project.brand_name,
+        "brand_emblem": settings.project.brand_emblem,
+        "region_badge": resolve_region_badge_with_override(&settings.project.region_badge, anti_cn, cf_state),
     })
 }
 
@@ -251,17 +252,18 @@ pub fn build_meta(
     anti_cn: &Option<Value>,
     cf_state: &Option<Value>,
 ) -> Value {
+    let (settings, _) = crate::settings::load_effective_settings(cfg);
     let sub_cf = format!("https://{}/sub/{}/clash.yaml", cfg.edge_host, cfg.sub_token);
     let sub_direct = format!("https://{}/sub/{}/clash.yaml", cfg.landing_host, cfg.sub_token);
     let nodes_cf = format!("https://{}/sub/{}/nodes.txt", cfg.edge_host, cfg.sub_token);
     let nodes_direct = format!("https://{}/sub/{}/nodes.txt", cfg.landing_host, cfg.sub_token);
     json!({
         "console_version": env!("CARGO_PKG_VERSION"),
-        "update_repo": cfg.update_repo,
-        "brand_name": cfg.brand_name,
-        "brand_emblem": cfg.brand_emblem,
-        "sub_profile_name": cfg.sub_profile_name,
-        "region_badge": resolve_region_badge(cfg, anti_cn, cf_state),
+        "update_repo": settings.project.update_repo,
+        "brand_name": settings.project.brand_name,
+        "brand_emblem": settings.project.brand_emblem,
+        "sub_profile_name": settings.project.sub_profile_name,
+        "region_badge": resolve_region_badge_with_override(&settings.project.region_badge, anti_cn, cf_state),
         "base_domain": cfg.base_domain,
         "landing_host": cfg.landing_host,
         "edge_host": cfg.edge_host,

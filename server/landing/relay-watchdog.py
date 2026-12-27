@@ -685,7 +685,12 @@ def main() -> int:
     sync_nft_throttled_sets(relays, new_relays)
     dns_status = sync_floating_dns(rt, chosen)
 
+    user_settings = load_json(state_dir / "user-settings.json", None)
     cn_targets = (rt.get("telemetry") or {}).get("cn_isp_targets") or {}
+    if isinstance(user_settings, dict):
+        tele_ov = user_settings.get("telemetry")
+        if isinstance(tele_ov, dict) and isinstance(tele_ov.get("cn_isp_targets"), list) and tele_ov["cn_isp_targets"]:
+            cn_targets = tele_ov["cn_isp_targets"]
     cn_isp_rtt = probe_cn_isp_targets(cn_targets)
 
     prev_active = prev_state.get("active_relay")

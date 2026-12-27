@@ -1051,6 +1051,152 @@ class TestStage1Optimizations(unittest.TestCase):
         sticky_rule3 = next(r for r in rules3 if r.get("server") == "sticky-hosts")
         self.assertIn("aicode.googleapis.com", sticky_rule3["domain"])
 
+    def test_anti_cn_guard_debounce_prevents_spurious_reloads(self) -> None:
+        from unittest import mock
+
+        mod = self._load_mod("kuroshio_anti_cn_debounce", "server/landing/anti-cn-guard.py")
+
+        def make_cfg(ip: str = "198.51.100.10") -> dict:
+            return {
+                "dns": {
+                    "servers": [
+                        {
+                            "tag": "sticky-hosts",
+                            "type": "hosts",
+                            "predefined": {h: [ip] for h in mod.DEFAULT_STICKY_GFE_HOSTS},
+                        },
+                        {"tag": "local-unbound", "type": "udp", "server": "127.0.0.1", "server_port": 5353},
+                    ]
+                },
+                "route": {
+                    "rules": [
+                        {"action": "sniff"},
+                        {
+                            "domain": sorted(mod.DEFAULT_STICKY_GFE_HOSTS),
+                            "action": "resolve",
+                            "server": "sticky-hosts",
+                            "strategy": "ipv4_only",
+                        },
+                        {"domain_suffix": ["googleapis.com"], "action": "resolve", "server": "local-unbound", "strategy": "ipv4_only"},
+                        {"ip_is_private": True, "action": "reject"},
+                    ]
+                },
+            }
+
+        def fake_getaddrinfo(host, port, family=0, socktype=0):
+            return [(2, 1, 6, "", ("203.0.113.20", 443))]
+
+        # 1) Sticky transient blip (None -> 22ms, and 85ms -> 22ms) stays put without getaddrinfo
+        for first_ms in (None, 85.0):
+            calls = {}
+
+            def fake_blip(ip, host, timeout=1.5, _first=first_ms, _calls=calls):
+                idx = _calls.get(host, 0)
+                _calls[host] = idx + 1
+                return _first if idx == 0 else 22.0
+
+            cfg1 = make_cfg()
+            with (
+                mock.patch.object(mod.time, "sleep"),
+                mock.patch.object(mod.socket, "getaddrinfo") as m_gai,
+                mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_blip),
+            ):
+                changed, _ = mod._refresh_sticky_hosts(cfg1)
+            self.assertFalse(changed)
+            m_gai.assert_not_called()
+
+        # 2) Sticky hysteresis: 70ms vs 60ms (only 10ms faster < 15ms) does not switch; 70ms vs 45ms switches
+        def fake_hyst_small(ip, host, timeout=1.5):
+            return 70.0 if ip == "198.51.100.10" else 60.0
+
+        cfg2 = make_cfg()
+        with (
+            mock.patch.object(mod.time, "sleep"),
+            mock.patch.object(mod.socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_hyst_small),
+        ):
+            changed_small, _ = mod._refresh_sticky_hosts(cfg2)
+        self.assertFalse(changed_small)
+        self.assertEqual(cfg2["dns"]["servers"][0]["predefined"]["aicode.googleapis.com"], ["198.51.100.10"])
+
+        def fake_hyst_big(ip, host, timeout=1.5):
+            return 70.0 if ip == "198.51.100.10" else 45.0
+
+        cfg3 = make_cfg()
+        with (
+            mock.patch.object(mod.time, "sleep"),
+            mock.patch.object(mod.socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_hyst_big),
+        ):
+            changed_big, _ = mod._refresh_sticky_hosts(cfg3)
+        self.assertTrue(changed_big)
+        self.assertEqual(cfg3["dns"]["servers"][0]["predefined"]["aicode.googleapis.com"], ["203.0.113.20"])
+
+        # 3) Sticky unreachable (None twice) or severely degraded (120ms twice vs 115ms) switches
+        def fake_dead_cur(ip, host, timeout=1.5):
+            return None if ip == "198.51.100.10" else 115.0
+
+        cfg4 = make_cfg()
+        with (
+            mock.patch.object(mod.time, "sleep"),
+            mock.patch.object(mod.socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_dead_cur),
+        ):
+            changed_dead, _ = mod._refresh_sticky_hosts(cfg4)
+        self.assertTrue(changed_dead)
+        self.assertEqual(cfg4["dns"]["servers"][0]["predefined"]["aicode.googleapis.com"], ["203.0.113.20"])
+
+        def fake_severe_cur(ip, host, timeout=1.5):
+            return 120.0 if ip == "198.51.100.10" else 115.0
+
+        cfg5 = make_cfg()
+        with (
+            mock.patch.object(mod.time, "sleep"),
+            mock.patch.object(mod.socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            mock.patch.object(mod, "_probe_tls_ms", side_effect=fake_severe_cur),
+        ):
+            changed_sev, _ = mod._refresh_sticky_hosts(cfg5)
+        self.assertTrue(changed_sev)
+        self.assertEqual(cfg5["dns"]["servers"][0]["predefined"]["aicode.googleapis.com"], ["203.0.113.20"])
+
+        # 4) WARP endpoint 2-of-2 confirmation: transient failure on orig_ep retries orig_ep and stays
+        orig_ep = mod.WARP_ENDPOINTS[0]
+        alt_ep = mod.WARP_ENDPOINTS[1]
+        warp_calls = []
+
+        def fake_warp_recover(sb_cfg, cand, bad_regions, use_unbound):
+            warp_calls.append(cand)
+            if len(warp_calls) == 1:
+                return False, "", "", "timeout"
+            return True, "198.51.100.99", "US", "ip=198.51.100.99 loc=US warp_on=True"
+
+        with (
+            mock.patch.object(mod.time, "sleep"),
+            mock.patch.object(mod, "_probe_warp_endpoint", side_effect=fake_warp_recover),
+        ):
+            w_ok, _, _, _, chosen = mod._select_warp_endpoint({}, orig_ep, {"CN"}, True)
+        self.assertTrue(w_ok)
+        self.assertEqual(chosen, orig_ep)
+        self.assertEqual(warp_calls, [orig_ep, orig_ep])
+
+        # Only after 2 consecutive failures on orig_ep does it fail over to alternate endpoint
+        warp_calls2 = []
+
+        def fake_warp_failover(sb_cfg, cand, bad_regions, use_unbound):
+            warp_calls2.append(cand)
+            if cand == orig_ep:
+                return False, "", "", "timeout"
+            return True, "203.0.113.99", "US", "ip=203.0.113.99 loc=US warp_on=True"
+
+        with (
+            mock.patch.object(mod.time, "sleep"),
+            mock.patch.object(mod, "_probe_warp_endpoint", side_effect=fake_warp_failover),
+        ):
+            w_ok2, _, _, _, chosen2 = mod._select_warp_endpoint({}, orig_ep, {"CN"}, True)
+        self.assertTrue(w_ok2)
+        self.assertEqual(chosen2, alt_ep)
+        self.assertEqual(warp_calls2, [orig_ep, orig_ep, alt_ep])
+
     def test_cu_seeds_and_update_cf_sub_env_override(self) -> None:
         import os
         from unittest import mock
@@ -1692,6 +1838,214 @@ class TestSelfUpdater(unittest.TestCase):
             self.assertLess(ai_blk.find("Reality 极稳"), ai_blk.find("Hysteria2 极速"))
             hedge_blk = group_block(y, "🛡️ AI 异构逃生专组")
             self.assertLess(hedge_blk.find("Hysteria2 极速"), hedge_blk.find("中转GIA主力"))
+
+
+class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
+    @staticmethod
+    def _load_mod(name: str, rel_path: str):
+        spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod
+
+    def test_schema_overlay_and_renderer_rules(self) -> None:
+        from kuroshio_lib.schema import apply_user_settings_overlay, extract_personal_settings
+
+        base = normalize_and_validate(make_default_config(domain="example.com", relays_count=1, generate_secrets=True))
+        self.assertEqual(base["routing"]["relay_locked_domains"], [])
+        self.assertEqual(base["routing"]["proxy_force_domains"], [])
+        self.assertEqual(base["routing"]["media_offload_domains"], [])
+        self.assertTrue(base["anti_cn"]["warp_google_scholar"])
+
+        extracted = extract_personal_settings(base)
+        self.assertNotIn("secrets", extracted)
+        self.assertNotIn("cloudflare", {k for k in extracted if k == "api_token"})
+        self.assertNotIn("api_token", extracted["cloudflare"])
+
+        # Attempted secret override must be ignored
+        orig_uuid = base["secrets"]["vless_uuid"]
+        ov = {
+            "secrets": {"vless_uuid": "00000000-0000-4000-8000-deadbeef0000"},
+            "routing": {
+                "direct_bypass_domains": ["https://Portal.Example.ORG/path", "intranet"],
+                "proxy_force_domains": ["docs.example.net", "youtube.com"],
+                "landing_locked_domains": ["ai-api.example.org"],
+                "relay_locked_domains": ["locked.example.org"],
+                "media_offload_domains": ["cdn.example.org"],
+                "extra_lan_suffixes": ["corp", ".LAN"],
+                "media_apps_via_landing": True,
+                "solo_ai_primary": "hysteria2",
+            },
+            "client": {"tun_enable": True},
+            "anti_cn": {
+                "bad_regions": ["cn", "mo"],
+                "warp_domains": ["news.example.org"],
+                "warp_google_scholar": False,
+                "enable_google_gfe_sticky": False,
+            },
+            "project": {"brand_name": "MyOps", "sub_profile_name": "MyOps-Sub"},
+        }
+        merged = apply_user_settings_overlay(base, ov)
+        self.assertEqual(merged["secrets"]["vless_uuid"], orig_uuid)
+        self.assertEqual(merged["routing"]["direct_bypass_domains"], ["portal.example.org", "intranet"])
+        self.assertEqual(merged["routing"]["extra_lan_suffixes"], [".corp", ".lan"])
+        self.assertFalse(merged["anti_cn"]["warp_google_scholar"])
+        self.assertEqual(merged["anti_cn"]["bad_regions"], ["CN", "MO"])
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(merged, out)
+            y = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            self.assertIn("  - DOMAIN-SUFFIX,portal.example.org,DIRECT", y)
+            self.assertIn("  - DOMAIN-SUFFIX,docs.example.net,🚀 节点选择", y)
+            self.assertIn("  - DOMAIN-SUFFIX,ai-api.example.org,🤖 AI 服务", y)
+            self.assertIn("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,ai-api.example.org)),REJECT", y)
+            self.assertIn("  - DOMAIN-SUFFIX,locked.example.org,", y)
+            self.assertIn("  - DOMAIN-SUFFIX,cdn.example.org,📺 视频与大流量分流", y)
+            self.assertLess(y.find("DOMAIN-SUFFIX,docs.example.net,🚀 节点选择"), y.find("RULE-SET,direct,DIRECT"))
+            self.assertLess(y.find("DOMAIN-SUFFIX,cdn.example.org,📺 视频与大流量分流"), y.find("DOMAIN-SUFFIX,hf.co,🤖 AI 服务"))
+            self.assertIn("tun:\n  enable: true", y)
+
+            # Rules remain strictly deduplicated
+            rules_pos = y.find("\nrules:\n")
+            rule_lines = [ln for ln in y[rules_pos:].splitlines()[1:] if ln.strip().startswith("- ")]
+            self.assertEqual(len(rule_lines), len(set(rule_lines)))
+
+            ccfg = json.loads((out / "landing/etc/kuroshio/console-config.json").read_text(encoding="utf-8"))
+            self.assertIn("default_settings", ccfg)
+            self.assertEqual(ccfg["update_sub_script"], "/usr/local/bin/update-cf-sub.py")
+            self.assertTrue((out / "landing/etc/systemd/system/kuroshio-settings-sync.service").is_file())
+            self.assertTrue((out / "landing/etc/systemd/system/kuroshio-settings-sync.path").is_file())
+
+    def test_update_cf_sub_fast_renders_user_settings_and_skips_probe(self) -> None:
+        import os
+        from unittest import mock
+
+        mod = self._load_mod("kuroshio_update_cf_sub_fast", "server/landing/update-cf-sub.py")
+        base_cfg = normalize_and_validate(make_default_config(domain="example.com", relays_count=0, generate_secrets=True))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sub_dir = root / "sub"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            out = root / "rendered"
+            render_all(base_cfg, out)
+
+            rt = json.loads((out / "landing/etc/kuroshio/cluster-runtime.json").read_text(encoding="utf-8"))
+            rt["paths"]["state_dir"] = str(state_dir)
+            rt["paths"]["sub_dir"] = str(sub_dir)
+            rt["paths"]["clash_template"] = str(out / "landing/etc/sing-box/clash-template.yaml")
+            rt_path = root / "runtime.json"
+            rt_path.write_text(json.dumps(rt), encoding="utf-8")
+            (state_dir / "render-config.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+            (state_dir / "user-settings.json").write_text(json.dumps({
+                "routing": {
+                    "direct_bypass_domains": ["portal.example.org"],
+                    "proxy_force_domains": ["docs.example.net"],
+                    "media_offload_domains": ["cdn.example.org"],
+                    "solo_ai_primary": "hysteria2",
+                },
+                "client": {"tun_enable": True},
+                "cloudflare": {"target_colo": "LAX"},
+            }), encoding="utf-8")
+            cached_slots = [
+                {"slot": f"S{i+1}", "ip": ip, "rtt_ms": 20.0 + i, "label": f"S{i+1}"}
+                for i, ip in enumerate(["172.64.229.50", "172.64.229.88", "104.18.42.150", "172.66.44.10"])
+            ]
+            (state_dir / "cf-preferred-state.json").write_text(json.dumps({
+                "target_colo": "NRT",
+                "slots": cached_slots,
+                "by_isp": {k: cached_slots for k in ("default", "ct", "cmcc", "cu")},
+            }), encoding="utf-8")
+
+            with (
+                mock.patch.object(mod, "RUNTIME_CFG_PATH", rt_path),
+                mock.patch.object(mod, "LOCK_PATH", root / "sub.lock"),
+                mock.patch.object(mod, "LIB_DIR", REPO_ROOT),
+                mock.patch.object(mod, "probe_cf_edge_ip") as m_probe,
+                mock.patch.dict(os.environ, {"KUROSHIO_RENDER_CONFIG": str(state_dir / "render-config.json")}),
+            ):
+                rc = mod.main(["--fast"])
+            self.assertEqual(rc, 0)
+            m_probe.assert_not_called()
+            clash_yaml = (sub_dir / "clash.yaml").read_text(encoding="utf-8")
+            self.assertIn("  - DOMAIN-SUFFIX,portal.example.org,DIRECT", clash_yaml)
+            self.assertIn("  - DOMAIN-SUFFIX,docs.example.net,🚀 节点选择", clash_yaml)
+            self.assertIn("  - DOMAIN-SUFFIX,cdn.example.org,📺 视频与大流量分流", clash_yaml)
+            self.assertIn("tun:\n  enable: true", clash_yaml)
+            cf_after = json.loads((state_dir / "cf-preferred-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(cf_after["target_colo"], "LAX")
+
+    def test_anti_cn_guard_sync_settings_updates_lan_warp_and_removes_trigger(self) -> None:
+        from unittest import mock
+
+        mod = self._load_mod("kuroshio_anti_cn_sync_settings", "server/landing/anti-cn-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            sb_path = root / "sing-box.json"
+            rt_path = root / "runtime.json"
+            trig_path = root / "settings-sync.trigger"
+            log_path = root / "anti-cn.log"
+
+            sb_cfg = {
+                "dns": {"servers": [{"tag": "sticky-hosts", "type": "hosts", "predefined": {}}]},
+                "endpoints": [{"tag": "warp-egress", "type": "wireguard", "peers": [{"address": "162.159.192.1"}]}],
+                "route": {
+                    "rules": [
+                        {"action": "sniff"},
+                        {"protocol": "dns", "action": "hijack-dns"},
+                        {"domain_suffix": [".local", ".lan"], "action": "reject"},
+                        {"ip_is_private": True, "action": "reject"},
+                        {"domain_suffix": ["old.example.org", "scholar.google.com"], "network": ["udp"], "port": [443], "action": "reject"},
+                        {"domain_suffix": ["old.example.org", "scholar.google.com"], "outbound": "warp-egress"},
+                    ]
+                },
+            }
+            sb_path.write_text(json.dumps(sb_cfg), encoding="utf-8")
+            rt_path.write_text(json.dumps({
+                "paths": {"state_dir": str(state_dir)},
+                "anti_cn": {"enabled": True, "enable_warp_outbound": True},
+                "routing": {"extra_lan_suffixes": [".local"]},
+            }), encoding="utf-8")
+            (state_dir / "anti-cn-state.json").write_text(json.dumps({
+                "poisoned_sources": [],
+                "warp_health": {"ok": True},
+            }), encoding="utf-8")
+            (state_dir / "user-settings.json").write_text(json.dumps({
+                "routing": {"extra_lan_suffixes": [".corp", ".internal"]},
+                "anti_cn": {
+                    "warp_domains": ["new.example.org"],
+                    "warp_google_scholar": False,
+                    "enable_google_gfe_sticky": False,
+                },
+            }), encoding="utf-8")
+            trig_path.write_text("{}", encoding="utf-8")
+
+            with (
+                mock.patch.object(mod, "RUNTIME_CFG_PATH", rt_path),
+                mock.patch.object(mod, "SINGBOX_CFG_PATH", sb_path),
+                mock.patch.object(mod, "LOCK_PATH", root / "ops.lock"),
+                mock.patch.object(mod, "LOG_PATH", log_path),
+                mock.patch.object(mod, "_atomic_write_singbox", return_value=(True, "ok")) as m_write,
+                mock.patch.object(mod.subprocess, "run") as m_run,
+            ):
+                rc = mod.main(["--sync-settings", "--trigger-file", str(trig_path)])
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(trig_path.exists())
+            m_write.assert_called_once()
+            written_cfg = m_write.call_args[0][0]
+            lan_rule = next(r for r in written_cfg["route"]["rules"] if r.get("action") == "reject" and "domain_suffix" in r and "network" not in r)
+            self.assertEqual(lan_rule["domain_suffix"], [".corp", ".internal"])
+            warp_rule = next(r for r in written_cfg["route"]["rules"] if r.get("outbound") == "warp-egress" and "domain_suffix" in r)
+            self.assertEqual(warp_rule["domain_suffix"], ["new.example.org"])
+            self.assertNotIn("old.example.org", warp_rule["domain_suffix"])
+            self.assertNotIn("scholar.google.com", warp_rule["domain_suffix"])
+            m_run.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ Reads /etc/kuroshio/cluster-runtime.json (100% config-driven, zero hardcoded cre
 - Atomically persists /var/lib/kuroshio/anti-cn-state.json & /var/log/anti-cn-guard.log.
 """
 
+import argparse
 import contextlib
 import copy
 import fcntl
@@ -500,6 +501,37 @@ def _probe_warp_endpoint(base_cfg: Dict[str, Any], candidate_ip: str, bad_region
             pass
 
 
+WARP_RETRY_SLEEP_SEC = 1.5
+STICKY_HEALTHY_MS = 60.0
+STICKY_SEVERE_MS = 100.0
+STICKY_HYSTERESIS_MS = 15.0
+STICKY_RETRY_SLEEP_SEC = 0.5
+
+
+def _select_warp_endpoint(
+    sb_cfg: Dict[str, Any], orig_ep: str, bad_regions: set, use_unbound: bool
+) -> Tuple[bool, str, str, str, str]:
+    """Probe current WARP endpoint with 2-of-2 confirmation before failing over."""
+    w_ok, w_ip, w_loc, w_detail = _probe_warp_endpoint(sb_cfg, orig_ep, bad_regions, use_unbound)
+    if w_ok:
+        return True, w_ip, w_loc, w_detail, orig_ep
+
+    time.sleep(WARP_RETRY_SLEEP_SEC)
+    w_ok, w_ip, w_loc, w_detail = _probe_warp_endpoint(sb_cfg, orig_ep, bad_regions, use_unbound)
+    if w_ok:
+        return True, w_ip, w_loc, w_detail, orig_ep
+
+    last_detail = w_detail
+    for cand in WARP_ENDPOINTS:
+        if cand == orig_ep:
+            continue
+        w_ok, w_ip, w_loc, w_detail = _probe_warp_endpoint(sb_cfg, cand, bad_regions, use_unbound)
+        if w_ok:
+            return True, w_ip, w_loc, w_detail, cand
+        last_detail = w_detail
+    return False, "", "", last_detail, orig_ep
+
+
 def _probe_tls_ms(ip: str, host: str, timeout: float = 1.5) -> Optional[float]:
     ctx = ssl.create_default_context()
     t0 = time.monotonic()
@@ -566,7 +598,12 @@ def _refresh_sticky_hosts(sb_cfg: Dict[str, Any]) -> Tuple[bool, str]:
         cur_val = predef.get(host)
         cur_ip = cur_val[0] if isinstance(cur_val, list) and cur_val else (cur_val if isinstance(cur_val, str) else "")
         cur_ms = _probe_tls_ms(cur_ip, host) if cur_ip else None
-        if not cold_start and cur_ms is not None and cur_ms < 60.0:
+        if not cold_start and cur_ip and (cur_ms is None or cur_ms >= STICKY_HEALTHY_MS):
+            time.sleep(STICKY_RETRY_SLEEP_SEC)
+            retry_ms = _probe_tls_ms(cur_ip, host)
+            valid_ms = [v for v in (cur_ms, retry_ms) if v is not None]
+            cur_ms = min(valid_ms) if valid_ms else None
+        if not cold_start and cur_ms is not None and cur_ms < STICKY_HEALTHY_MS:
             summaries.append(f"{host.split('.')[0]}={cur_ip}({cur_ms:.0f}ms)")
             continue
         cands: List[str] = []
@@ -582,10 +619,20 @@ def _refresh_sticky_hosts(sb_cfg: Dict[str, Any]) -> Tuple[bool, str]:
             ms = _probe_tls_ms(ip, host)
             if ms is not None and ms < best_ms:
                 best_ip, best_ms = ip, ms
-        if best_ip and best_ms < 200.0 and (cold_start or (best_ip != cur_ip and (cur_ms is None or best_ms + 5.0 < cur_ms or cur_ms >= 60.0))):
+        should_switch = cold_start or (
+            best_ip != cur_ip
+            and (
+                cur_ms is None
+                or cur_ms >= STICKY_SEVERE_MS
+                or best_ms + STICKY_HYSTERESIS_MS < cur_ms
+            )
+        )
+        if best_ip and best_ms < 200.0 and should_switch:
             predef[host] = [best_ip]
             changed = True
             summaries.append(f"{host.split('.')[0]}={cur_ip or 'none'}->{best_ip}({best_ms:.0f}ms)")
+        elif cur_ip and cur_ms is not None:
+            summaries.append(f"{host.split('.')[0]}={cur_ip}({cur_ms:.0f}ms)")
 
     if predef:
         rule_changed = _ensure_sticky_route_rule(sb_cfg, list(predef.keys()))
@@ -638,232 +685,419 @@ def notify(rt: Dict[str, Any], title: str, body: str, level: str = "warn") -> No
             pass
 
 
-def main() -> int:
-    rt = load_json(RUNTIME_CFG_PATH, {})
-    anti = rt.get("anti_cn") or {}
-    if not anti.get("enabled", True):
-        return 0
+def _load_effective_anti_and_lan(rt: Dict[str, Any], state_dir: Path) -> Tuple[Dict[str, Any], List[str], bool]:
+    """Merge optional /var/lib/kuroshio/user-settings.json onto runtime anti_cn & routing settings."""
+    anti = copy.deepcopy(rt.get("anti_cn") or {})
+    lan_suffixes = list((rt.get("routing") or {}).get("extra_lan_suffixes") or [])
+    user_settings = load_json(state_dir / "user-settings.json", None)
+    has_explicit_warp_domains = False
+    if isinstance(user_settings, dict):
+        anti_ov = user_settings.get("anti_cn")
+        if isinstance(anti_ov, dict):
+            for key in ("bad_regions", "enable_google_gfe_sticky", "warp_google_scholar"):
+                if key in anti_ov:
+                    anti[key] = copy.deepcopy(anti_ov[key])
+            if "warp_domains" in anti_ov and isinstance(anti_ov["warp_domains"], list):
+                anti["warp_domains"] = [str(d).strip().lower() for d in anti_ov["warp_domains"] if str(d).strip()]
+                has_explicit_warp_domains = True
+        routing_ov = user_settings.get("routing")
+        if isinstance(routing_ov, dict) and isinstance(routing_ov.get("extra_lan_suffixes"), list):
+            lan_suffixes = [str(s).strip().lower() for s in routing_ov["extra_lan_suffixes"] if str(s).strip()]
+    return anti, lan_suffixes, has_explicit_warp_domains
 
-    bad_regions = {str(r).upper() for r in (anti.get("bad_regions") or ["CN", "HK", "MO"])}
-    state_dir = Path((rt.get("paths") or {}).get("state_dir", "/var/lib/kuroshio"))
-    state_path = state_dir / "anti-cn-state.json"
-    prev = load_json(state_path, {})
 
-    cf_chk = probe_cloudflare_trace()
-    ip_chk = probe_ipinfo()
-
-    detected_region = str(cf_chk.get("loc") or "").upper()
-    if len(detected_region) != 2 or not detected_region.isalpha() or detected_region in ("XX", "T1", "OK"):
-        detected_region = str(ip_chk.get("loc") or "").upper()
-    if len(detected_region) != 2 or not detected_region.isalpha() or detected_region in ("XX", "T1", "OK"):
-        detected_region = ""
-    detected_colo = str(cf_chk.get("colo") or "").strip().upper()
-    detected_flag = country_to_flag(detected_region, "🌐") if detected_region else "🌐"
-    if detected_region and detected_colo:
-        detected_badge = f"{detected_region} / {detected_colo}"
-    else:
-        detected_badge = detected_region or detected_colo
-
-    cfg_expected = str((rt.get("landing") or {}).get("region_code") or "AUTO").strip().upper()
-    expected_region = detected_region if cfg_expected in ("", "AUTO") and detected_region else (cfg_expected or "AUTO")
-
-    prev_hits_map = dict(prev.get("platform_hits") or {})
-    prev_poisoned_set = set(prev.get("poisoned_sources") or [])
-    if not prev_poisoned_set and isinstance(prev.get("platforms"), list):
-        prev_poisoned_set = {p["id"] for p in prev["platforms"] if isinstance(p, dict) and p.get("poisoned")}
-
-    platforms: List[Dict[str, Any]] = []
-    checks: Dict[str, Any] = {"cloudflare": cf_chk, "ipinfo": ip_chk}
-    new_hits_map: Dict[str, int] = {}
-    poisoned_sources: List[str] = []
-
-    for pid, label in PLATFORM_META:
-        code, detail = run_probe_with_retry(PROBES[pid])
-        is_bad = bool(code and code in bad_regions)
-        is_clean = bool(code and code not in bad_regions)
-        was_poisoned = pid in prev_poisoned_set
-        prev_h = int(prev_hits_map.get(pid, 0))
-        if is_bad:
-            hits = prev_h + 1 if prev_h >= 0 else 1
-            poisoned = was_poisoned or hits >= 2
-        elif is_clean:
-            hits = prev_h - 1 if prev_h <= 0 else -1
-            poisoned = False if (not was_poisoned or hits <= -2) else True
+def _sync_extra_lan_rule(sb_cfg: Dict[str, Any], lan_suffixes: List[str]) -> bool:
+    """Update or remove the first LAN suffix reject rule in sing-box route.rules."""
+    route = sb_cfg.setdefault("route", {})
+    rules = list(route.get("rules") or [])
+    orig = copy.deepcopy(rules)
+    target_idx = None
+    for idx, r in enumerate(rules):
+        if (
+            isinstance(r, dict)
+            and r.get("action") == "reject"
+            and isinstance(r.get("domain_suffix"), list)
+            and "network" not in r
+            and "port" not in r
+            and "auth_user" not in r
+        ):
+            target_idx = idx
+            break
+    if lan_suffixes:
+        new_rule = {"domain_suffix": list(dict.fromkeys(lan_suffixes)), "action": "reject"}
+        if target_idx is not None:
+            rules[target_idx] = new_rule
         else:
-            hits = prev_h
-            poisoned = was_poisoned
-        new_hits_map[pid] = hits
-        if poisoned:
-            poisoned_sources.append(pid)
-        disp_region = code if code else "UNKNOWN"
-        checks[pid] = {"ok": code is not None, "loc": disp_region, "detail": detail, "poisoned": poisoned}
-        platforms.append({
-            "id": pid,
-            "name": label,
-            "region": disp_region,
-            "route": "DIRECT",
-            "poisoned": poisoned,
-            "detail": detail,
-        })
+            insert_idx = 0
+            for idx, r in enumerate(rules):
+                if isinstance(r, dict) and (r.get("action") == "sniff" or r.get("protocol") == "dns"):
+                    insert_idx = idx + 1
+            rules.insert(insert_idx, new_rule)
+    elif target_idx is not None:
+        del rules[target_idx]
+    if rules != orig:
+        route["rules"] = rules
+        return True
+    return False
 
-    if "cloudflare_ai" in checks:
-        checks["openai"] = checks["cloudflare_ai"]
 
-    warp_enabled = bool(anti.get("enable_warp_outbound", False))
-    warp_health: Dict[str, Any] = {
-        "enabled": warp_enabled,
-        "ok": False,
-        "ip": "",
-        "loc": "",
-        "endpoint": "",
-        "detail": "disabled",
-        "fail_open": False,
-    }
-    static_warp_domains = [str(d).strip() for d in (anti.get("warp_domains") or []) if str(d).strip()]
-    managed_domains_count = len(static_warp_domains)
-    use_unbound = bool((rt.get("landing") or {}).get("enable_unbound_dot", True))
+def _sync_settings_only(rt: Dict[str, Any], state_dir: Path) -> int:
+    """Lightweight sync of user-settings.json (extra_lan_suffixes, warp_domains, scholar, sticky) into sing-box."""
+    anti, lan_suffixes, has_explicit_warp_domains = _load_effective_anti_and_lan(rt, state_dir)
+    if not SINGBOX_CFG_PATH.is_file():
+        return 0
+    prev = load_json(state_dir / "anti-cn-state.json", {})
+    poisoned_sources = list(prev.get("poisoned_sources") or [])
+    prev_warp_ok = bool((prev.get("warp_health") or {}).get("ok", False))
+    static_warp_domains = [str(d).strip().lower() for d in (anti.get("warp_domains") or []) if str(d).strip()]
+    include_scholar = bool(anti.get("warp_google_scholar", True))
+    scholar_doms = list(ALWAYS_WARP_DOMAINS) if include_scholar else []
 
-    if SINGBOX_CFG_PATH.is_file():
-        try:
-            with file_lock(LOCK_PATH, timeout=45.0):
-                sb_cfg = load_json(SINGBOX_CFG_PATH, {})
-                warp_ep = _find_warp_endpoint(sb_cfg)
-                if warp_ep:
-                    warp_enabled = True
-                    warp_health["enabled"] = True
-                    orig_ep = str(warp_ep["peers"][0].get("address") or WARP_ENDPOINTS[0])
-                    candidates = [orig_ep] + [ep for ep in WARP_ENDPOINTS if ep != orig_ep]
-                    w_ok, w_ip, w_loc, w_detail, chosen_ep = False, "", "", "", orig_ep
-                    for cand in candidates:
-                        w_ok, w_ip, w_loc, w_detail = _probe_warp_endpoint(sb_cfg, cand, bad_regions, use_unbound)
-                        if w_ok:
-                            chosen_ep = cand
-                            break
-                    ep_changed = w_ok and chosen_ep != orig_ep
-                    if ep_changed:
-                        warp_ep["peers"][0]["address"] = chosen_ep
-                    fail_open = (not w_ok) and bool(poisoned_sources)
-                    warp_health.update({
-                        "ok": w_ok,
-                        "ip": w_ip,
-                        "loc": w_loc,
-                        "endpoint": chosen_ep,
-                        "detail": w_detail,
-                        "fail_open": fail_open,
-                    })
+    try:
+        with file_lock(LOCK_PATH, timeout=45.0):
+            sb_cfg = load_json(SINGBOX_CFG_PATH, {})
+            if not sb_cfg:
+                return 0
+            reload_reasons: List[str] = []
+            if _sync_extra_lan_rule(sb_cfg, lan_suffixes):
+                reload_reasons.append("lan_suffixes")
 
-                    all_platform_domains = set()
-                    for doms in PLATFORM_DOMAINS.values():
-                        all_platform_domains.update(doms)
-
-                    rules = (sb_cfg.get("route") or {}).get("rules") or []
-                    orig_rules = copy.deepcopy(rules)
-                    # Preserve any static/custom domains already assigned to warp-egress outside PLATFORM_DOMAINS
-                    preserved_custom: List[str] = []
+            warp_ep = _find_warp_endpoint(sb_cfg)
+            if warp_ep:
+                all_platform_domains = set()
+                for doms in PLATFORM_DOMAINS.values():
+                    all_platform_domains.update(doms)
+                rules = (sb_cfg.get("route") or {}).get("rules") or []
+                orig_rules = copy.deepcopy(rules)
+                preserved_custom: List[str] = []
+                if not has_explicit_warp_domains:
                     for r in rules:
                         if r.get("outbound") == "warp-egress" and isinstance(r.get("domain_suffix"), list):
                             for d in r["domain_suffix"]:
-                                ds = str(d).strip()
+                                ds = str(d).strip().lower()
                                 if ds and ds not in all_platform_domains:
                                     preserved_custom.append(ds)
-
-                    dynamic_domains: List[str] = []
-                    if w_ok:
-                        for pid in poisoned_sources:
-                            dynamic_domains.extend(PLATFORM_DOMAINS.get(pid, []))
-                    effective_static = sorted(set(ALWAYS_WARP_DOMAINS + static_warp_domains + preserved_custom))
-                    desired_domains = sorted(set(effective_static + dynamic_domains))
-                    managed_domains_count = len(desired_domains)
-
-                    # Mark routed platform badges (WARP vs DIRECT)
-                    static_set = set(static_warp_domains)
-                    for p in platforms:
-                        if w_ok and (p["poisoned"] or bool(set(PLATFORM_DOMAINS.get(p["id"], [])) & static_set)):
-                            p["route"] = "WARP"
-                        else:
-                            p["route"] = "DIRECT"
-
-                    all_managed = set(effective_static) | all_platform_domains
-                    base_rules = []
-                    for r in rules:
-                        if r.get("auth_user") == ["kuroshio-warp"]:
-                            continue
-                        if r.get("outbound") == "warp-egress" and isinstance(r.get("domain_suffix"), list):
-                            continue
-                        if (
-                            r.get("action") == "reject"
-                            and r.get("network") == ["udp"]
-                            and r.get("port") == [443]
-                            and isinstance(r.get("domain_suffix"), list)
-                            and r["domain_suffix"]
-                            and set(r["domain_suffix"]).issubset(all_managed)
-                        ):
-                            continue
-                        base_rules.append(r)
-
-                    new_rules = list(base_rules) + [
-                        {"auth_user": ["kuroshio-warp"], "network": ["udp"], "port": [443], "action": "reject"},
-                        {"auth_user": ["kuroshio-warp"], "outbound": "warp-egress"},
-                    ]
-                    if desired_domains:
-                        new_rules.extend([
-                            {"domain_suffix": desired_domains, "network": ["udp"], "port": [443], "action": "reject"},
-                            {"domain_suffix": desired_domains, "outbound": "warp-egress"},
-                        ])
-
+                dynamic_domains: List[str] = []
+                if prev_warp_ok:
+                    for pid in poisoned_sources:
+                        dynamic_domains.extend(PLATFORM_DOMAINS.get(pid, []))
+                effective_static = sorted(set(scholar_doms + static_warp_domains + preserved_custom))
+                desired_domains = sorted(set(effective_static + dynamic_domains))
+                all_managed = set(effective_static) | all_platform_domains | set(ALWAYS_WARP_DOMAINS)
+                base_rules = []
+                for r in rules:
+                    if r.get("auth_user") == ["kuroshio-warp"]:
+                        continue
+                    if r.get("outbound") == "warp-egress" and isinstance(r.get("domain_suffix"), list):
+                        continue
+                    if (
+                        r.get("action") == "reject"
+                        and r.get("network") == ["udp"]
+                        and r.get("port") == [443]
+                        and isinstance(r.get("domain_suffix"), list)
+                        and r["domain_suffix"]
+                        and set(r["domain_suffix"]).issubset(all_managed)
+                    ):
+                        continue
+                    base_rules.append(r)
+                new_rules = list(base_rules) + [
+                    {"auth_user": ["kuroshio-warp"], "network": ["udp"], "port": [443], "action": "reject"},
+                    {"auth_user": ["kuroshio-warp"], "outbound": "warp-egress"},
+                ]
+                if desired_domains:
+                    new_rules.extend([
+                        {"domain_suffix": desired_domains, "network": ["udp"], "port": [443], "action": "reject"},
+                        {"domain_suffix": desired_domains, "outbound": "warp-egress"},
+                    ])
+                if new_rules != orig_rules:
                     sb_cfg.setdefault("route", {})["rules"] = new_rules
-                    sticky_changed, sticky_info = _refresh_sticky_hosts(sb_cfg) if anti.get("enable_google_gfe_sticky", True) else (False, "off")
-                    if sb_cfg["route"]["rules"] != orig_rules or ep_changed or sticky_changed:
-                        ok_w, err_w = _atomic_write_singbox(sb_cfg)
-                        if ok_w:
-                            subprocess.run(["/usr/bin/systemctl", "reload", "sing-box"], capture_output=True, timeout=20, check=False)
-                            log(f"RELOADED sing-box poisoned={poisoned_sources} warp_ok={w_ok} ep={chosen_ep} domains={managed_domains_count} sticky={sticky_info}")
-                        else:
-                            log(f"ERROR sing-box write failed: {err_w}")
+                    reload_reasons.append("warp_rules")
+
+            if anti.get("enable_google_gfe_sticky", True):
+                sticky_changed, _ = _refresh_sticky_hosts(sb_cfg)
+                if sticky_changed:
+                    reload_reasons.append("sticky")
+            else:
+                rules = list((sb_cfg.get("route") or {}).get("rules") or [])
+                filtered = [
+                    r for r in rules
+                    if not (isinstance(r, dict) and r.get("action") == "resolve" and r.get("server") == "sticky-hosts")
+                ]
+                if filtered != rules:
+                    sb_cfg.setdefault("route", {})["rules"] = filtered
+                    reload_reasons.append("sticky_off")
+
+            if reload_reasons:
+                ok_w, err_w = _atomic_write_singbox(sb_cfg)
+                if ok_w:
+                    subprocess.run(["/usr/bin/systemctl", "reload", "sing-box"], capture_output=True, timeout=20, check=False)
+                    log(f"RELOADED sing-box reasons={','.join(reload_reasons)} (sync-settings)")
                 else:
-                    sticky_changed, sticky_info = _refresh_sticky_hosts(sb_cfg) if anti.get("enable_google_gfe_sticky", True) else (False, "off")
-                    if sticky_changed:
-                        ok_w, _ = _atomic_write_singbox(sb_cfg)
-                        if ok_w:
-                            subprocess.run(["/usr/bin/systemctl", "reload", "sing-box"], capture_output=True, timeout=20, check=False)
-        except Exception as exc:
-            log(f"WARN warp/sing-box guard step skipped: {exc}")
+                    log(f"ERROR sing-box write failed (sync-settings): {err_w}")
+                    return 1
+            else:
+                log("OK sync-settings unchanged")
+            trim_log(300)
+            return 0
+    except Exception as exc:
+        log(f"ERROR sync-settings failed: {exc}")
+        return 1
 
-    poisoned_confirmed = bool(poisoned_sources)
-    if poisoned_confirmed and set(poisoned_sources) != prev_poisoned_set:
-        notify(
-            rt,
-            "Anti-CN 生态疑似送中告警",
-            f"命中异常地区 (`{', '.join(poisoned_sources)}`)，WARP 状态: `{warp_health['ok']}` (`{warp_health['loc'] or '-'}`)。",
-            level="warn" if warp_health["ok"] else "crit",
-        )
-    elif not poisoned_confirmed and prev_poisoned_set:
-        notify(rt, "Anti-CN 生态已恢复原生", "5 大生态探针均已脱离异常归属区。", level="info")
 
-    now = int(time.time())
-    out = {
-        "ts": now,
-        "updated_at": now_cst_str(now),
-        "expected_region": expected_region,
-        "detected_region": detected_region,
-        "detected_colo": detected_colo,
-        "detected_flag": detected_flag,
-        "detected_badge": detected_badge,
-        "bad_regions": sorted(bad_regions),
-        "poisoned": poisoned_confirmed,
-        "poisoned_sources": poisoned_sources,
-        "platform_hits": new_hits_map,
-        "platforms": platforms,
-        "checks": checks,
-        "warp_enabled": warp_enabled,
-        "warp_health": warp_health,
-        "managed_domains_count": managed_domains_count,
-    }
-    atomic_write_json(state_path, out, mode=0o644)
-    summary = " ".join(f"{p['id']}={p['region']}({p['route']})" for p in platforms)
-    log(f"OK region={detected_badge or '?'} warp={warp_health['ok']}({warp_health['loc'] or '-'}) {summary}")
-    trim_log(300)
-    return 0
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Kuroshio Anti-CN Guard & sing-box Settings Sync")
+    parser.add_argument("--sync-settings", action="store_true", help="Only sync user-settings.json rules into sing-box")
+    parser.add_argument("--trigger-file", default="", help="Trigger file path to remove unconditionally on exit")
+    args = parser.parse_args(argv)
+    trigger_path = Path(args.trigger_file) if args.trigger_file else None
+
+    try:
+        rt = load_json(RUNTIME_CFG_PATH, {})
+        state_dir = Path((rt.get("paths") or {}).get("state_dir", "/var/lib/kuroshio"))
+        if args.sync_settings:
+            return _sync_settings_only(rt, state_dir)
+
+        anti, lan_suffixes, has_explicit_warp_domains = _load_effective_anti_and_lan(rt, state_dir)
+        if not anti.get("enabled", True):
+            return 0
+
+        bad_regions = {str(r).upper() for r in (anti.get("bad_regions") or ["CN", "HK", "MO"])}
+        state_path = state_dir / "anti-cn-state.json"
+        prev = load_json(state_path, {})
+
+        cf_chk = probe_cloudflare_trace()
+        ip_chk = probe_ipinfo()
+
+        detected_region = str(cf_chk.get("loc") or "").upper()
+        if len(detected_region) != 2 or not detected_region.isalpha() or detected_region in ("XX", "T1", "OK"):
+            detected_region = str(ip_chk.get("loc") or "").upper()
+        if len(detected_region) != 2 or not detected_region.isalpha() or detected_region in ("XX", "T1", "OK"):
+            detected_region = ""
+        detected_colo = str(cf_chk.get("colo") or "").strip().upper()
+        detected_flag = country_to_flag(detected_region, "🌐") if detected_region else "🌐"
+        if detected_region and detected_colo:
+            detected_badge = f"{detected_region} / {detected_colo}"
+        else:
+            detected_badge = detected_region or detected_colo
+
+        cfg_expected = str((rt.get("landing") or {}).get("region_code") or "AUTO").strip().upper()
+        expected_region = detected_region if cfg_expected in ("", "AUTO") and detected_region else (cfg_expected or "AUTO")
+
+        prev_hits_map = dict(prev.get("platform_hits") or {})
+        prev_poisoned_set = set(prev.get("poisoned_sources") or [])
+        if not prev_poisoned_set and isinstance(prev.get("platforms"), list):
+            prev_poisoned_set = {p["id"] for p in prev["platforms"] if isinstance(p, dict) and p.get("poisoned")}
+
+        platforms: List[Dict[str, Any]] = []
+        checks: Dict[str, Any] = {"cloudflare": cf_chk, "ipinfo": ip_chk}
+        new_hits_map: Dict[str, int] = {}
+        poisoned_sources: List[str] = []
+
+        for pid, label in PLATFORM_META:
+            code, detail = run_probe_with_retry(PROBES[pid])
+            is_bad = bool(code and code in bad_regions)
+            is_clean = bool(code and code not in bad_regions)
+            was_poisoned = pid in prev_poisoned_set
+            prev_h = int(prev_hits_map.get(pid, 0))
+            if is_bad:
+                hits = prev_h + 1 if prev_h >= 0 else 1
+                poisoned = was_poisoned or hits >= 2
+            elif is_clean:
+                hits = prev_h - 1 if prev_h <= 0 else -1
+                poisoned = False if (not was_poisoned or hits <= -2) else True
+            else:
+                hits = prev_h
+                poisoned = was_poisoned
+            new_hits_map[pid] = hits
+            if poisoned:
+                poisoned_sources.append(pid)
+            disp_region = code if code else "UNKNOWN"
+            checks[pid] = {"ok": code is not None, "loc": disp_region, "detail": detail, "poisoned": poisoned}
+            platforms.append({
+                "id": pid,
+                "name": label,
+                "region": disp_region,
+                "route": "DIRECT",
+                "poisoned": poisoned,
+                "detail": detail,
+            })
+
+        if "cloudflare_ai" in checks:
+            checks["openai"] = checks["cloudflare_ai"]
+
+        warp_enabled = bool(anti.get("enable_warp_outbound", False))
+        warp_health: Dict[str, Any] = {
+            "enabled": warp_enabled,
+            "ok": False,
+            "ip": "",
+            "loc": "",
+            "endpoint": "",
+            "detail": "disabled",
+            "fail_open": False,
+        }
+        static_warp_domains = [str(d).strip().lower() for d in (anti.get("warp_domains") or []) if str(d).strip()]
+        scholar_doms = list(ALWAYS_WARP_DOMAINS) if bool(anti.get("warp_google_scholar", True)) else []
+        managed_domains_count = len(static_warp_domains)
+        use_unbound = bool((rt.get("landing") or {}).get("enable_unbound_dot", True))
+
+        if SINGBOX_CFG_PATH.is_file():
+            try:
+                with file_lock(LOCK_PATH, timeout=45.0):
+                    sb_cfg = load_json(SINGBOX_CFG_PATH, {})
+                    lan_changed = _sync_extra_lan_rule(sb_cfg, lan_suffixes)
+                    warp_ep = _find_warp_endpoint(sb_cfg)
+                    if warp_ep:
+                        warp_enabled = True
+                        warp_health["enabled"] = True
+                        orig_ep = str(warp_ep["peers"][0].get("address") or WARP_ENDPOINTS[0])
+                        w_ok, w_ip, w_loc, w_detail, chosen_ep = _select_warp_endpoint(
+                            sb_cfg, orig_ep, bad_regions, use_unbound
+                        )
+                        ep_changed = w_ok and chosen_ep != orig_ep
+                        if ep_changed:
+                            warp_ep["peers"][0]["address"] = chosen_ep
+                        fail_open = (not w_ok) and bool(poisoned_sources)
+                        warp_health.update({
+                            "ok": w_ok,
+                            "ip": w_ip,
+                            "loc": w_loc,
+                            "endpoint": chosen_ep,
+                            "detail": w_detail,
+                            "fail_open": fail_open,
+                        })
+
+                        all_platform_domains = set()
+                        for doms in PLATFORM_DOMAINS.values():
+                            all_platform_domains.update(doms)
+
+                        rules = (sb_cfg.get("route") or {}).get("rules") or []
+                        orig_rules = copy.deepcopy(rules)
+                        preserved_custom: List[str] = []
+                        if not has_explicit_warp_domains:
+                            for r in rules:
+                                if r.get("outbound") == "warp-egress" and isinstance(r.get("domain_suffix"), list):
+                                    for d in r["domain_suffix"]:
+                                        ds = str(d).strip().lower()
+                                        if ds and ds not in all_platform_domains:
+                                            preserved_custom.append(ds)
+
+                        dynamic_domains: List[str] = []
+                        if w_ok:
+                            for pid in poisoned_sources:
+                                dynamic_domains.extend(PLATFORM_DOMAINS.get(pid, []))
+                        effective_static = sorted(set(scholar_doms + static_warp_domains + preserved_custom))
+                        desired_domains = sorted(set(effective_static + dynamic_domains))
+                        managed_domains_count = len(desired_domains)
+
+                        static_set = set(static_warp_domains)
+                        for p in platforms:
+                            if w_ok and (p["poisoned"] or bool(set(PLATFORM_DOMAINS.get(p["id"], [])) & static_set)):
+                                p["route"] = "WARP"
+                            else:
+                                p["route"] = "DIRECT"
+
+                        all_managed = set(effective_static) | all_platform_domains | set(ALWAYS_WARP_DOMAINS)
+                        base_rules = []
+                        for r in rules:
+                            if r.get("auth_user") == ["kuroshio-warp"]:
+                                continue
+                            if r.get("outbound") == "warp-egress" and isinstance(r.get("domain_suffix"), list):
+                                continue
+                            if (
+                                r.get("action") == "reject"
+                                and r.get("network") == ["udp"]
+                                and r.get("port") == [443]
+                                and isinstance(r.get("domain_suffix"), list)
+                                and r["domain_suffix"]
+                                and set(r["domain_suffix"]).issubset(all_managed)
+                            ):
+                                continue
+                            base_rules.append(r)
+
+                        new_rules = list(base_rules) + [
+                            {"auth_user": ["kuroshio-warp"], "network": ["udp"], "port": [443], "action": "reject"},
+                            {"auth_user": ["kuroshio-warp"], "outbound": "warp-egress"},
+                        ]
+                        if desired_domains:
+                            new_rules.extend([
+                                {"domain_suffix": desired_domains, "network": ["udp"], "port": [443], "action": "reject"},
+                                {"domain_suffix": desired_domains, "outbound": "warp-egress"},
+                            ])
+
+                        sb_cfg.setdefault("route", {})["rules"] = new_rules
+                        sticky_changed, sticky_info = _refresh_sticky_hosts(sb_cfg) if anti.get("enable_google_gfe_sticky", True) else (False, "off")
+                        reload_reasons: List[str] = []
+                        if lan_changed:
+                            reload_reasons.append("lan_suffixes")
+                        if sb_cfg["route"]["rules"] != orig_rules:
+                            reload_reasons.append("rules")
+                        if ep_changed:
+                            reload_reasons.append("warp_ep")
+                        if sticky_changed:
+                            reload_reasons.append("sticky")
+                        if reload_reasons:
+                            ok_w, err_w = _atomic_write_singbox(sb_cfg)
+                            if ok_w:
+                                subprocess.run(["/usr/bin/systemctl", "reload", "sing-box"], capture_output=True, timeout=20, check=False)
+                                log(f"RELOADED sing-box reasons={','.join(reload_reasons)} poisoned={poisoned_sources} warp_ok={w_ok} ep={chosen_ep} domains={managed_domains_count} sticky={sticky_info}")
+                            else:
+                                log(f"ERROR sing-box write failed: {err_w}")
+                    else:
+                        sticky_changed, sticky_info = _refresh_sticky_hosts(sb_cfg) if anti.get("enable_google_gfe_sticky", True) else (False, "off")
+                        reload_reasons_no_warp: List[str] = []
+                        if lan_changed:
+                            reload_reasons_no_warp.append("lan_suffixes")
+                        if sticky_changed:
+                            reload_reasons_no_warp.append("sticky")
+                        if reload_reasons_no_warp:
+                            ok_w, _ = _atomic_write_singbox(sb_cfg)
+                            if ok_w:
+                                subprocess.run(["/usr/bin/systemctl", "reload", "sing-box"], capture_output=True, timeout=20, check=False)
+                                log(f"RELOADED sing-box reasons={','.join(reload_reasons_no_warp)} sticky={sticky_info}")
+            except Exception as exc:
+                log(f"WARN warp/sing-box guard step skipped: {exc}")
+
+        poisoned_confirmed = bool(poisoned_sources)
+        if poisoned_confirmed and set(poisoned_sources) != prev_poisoned_set:
+            notify(
+                rt,
+                "Anti-CN 生态疑似送中告警",
+                f"命中异常地区 (`{', '.join(poisoned_sources)}`)，WARP 状态: `{warp_health['ok']}` (`{warp_health['loc'] or '-'}`)。",
+                level="warn" if warp_health["ok"] else "crit",
+            )
+        elif not poisoned_confirmed and prev_poisoned_set:
+            notify(rt, "Anti-CN 生态已恢复原生", "5 大生态探针均已脱离异常归属区。", level="info")
+
+        now = int(time.time())
+        out = {
+            "ts": now,
+            "updated_at": now_cst_str(now),
+            "expected_region": expected_region,
+            "detected_region": detected_region,
+            "detected_colo": detected_colo,
+            "detected_flag": detected_flag,
+            "detected_badge": detected_badge,
+            "bad_regions": sorted(bad_regions),
+            "poisoned": poisoned_confirmed,
+            "poisoned_sources": poisoned_sources,
+            "platform_hits": new_hits_map,
+            "platforms": platforms,
+            "checks": checks,
+            "warp_enabled": warp_enabled,
+            "warp_health": warp_health,
+            "managed_domains_count": managed_domains_count,
+        }
+        atomic_write_json(state_path, out, mode=0o644)
+        summary = " ".join(f"{p['id']}={p['region']}({p['route']})" for p in platforms)
+        log(f"OK region={detected_badge or '?'} warp={warp_health['ok']}({warp_health['loc'] or '-'}) {summary}")
+        trim_log(300)
+        return 0
+    finally:
+        if trigger_path is not None and trigger_path.exists():
+            try:
+                trigger_path.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

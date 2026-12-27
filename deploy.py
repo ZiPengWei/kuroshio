@@ -417,6 +417,8 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "etc/systemd/system/kuroshio-console.service",
         "etc/systemd/system/kuroshio-self-update.service",
         "etc/systemd/system/kuroshio-self-update.path",
+        "etc/systemd/system/kuroshio-settings-sync.service",
+        "etc/systemd/system/kuroshio-settings-sync.path",
         "etc/systemd/system/vps-alert@.service",
         "etc/systemd/system/ssh.service.d/oom.conf",
         "etc/systemd/system/sing-box.service.d/oom.conf",
@@ -453,6 +455,11 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
     for script in sorted((REPO_ROOT / "server/landing").iterdir()):
         if script.is_file():
             bundle_files.append((script, f"/usr/local/bin/{script.name}"))
+
+    # kuroshio_lib for live Clash template rerendering from user-settings.json
+    for lib_file in sorted((REPO_ROOT / "kuroshio_lib").glob("*.py")):
+        if lib_file.is_file():
+            bundle_files.append((lib_file, f"/usr/local/lib/kuroshio/kuroshio_lib/{lib_file.name}"))
 
     # Console frontend
     bundle_files.append((REPO_ROOT / "console-rs/index.html", "/usr/local/share/kuroshio-console/index.html"))
@@ -505,6 +512,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             "(systemctl is-active --quiet fail2ban && systemctl restart fail2ban || true) && "
             "systemctl enable --now update-cf-sub.timer && "
             "(test -f /etc/systemd/system/kuroshio-self-update.path && systemctl enable --now kuroshio-self-update.path || true) && "
+            "(test -f /etc/systemd/system/kuroshio-settings-sync.path && systemctl enable --now kuroshio-settings-sync.path || true) && "
             "(test -f /etc/systemd/system/relay-watchdog.timer && systemctl enable --now relay-watchdog.timer || true) && "
             "(test -f /etc/systemd/system/anti-cn-guard.timer && systemctl enable --now anti-cn-guard.timer || true) && "
             "(test -f /etc/systemd/system/ai-egress-warmer.timer && systemctl enable --now ai-egress-warmer.timer || true) && "

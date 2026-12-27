@@ -273,14 +273,16 @@ pub fn save_notify_config(cfg: &ConsoleRuntimeConfig, req: &NotifyUpdateReq) -> 
 }
 
 pub fn trigger_test_notify(cfg: &ConsoleRuntimeConfig) -> Result<String, String> {
+    let (settings, _) = crate::settings::load_effective_settings(cfg);
+    let brand = settings.project.brand_name;
     let out = Command::new("python3")
         .args([
             &cfg.notify_script,
             "--force-test",
             "--level",
             "info",
-            &format!("{} 通知链路测试", cfg.brand_name),
-            &format!("测试成功！来自 {} 管制台 ({})", cfg.brand_name, cfg.landing_host),
+            &format!("{} 通知链路测试", brand),
+            &format!("测试成功！来自 {} 管制台 ({})", brand, cfg.landing_host),
         ])
         .output()
         .map_err(|e| format!("无法调用通知脚本: {}", e))?;

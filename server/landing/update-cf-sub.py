@@ -8,6 +8,7 @@ Publishes 8 atomic files under paths.sub_dir:
   nodes.txt,  nodes-ct.txt,  nodes-cmcc.txt,  nodes-cu.txt
 """
 
+import argparse
 import base64
 import concurrent.futures
 import fcntl
@@ -24,7 +25,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 RUNTIME_CFG_PATH = Path(os.environ.get("KUROSHIO_RUNTIME_CONFIG", "/etc/kuroshio/cluster-runtime.json"))
-LOCK_PATH = Path("/run/lock/kuroshio-update-cf-sub.lock")
+LOCK_PATH = Path(os.environ.get("KUROSHIO_LOCK_PATH", "/run/lock/kuroshio-update-cf-sub.lock"))
+LIB_DIR = Path(os.environ.get("KUROSHIO_LIB_DIR", "/usr/local/lib/kuroshio"))
 TELEMETRY_TTL_SEC = 86400
 
 
@@ -353,7 +355,38 @@ def build_base64_nodes(
     return base64.b64encode(("\n".join(links) + "\n").encode("utf-8")).decode("ascii") + "\n"
 
 
-def main() -> int:
+def _render_effective_template(state_dir: Path, user_settings: Dict[str, Any]) -> Optional[str]:
+    render_cfg_raw = os.environ.get("KUROSHIO_RENDER_CONFIG", "").strip()
+    render_cfg_path = Path(render_cfg_raw) if render_cfg_raw else (state_dir / "render-config.json")
+    if not render_cfg_path.is_file():
+        return None
+    if LIB_DIR.is_dir() and str(LIB_DIR) not in sys.path:
+        sys.path.insert(0, str(LIB_DIR))
+    try:
+        from kuroshio_lib.renderer import render_clash_template
+        from kuroshio_lib.schema import apply_user_settings_overlay
+
+        base_cfg = load_json(render_cfg_path, {})
+        if not isinstance(base_cfg, dict) or not base_cfg:
+            return None
+        merged = apply_user_settings_overlay(base_cfg, user_settings)
+        rendered = render_clash_template(merged)
+        if rendered.strip() and "proxies:" in rendered and "proxy-groups:" in rendered:
+            try:
+                atomic_write_text(state_dir / "clash-template.effective.yaml", rendered, mode=0o644)
+            except OSError:
+                pass
+            return rendered
+    except Exception as exc:
+        print(f"WARN: failed to render effective clash template from user-settings: {exc}", file=sys.stderr)
+    return None
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Kuroshio 3-ISP Cloudflare Preferred IP & Subscription Updater")
+    parser.add_argument("--fast", action="store_true", help="Reuse cached CF preferred IPs when available")
+    args = parser.parse_args(argv)
+
     rt = load_json(RUNTIME_CFG_PATH, {})
     if not rt:
         print(f"ERROR: missing {RUNTIME_CFG_PATH}", file=sys.stderr)
@@ -370,15 +403,30 @@ def main() -> int:
     state_dir = Path(paths["state_dir"])
     sub_dir = Path(paths["sub_dir"])
     tmpl_path = Path(paths["clash_template"])
-    if not tmpl_path.is_file():
-        print(f"ERROR: missing clash template {tmpl_path}", file=sys.stderr)
-        return 1
-    template_yaml = tmpl_path.read_text(encoding="utf-8")
+
+    user_settings = load_json(state_dir / "user-settings.json", None)
+    if isinstance(user_settings, dict):
+        cf_ov = user_settings.get("cloudflare")
+        if isinstance(cf_ov, dict):
+            cf_rt = rt.setdefault("cloudflare", {})
+            for key in ("target_colo", "preferred_seeds_ct", "preferred_seeds_cmcc", "preferred_seeds_cu"):
+                if key in cf_ov and cf_ov[key] not in (None, "", []):
+                    cf_rt[key] = cf_ov[key]
+
+    template_yaml: Optional[str] = None
+    if isinstance(user_settings, dict):
+        template_yaml = _render_effective_template(state_dir, user_settings)
+    if template_yaml is None:
+        if not tmpl_path.is_file():
+            print(f"ERROR: missing clash template {tmpl_path}", file=sys.stderr)
+            return 1
+        template_yaml = tmpl_path.read_text(encoding="utf-8")
 
     cf = rt["cloudflare"]
     dom = rt["domains"]
     sec = rt["secrets"]
     telemetry = load_json(state_dir / "cf-client-telemetry.json", {})
+    prev_cf_state = load_json(state_dir / "cf-preferred-state.json", {})
     now = int(time.time())
 
     isp_seeds = {
@@ -388,30 +436,96 @@ def main() -> int:
     }
     isp_seeds["default"] = list(dict.fromkeys(isp_seeds["ct"] + isp_seeds["cu"] + isp_seeds["cmcc"]))
 
-    # Probe union of candidate IPs once
-    all_candidates = set(isp_seeds["default"])
-    for isp_key, bucket in (telemetry.get("by_isp") or {}).items():
-        if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
-            for rec in bucket.get("samples") or []:
-                if isinstance(rec, dict) and rec.get("ip"):
-                    try:
-                        rtt_chk = float(rec.get("rtt_ms", 0))
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 < rtt_chk <= MAX_VALID_CLIENT_RTT_MS:
-                        all_candidates.add(str(rec["ip"]))
-
-    probe_cache: Dict[str, Tuple[bool, float]] = {}
-    cand_list = sorted(all_candidates)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        for ip, res in zip(
-            cand_list,
-            ex.map(lambda item: probe_cf_edge_ip(item, dom["edge_fqdn"], sec["ws_path"]), cand_list),
-        ):
-            probe_cache[ip] = res
-
     active_relay, relay_mode = resolve_active_relay(rt, state_dir)
-    flag_l, r_flag, resolved_colo = _resolve_runtime_geo(state_dir, rt, active_relay)
+    cached_by_isp = prev_cf_state.get("by_isp") if isinstance(prev_cf_state, dict) else None
+    can_fast = (
+        bool(args.fast)
+        and isinstance(cached_by_isp, dict)
+        and all(
+            isinstance(cached_by_isp.get(k), list)
+            and len(cached_by_isp[k]) >= 4
+            and all(isinstance(s, dict) and s.get("ip") for s in cached_by_isp[k][:4])
+            for k in ("default", "ct", "cmcc", "cu")
+        )
+    )
+
+    if can_fast:
+        cfg_colo = str(cf.get("target_colo") or "AUTO").strip().upper()
+        anti_st = load_json(state_dir / "anti-cn-state.json", {})
+        rstate = load_json(state_dir / "relay-state.json", {})
+        det_reg = str(anti_st.get("detected_region") or "").strip().upper()
+        det_colo = str(anti_st.get("detected_colo") or "").strip().upper()
+        det_flag = str(anti_st.get("detected_flag") or "").strip()
+        cfg_l_flag = str((rt.get("landing") or {}).get("flag_emoji") or "auto").strip()
+        if cfg_l_flag in ("", "auto", "AUTO", "🌐"):
+            flag_l = det_flag if det_flag and det_flag != "🌐" else _country_to_flag(det_reg or (rt.get("landing") or {}).get("region_code", ""), "🌐")
+        else:
+            flag_l = cfg_l_flag
+        resolved_colo = cfg_colo if cfg_colo not in ("", "AUTO") else (det_colo or str(prev_cf_state.get("target_colo") or "-"))
+        r_flag = "🚅"
+        if active_relay:
+            cfg_rf = str(active_relay.get("flag_emoji") or "auto").strip()
+            rid = str(active_relay.get("id") or "")
+            st_r = (rstate.get("relays") or {}).get(rid) or {}
+            st_rf = str(st_r.get("flag_emoji") or "").strip()
+            st_reg = str(st_r.get("region") or active_relay.get("region_code") or "").strip().upper()
+            if cfg_rf in ("", "auto", "AUTO", "🌐", "🚅"):
+                r_flag = st_rf if st_rf and st_rf not in ("🌐", "🚅") else _country_to_flag(st_reg, "🚅")
+            else:
+                r_flag = cfg_rf
+        by_isp_slots = {k: list(cached_by_isp[k][:4]) for k in ("default", "ct", "cmcc", "cu")}
+    else:
+        # Probe union of candidate IPs once
+        all_candidates = set(isp_seeds["default"])
+        for isp_key, bucket in (telemetry.get("by_isp") or {}).items():
+            if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
+                for rec in bucket.get("samples") or []:
+                    if isinstance(rec, dict) and rec.get("ip"):
+                        try:
+                            rtt_chk = float(rec.get("rtt_ms", 0))
+                        except (TypeError, ValueError):
+                            continue
+                        if 0 < rtt_chk <= MAX_VALID_CLIENT_RTT_MS:
+                            all_candidates.add(str(rec["ip"]))
+
+        probe_cache: Dict[str, Tuple[bool, float]] = {}
+        cand_list = sorted(all_candidates)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            for ip, res in zip(
+                cand_list,
+                ex.map(lambda item: probe_cf_edge_ip(item, dom["edge_fqdn"], sec["ws_path"]), cand_list),
+            ):
+                probe_cache[ip] = res
+
+        flag_l, r_flag, resolved_colo = _resolve_runtime_geo(state_dir, rt, active_relay)
+
+        fresh_by_isp: Dict[str, Dict[str, float]] = {}
+        merged_all_client_rtt: Dict[str, float] = {}
+        for isp_key, bucket in (telemetry.get("by_isp") or {}).items():
+            if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
+                cmap: Dict[str, float] = {}
+                for rec in bucket.get("samples") or []:
+                    if isinstance(rec, dict) and rec.get("ip"):
+                        try:
+                            rtt_v = float(rec.get("rtt_ms", 0))
+                        except (TypeError, ValueError):
+                            continue
+                        if 0 < rtt_v <= MAX_VALID_CLIENT_RTT_MS:
+                            ip_s = str(rec["ip"])
+                            cmap[ip_s] = min(cmap.get(ip_s, rtt_v), rtt_v)
+                            merged_all_client_rtt[ip_s] = min(merged_all_client_rtt.get(ip_s, rtt_v), rtt_v)
+                if cmap:
+                    fresh_by_isp[str(isp_key).lower()] = cmap
+
+        by_isp_slots = {}
+        for isp in ("default", "ct", "cmcc", "cu"):
+            if isp == "default":
+                client_rtt = fresh_by_isp.get("default") or merged_all_client_rtt
+            else:
+                client_rtt = fresh_by_isp.get(isp, {})
+            scored = score_cf_candidates(isp_seeds[isp], probe_cache, client_rtt)
+            by_isp_slots[isp] = pick_4_diverse_slots(scored, isp_seeds[isp] or isp_seeds["default"])
+
     if flag_l and flag_l != "🌐":
         template_yaml = template_yaml.replace("🌐 落地", f"{flag_l} 落地")
     if r_flag and r_flag != "🚅":
@@ -423,34 +537,8 @@ def main() -> int:
         relay_mode,
     )
 
-    fresh_by_isp: Dict[str, Dict[str, float]] = {}
-    merged_all_client_rtt: Dict[str, float] = {}
-    for isp_key, bucket in (telemetry.get("by_isp") or {}).items():
-        if isinstance(bucket, dict) and now - int(bucket.get("updated_at", 0)) <= TELEMETRY_TTL_SEC:
-            cmap: Dict[str, float] = {}
-            for rec in bucket.get("samples") or []:
-                if isinstance(rec, dict) and rec.get("ip"):
-                    try:
-                        rtt_v = float(rec.get("rtt_ms", 0))
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 < rtt_v <= MAX_VALID_CLIENT_RTT_MS:
-                        ip_s = str(rec["ip"])
-                        cmap[ip_s] = min(cmap.get(ip_s, rtt_v), rtt_v)
-                        merged_all_client_rtt[ip_s] = min(merged_all_client_rtt.get(ip_s, rtt_v), rtt_v)
-            if cmap:
-                fresh_by_isp[str(isp_key).lower()] = cmap
-
-    by_isp_slots: Dict[str, List[Dict[str, Any]]] = {}
     for isp in ("default", "ct", "cmcc", "cu"):
-        if isp == "default":
-            client_rtt = fresh_by_isp.get("default") or merged_all_client_rtt
-        else:
-            client_rtt = fresh_by_isp.get(isp, {})
-        scored = score_cf_candidates(isp_seeds[isp], probe_cache, client_rtt)
-
-        slots = pick_4_diverse_slots(scored, isp_seeds[isp] or isp_seeds["default"])
-        by_isp_slots[isp] = slots
+        slots = by_isp_slots[isp]
         ips = [s["ip"] for s in slots]
 
         yaml_body = substitute_cf_slots_in_yaml(template_yaml, ips)
