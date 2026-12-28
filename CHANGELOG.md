@@ -5,6 +5,70 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.9] - 2026-12-28
+
+### 简体中文
+
+#### ✨ 核心更新
+- **Web 后台个人配置中心**：
+  - 新增 `console-rs/src/settings.rs`、`GET/POST /console/api/settings`、`POST /console/api/settings/reset` 与前端「个人配置」页签，集中管理个人直连白名单、强制代理、落地/中转锁定、大流量分流、内网后缀、WARP 策略（含 Google Scholar 与 GFE 粘性锁）、国内三网探测锚点、品牌展示与 Cloudflare 三网优选种子。
+  - 个人覆盖层仅保存偏好配置（零密钥存储），保存后即时重渲染订阅并通过沙箱外 `kuroshio-settings-sync.{path,service}` 按需触发 `sing-box` 配置校验与热重载。
+- **单机模式（0 中转）监控面板与三网回程定时探测**：
+  - `server/landing/relay-watchdog.py` 与 `relay-watchdog.timer` 新增单机纯三网回程探针模式（写入 `relay_mode: "solo"`、`dns_sync: "solo"` 与 `mode=solo cn_isp(...)` 结构化日志），不触发中转哨兵、nftables、CF DNS 或告警逻辑，并兼容 7 天日志回填。
+  - 历史趋势图在单机模式下自动隐藏「省流探针带宽」并默认切换至「落地吞吐」；手动点击「探测回程」后立即调用 `persist_tick()` 将采样点写入 `telemetry-history.json`。
+  - 右侧主卡片重构为「单机直连与回程链路」，展示单机协议栈与出站安全双卡、三网回程延迟及 6 格本机核心协议/引擎端口矩阵（含解析 `/proc/net/udp{,6}` 校验 Hysteria2 `UDP :443` 监听状态）；同步适配「订阅与节点」中转筛选隐藏与「日志」来源文案。
+- **防送中滞回防抖与运维细节加固**：
+  - `server/landing/anti-cn-guard.py` 加固防送中滞回防抖与热重载；新增 `etc/tmpfiles.d/kuroshio.conf` 并在 `relay-watchdog.service` 配置 `RuntimeDirectory=kuroshio-probe`（`RuntimeDirectoryPreserve=yes`）防止重启后 `/run/kuroshio-probe` 丢失引发 `226/NAMESPACE`。
+  - 修复移动端（`@media (max-width: 720px)`）`.toast` 提示条避让底部 5 栏导航栏。
+- **测试覆盖**：补充个人配置覆盖层与鉴权、单机三网回程看门狗、UDP `/proc/net` 监听解析、单机 6 格端口、旧 `console-config.json` 兼容及 `v1.3.9` 双语发版说明提取单测。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Personal Settings Center in Web Console**:
+  - Added `console-rs/src/settings.rs`, `GET/POST /console/api/settings`, `POST /console/api/settings/reset`, and the Personal Settings UI tab to manage direct bypass domains, forced proxy rules, landing/relay locked domains, bulk media offload domains, extra LAN suffixes, WARP preferences (including Google Scholar & GFE sticky lock), China 3-ISP probe targets, branding, and Cloudflare preferred seed IPs.
+  - The override file stores zero secrets; saving triggers immediate subscription re-rendering and out-of-sandbox `sing-box` validation/reload via `kuroshio-settings-sync.{path,service}`.
+- **Solo-Mode (0-Relay) Monitoring Dashboard & 3-ISP Return Probes**:
+  - Updated `server/landing/relay-watchdog.py` and rendered `relay-watchdog.{service,timer}` for solo nodes to run ICMP China 3-ISP return probes (writing `relay_mode: "solo"`, `dns_sync: "solo"`, and `mode=solo cn_isp(...)` structured logs without touching relay sentinels, nftables, CF DNS, or alerts).
+  - The history chart automatically hides relay bandwidth and defaults to landing throughput in solo mode; manual probe triggers persist the new point immediately into `telemetry-history.json`.
+  - Redesigned the right-hand card for solo nodes with dual protocol/security cards, China 3-ISP return latency chips, and a 6-slot local engine port matrix (including real `/proc/net/udp{,6}` listening checks for Hysteria2 `UDP :443`); aligned subscription filters and log labels for solo topology.
+- **Anti-CN Hysteresis Hardening & Operational Fixes**:
+  - Strengthened hysteresis/debounce and reload handling in `server/landing/anti-cn-guard.py`; added `etc/tmpfiles.d/kuroshio.conf` and `RuntimeDirectory=kuroshio-probe` (`RuntimeDirectoryPreserve=yes`) to prevent `226/NAMESPACE` after reboots.
+  - Adjusted mobile `.toast` positioning to clear the bottom 5-tab navigation bar.
+- **Tests**: Added coverage for personal settings validation/auth, solo watchdog probes, `/proc/net/udp` parsing, solo 6-slot port probing, legacy `console-config.json` defaults, and `v1.3.9` bilingual release notes extraction.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.8] - 2026-12-25
 
 ### 简体中文
