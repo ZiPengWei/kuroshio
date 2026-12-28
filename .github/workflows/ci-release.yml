@@ -6,12 +6,27 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner 标签覆写（默认 macos-latest）"
+        required: false
+        type: string
+        default: macos-latest
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      run_macos: ${{ steps.macos-gate.outputs.run_macos }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -45,8 +60,70 @@ jobs:
         working-directory: console-rs
         run: cargo test --verbose
 
+      - name: Decide whether to run macOS job
+        id: macos-gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # 1) 发版标签与手动触发始终执行 macOS 构建与打包
+          if [[ "${REF_NAME}" == refs/tags/v* || "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+            echo "触发方式要求执行 macOS 作业 (${EVENT_NAME} / ${REF_NAME})"
+            exit 0
+          fi
+
+          # 2) 同时推送分支与 v* 标签时，由标签流水线独占 macOS runner
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            TAG_REF="$(git ls-remote --tags origin 'refs/tags/v*' 2>/dev/null | awk -v sha="${HEAD_SHA}" '$1 == sha { print $2; exit }' || true)"
+            if [[ -n "${TAG_REF}" ]]; then
+              echo "run_macos=false" >> "${GITHUB_OUTPUT}"
+              echo "当前提交已关联标签 ${TAG_REF}，跳过分支侧 macOS 作业以避免争抢 runner"
+              exit 0
+            fi
+          fi
+
+          # 3) 按变更路径判断是否需要执行 macOS 校验
+          CHANGED_FILES=""
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            if git rev-parse --verify "HEAD^1" >/dev/null 2>&1; then
+              CHANGED_FILES="$(git diff --name-only "HEAD^1" HEAD)"
+            else
+              echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+              echo "无法确定 PR 基线提交，保守执行 macOS 作业"
+              exit 0
+            fi
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ -n "${PUSH_BEFORE}" && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED_FILES="$(git diff --name-only "${PUSH_BEFORE}" "${HEAD_SHA}")"
+            else
+              echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+              echo "无法确定 push 基线提交，保守执行 macOS 作业"
+              exit 0
+            fi
+          else
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+            echo "未知事件 ${EVENT_NAME}，保守执行 macOS 作业"
+            exit 0
+          fi
+
+          if grep -Eq '^(client/macos-app/|assets/logo\.png$|\.github/workflows/ci-release\.yml$)' <<< "${CHANGED_FILES}"; then
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+            echo "检测到 macOS 相关文件变更，执行 macOS 作业"
+          else
+            echo "run_macos=false" >> "${GITHUB_OUTPUT}"
+            echo "未检测到 macOS 相关文件变更，跳过 macOS 作业"
+          fi
+
   verify-macos-app:
-    runs-on: macos-latest
+    needs: [verify]
+    if: ${{ needs.verify.outputs.run_macos == 'true' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +161,7 @@ jobs:
     needs: [verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         include:
@@ -117,6 +195,7 @@ jobs:
     needs: [verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -146,6 +225,7 @@ jobs:
     needs: [verify, verify-macos-app, build-musl, build-server-bundle]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
