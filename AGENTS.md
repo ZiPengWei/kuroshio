@@ -9,6 +9,13 @@
   - `gateway-rs`：`cd client/macos-app/gateway-rs && cargo test`。
   - Python 编排与服务端脚本：`python3 -m unittest discover -s tests -p 'test_*.py'`。
   - 敏感信息扫描（必跑）：`python3 scripts/check_secrets.py` 必须 `0 findings`；单测占位数据一律使用 `synthetic-*`、`/tmp/...`、`example.invalid` 等明确非敏感值。
+- **本地全量构建并上传 GitHub Release（默认发版路径，禁用慢速云端打包）**：仅在用户明确要求发版/发布时执行。因 GitHub Actions macOS/musl 发版流水线排队与构包过慢，后续发版**一律在本机完成全部资产构建与校验，再通过 `gh release create` 直接上传至 GitHub Release**：
+  1. 统一递增 9 处版本号并补齐双语 `CHANGELOG.md`（`kuroshio_lib/__init__.py`、`console-rs/Cargo.{toml,lock}`、`client/macos-app/gateway-rs/Cargo.{toml,lock}`、`console-rs/index.html`、`client/macos-app/build-app.sh` 的 `CFBundleShortVersionString`/`CFBundleVersion`、`tests/test_kuroshio.py` 双语提取断言），跑通全量 Python/Rust 单测、JS 语法校验与 `scripts/check_secrets.py`（`0 findings`）。
+  2. 在本机并行构建全套发布资产与 `.sha256`：
+     - macOS App：`bash client/macos-app/build-app.sh --no-install --package`（产出 `Kuroshio-Gateway-macOS-arm64.{dmg,zip}` 及 `.sha256`，并通过 `codesign --verify --deep --strict`）；
+     - Linux 静态 musl 二进制：使用本机 `rust-lld` 分别执行 `bash scripts/build_musl.sh x86_64-unknown-linux-musl` 与 `bash scripts/build_musl.sh aarch64-unknown-linux-musl`，拷贝为 `kuroshio-console-linux-{x86_64,aarch64}` 并生成 `.sha256`；
+     - 服务端升级包：打包 `VERSION`、`server/{landing,relay}`、`console-rs/index.html`、`kuroshio_lib`（剔除 `__pycache__`/`*.pyc`/`.DS_Store`）为 `kuroshio-server-bundle.tar.gz` 及 `.sha256`。
+  3. 提交并打附注 tag `v<ver>`，执行 `git push origin main v<ver>` 后，用 `python3 scripts/extract_release_notes.py v<ver>` 生成双语 Release Notes，调用 `gh release create v<ver> <全部资产与.sha256> --title "Kuroshio v<ver>" --notes-file <notes>` 直接发布（若 Release 已存在则 `gh release upload v<ver> --clobber` 并同步正文），最后用 `gh release view v<ver>` 核验全部 10 份资产完整上架。
 
 ## 2. 服务端 `console-rs` 安全红线
 - **未登录接口最小暴露**：`GET /console/api/auth/status` 在 `authenticated: false` 时仅允许返回 `build_public_meta`（品牌、徽标、版本号），`username` 与 `csrf_token` 必须返回空字符串（绝不回退 `get_username()` 或调用 `build_meta` 泄露 `sub_token`/订阅 URL/内部域名）。
@@ -25,9 +32,12 @@
 - **Rust / Swift 契约兼容**：`gateway-rs` `/overview` 与 `swift-app/Sources/Models.swift` 新增字段均使用 `decodeIfPresent` 保持向后兼容，保留既有 `GatewayFormatters.bytes(_ count: Int)` 重载；修改后建议用 `xcrun swiftc` 针对真实 `/overview` JSON 做一次 `JSONDecoder` 实测。
 - **防自断代理重装**：编译期间保持旧版 `/Applications/Kuroshio Gateway.app` 运行（先执行 `bash client/macos-app/build-app.sh --no-install`），再于单条短 shell 命令中原子完成退出旧 App → `ditto` 覆盖安装 → `codesign --verify --deep --strict` → `open -g -a` 拉起并等待 `:7898` 恢复。
 - **服务端跨架构构建**：修改 `console-rs` 后使用 `bash scripts/build_musl.sh x86_64-unknown-linux-musl` 编译静态 musl 二进制，再经 `deploy.py apply --only landing` 部署并执行 `deploy.py backup` 刷新 `0600` 加密灾备。
+- **TUN 防回环与物理网卡直连探测**：Cloudflare 代理域 `edge.<base_domain>` 须保留在 `dns.fake-ip-filter`（确保直连解析真实 IP），但**严禁写入 `sniffer.skip-domain`**（仅直连节点服务器域如 `landing`/`ipv6`/`hk*` 写入 `skip-domain`），否则 TUN 下普通进程因跳过 SNI 嗅探会绕落地机回环并导致 ISP 识别退化为 `default`。`gateway-rs` 调用外部 `/usr/bin/curl` 执行的直连订阅与遥测请求（`curl_direct_http`）**必须**绑定物理出口网卡（`-K -` 写入 `interface = "<iface>"`，过滤 `utun*`/`lo*`/`bridge*` 与非法字符，绑定异常时自动回退）；首次 `isp_hint == "default"` 时须先拉订阅识真 ISP 再上报 CF 遥测，避免污染 `default` 桶。
 
 ## 5. AI 路由防误劫持、预热与可观测性
 - **基础设施域 vs 同主域独立 AI 子域**：`console-rs`（`validate_target_domain`）与 `gateway-rs`（`ai_learner`）禁止按整棵 `base_domain` 后缀一刀切拦截——仅拒绝裸 `base_domain` 及明确基础设施主机（`edge`/`landing`/`ipv6`/`relay` 及其子域），放行同主域下独立托管的 AI 子域名。
 - **本地 AI 种子与元数据闭环**：`ai_learner` 扫描本地 AI 客户端配置时须同时支持直连 URL 与本地加速网关格式（`http://127.0.0.1:<port>/https/<host>`）；上报 `POST /console/api/ai-routes/report` 时必须完整携带 `process`、`evidence`、`winner_reason` 与 `bench` 字段对齐 `AiRouteReportReq`。
 - **`learned-bulk` 防误劫持自愈**：`load_learned_bulk` 启动加载与 `render_learned_bulk_yaml` 渲染时**必须**传入真实 `base_domains` 并过滤 `known_domains_snapshot()`、主流 AI 域及 `challenges.cloudflare.com`（严禁传 `&[]`），有剔除时立即回写 `learned-bulk.json`，防止大流量学习把 AI 接口或 CF 验证码拖进 `CF优选 WS` 形成双重 CF。
 - **GFE 粘性锁、Unbound TTL 与精准日志去噪**：`anti-cn-guard.py` `_refresh_sticky_hosts` 须合并默认粘性域（含 `aicode.googleapis.com` 共 7 域）与既有 `predef` 键确保新增默认域自动回填；`Unbound` `cache-min-ttl` 设为略大于 `ai-egress-warmer` 周期（`180s > 150s`）；`sing-box.service.d/oom.conf` 仅精准过滤预期噪音，**严禁宽泛过滤 `i/o timeout` 或 `connection reset by peer`** 以免掩盖上游 AI 出站故障，并注意清理旧 `override.conf`；`smart_proxy` 失败计数须配套脱敏限频摘要日志（仅记录 `stage` 与纯 `host`）。
+- **AI 容灾组纯净化、预热活跃排序与防误学**：所有 AI 容灾组（含 `🛡️ AI 中转直出容灾`）**100% 禁用 CF WS**；`🧭 落地直连极速容灾` 维持纯叶子 `type: fallback`（`CF优选 → Reality → Hysteria2`）。`ai-egress-warmer.py` 必须保留全部 `CORE_AI_HOSTS`、跳过 `route == "direct"` 域、按 `updated_at` 倒序保留活跃 AI 域（上限 `>= 64`，严禁字母表硬截断 `[:32]`）并对非核心死域连续失败做冷却退避。`ai_learner` 自动跳过 `extra_no_proxy` 匹配域及国内常见娱乐/音乐域名（切勿误屏蔽可能托管 AI API 的 `aliyuncs.com`/`volces.com`）。
+- **落地/中转内核与守护契约**：`table inet` 下 `nftables` `chain mss_clamp` 须显式写 `meta nfproto ipv4` / `meta nfproto ipv6`（禁止 `ip protocol tcp` / `ip6 nexthdr tcp` 防协议族被剥离导致 IPv4 `:443` 误压为 `1340`）；落地机 `fail2ban` 通过 `etc/fail2ban/jail.d/99-kuroshio-sshd.conf` 显式匹配 `_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session`；中转 `kuroshio-singbox.service` 配 `LogFilterPatterns` 并由 `deploy.py` 按远端 `systemd >= 253` 自动兼容；清理 `/etc/sysctl.d/` 下字母序靠后的旧 `99-proxy-turbo.conf` / `99-sec-hardening.conf` 防反盖 `99-kuroshio-*.conf`。
