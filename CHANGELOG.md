@@ -5,6 +5,68 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.13] - 2026-12-29
+
+### 简体中文
+
+#### ✨ 核心更新
+- **四节点全栈安全加固、中转最小权限隔离与协议混淆优化**：
+  - **协议混淆增强**：在落地 `vless-reality-in` 与 `ipv4_nat_bridge` 中转 `landing-reality-out` 对称开启 `multiplex.padding: true`（保留 `h2mux` 桥接链路不中断）。
+  - **`nftables` 防爆破与 ICMP 限速**：落地与中转模板均新增 `ssh_rl_v4`/`ssh_rl_v6` 动态超时集合（SSH 新连接 `> 10/min burst 15` 丢弃），并仅对 ICMP/ICMPv6 `echo-request` 限速 `20/s burst 40`（不影响 NDP 与 PMTUD）。
+  - **Nginx 登录接口限速**：新增 `map $trusted_sub_client_ip $kuroshio_login_rl_key`（直连回退 `$remote_addr`）与 `limit_req_zone ... rate=10r/m`，并在 `landing_fqdn` 与 `edge_fqdn` 两个 server 块为 `location = /console/api/auth/login` 启用 `burst=10 nodelay` 与 HTTP `429`。
+  - **中转 Fail2ban 规则统一**：渲染并下发中转 `etc/fail2ban/jail.d/99-kuroshio-sshd.conf`（匹配 `_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session`），部署时自动 `restart fail2ban` 生效。
+  - **服务最小权限化与进程隔离**：
+    - 中转 `kuroshio-singbox.service` 以 `sing-box:sing-box` 运行，部署时自动收敛 `/etc/sing-box` 及 `cert/*privkey*` 属主权限（目录 `0750`，配置与私钥 `0640`）；
+    - 中转 `kuroshio-relay-probe.service` 以专用静态系统用户 `kuroshio-probe:kuroshio-probe` 运行（与 `sing-box` 严格隔离，规避最小系统无 `nss-systemd` 时 `DynamicUser=yes` 被 D-Bus 拒连问题），保留 `LoadCredential`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateDevices=yes`、`RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`；
+    - 落地 `kuroshio-console.service` 收窄 `ReadWritePaths`（移除 `/root/.acme.sh` 与宽泛 `/run`，改为 `-/run/kuroshio-probe`），追加 `ProtectHome=read-only`、`ProtectKernelTunables=yes`、`ProtectKernelModules=yes`、`ProtectControlGroups=yes`、`RestrictSUIDSGID=yes` 与 `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`。
+- **测试覆盖**：补充 `multiplex.padding`、`nftables` 限速集合、Nginx `kuroshio_login`、中转 `99-kuroshio-sshd.conf`、`sing-box`/`kuroshio-probe` 独立系统用户隔离、控制台最小权限收窄及 `v1.3.13` 双语发版说明提取单测。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Full-Stack Security Hardening, Least-Privilege Service Isolation & Protocol Obfuscation**:
+  - **Obfuscation Hardening**: Symmetrically enabled `multiplex.padding: true` on both landing `vless-reality-in` and `ipv4_nat_bridge` relay `landing-reality-out` (keeping the `h2mux` bridge intact).
+  - **`nftables` Rate Limiting**: Added `ssh_rl_v4`/`ssh_rl_v6` dynamic timeout sets on landing and relay templates (dropping new SSH connections over `10/min burst 15`) and rate-limited ICMP/ICMPv6 `echo-request` only (`20/s burst 40`, preserving NDP and PMTUD).
+  - **Nginx Login Rate Limiting**: Added `map $trusted_sub_client_ip $kuroshio_login_rl_key` (falling back to `$remote_addr` on direct access) with `limit_req_zone ... rate=10r/m`, and added exact `location = /console/api/auth/login` blocks (`burst=10 nodelay`, HTTP `429`) on both `landing_fqdn` and `edge_fqdn`.
+  - **Unified Relay Fail2ban Jail**: Rendered and deployed `etc/fail2ban/jail.d/99-kuroshio-sshd.conf` on relays (matching `_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session`) with `systemctl restart fail2ban` on deploy.
+  - **Least-Privilege Service Isolation**:
+    - Relay `kuroshio-singbox.service` now runs as `sing-box:sing-box` with `/etc/sing-box` and `cert/*privkey*` normalized to `root:sing-box` (`0750` dirs, `0640` config/privkeys);
+    - Relay `kuroshio-relay-probe.service` now runs as dedicated static system user `kuroshio-probe:kuroshio-probe` (strictly isolated from `sing-box`, compatible with minimal systems lacking `nss-systemd` where `DynamicUser=yes` is rejected by D-Bus), retaining `LoadCredential`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`;
+    - Landing `kuroshio-console.service` narrows `ReadWritePaths` (dropping `/root/.acme.sh` and broad `/run` in favor of `-/run/kuroshio-probe`) and adds `ProtectHome=read-only`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictSUIDSGID=yes`, and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`.
+- **Tests**: Added unit tests for `multiplex.padding`, `nftables` rate-limit sets, Nginx `kuroshio_login`, relay `99-kuroshio-sshd.conf`, `sing-box`/`kuroshio-probe` user isolation, narrowed console sandbox, and `v1.3.13` bilingual release notes extraction.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.12] - 2026-12-29
 
 ### 简体中文
