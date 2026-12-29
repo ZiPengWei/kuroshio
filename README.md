@@ -184,7 +184,7 @@ curl -fL "https://github.com/ZiPengWei/kuroshio/releases/latest/download/kuroshi
 | `[notify]` | 可选 | `provider`（`none`/`wecom`/`telegram`/`bark`/`dingtalk`/`feishu`/`webhook`）及对应凭据（部署后亦可直接在网页管制台热修改） |
 | `[routing]` | 可选 | `direct_bypass_domains`（直连白名单）、`landing_locked_domains`、`relay_locked_domains`、`media_apps_via_landing`（视频/IM 免耗中转分流） |
 | `[console]` | 可选 | `base_path`（默认 `/console`）、`loopback_port`（默认 `19443`）、`https_port`（内层 Nginx 回环端口 `9443`） |
-| `[client]` | 可选 | `smart_proxy_port`（默认 `7898`）、`ai_accel_port`（默认 `7899`）、`hedged_escape_port`（默认 `7895`）、`hedge_delay_sec`（默认 `1.35`）、`route_aliases`（如 `anthropic`/`openai`）、`upstream_ports`（候补与模板默认 `mixed-port`；客户端会自动探测 Mihomo/Clash Verge 与系统代理的任意非 `7897` 端口）、`extra_no_proxy` |
+| `[client]` | 可选 | `smart_proxy_port`（默认 `7898`）、`ai_accel_port`（默认 `7899`）、`hedged_escape_port`（默认 `7895`）、`hedge_delay_sec`（默认 `1.35`）、`route_aliases`（如 `anthropic`/`openai`）、`upstream_ports`（候补与模板默认 `mixed-port`；客户端会自动探测 Clash Verge Rev / Clash Party 与系统代理的任意非 `7897` 端口）、`extra_no_proxy` |
 | `[secrets]` | 自动生成 | 由 `./deploy.py init` 离线派生（UUID、X25519 Reality 公私钥、Hy2 密码、Token），**严禁提交至 Git** |
 
 ---

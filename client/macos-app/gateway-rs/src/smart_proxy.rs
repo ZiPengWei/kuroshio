@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::mihomo::{self, mihomo_request};
 use crate::{
-    build_insecure_tls_config, expand_home, find_header_end, format_host_port, ip_in_cidr,
+    build_insecure_tls_config, find_header_end, format_host_port, ip_in_cidr,
     is_private_ip, is_tcp_port_open, parse_host_port, tune_tcp_stream, AppState, LogHub,
     RuntimeConfig,
 };
@@ -30,11 +30,6 @@ const LOCAL_BYPASS_SUFFIXES: &[&str] = &[
     ".lan",
     ".internal",
     ".home.arpa",
-];
-
-const CLASH_RUNTIME_CANDIDATES: &[&str] = &[
-    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
-    "~/.config/mihomo/config.yaml",
 ];
 
 const MAX_RULESET_LOAD_COUNT: u64 = 5000;
@@ -355,8 +350,7 @@ fn compile_subscription_snapshot(
 }
 
 fn load_provider_paths_from_disk() -> HashMap<String, std::path::PathBuf> {
-    for rel in CLASH_RUNTIME_CANDIDATES {
-        let p = expand_home(rel);
+    for p in mihomo::ordered_runtime_yaml_candidates() {
         if let Ok(txt) = fs::read_to_string(&p) {
             if let Some(dir) = p.parent() {
                 let paths = parse_rule_provider_paths(&txt, dir);
@@ -862,7 +856,7 @@ impl UpstreamManager {
             }
         }
 
-        // 3) 记住的上游端口（例如系统代理切至 smart_port 前捕获的非 Clash Verge 代理端口）
+        // 3) 记住的上游端口（例如系统代理切至 smart_port 前捕获的非内置客户端代理端口）
         if upstream.is_none() {
             if let Some((h, p)) = remembered.clone() {
                 if !self.is_self_target(&h, p)

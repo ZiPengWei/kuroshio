@@ -290,6 +290,7 @@ struct NetGuardInfo: Codable, Sendable {
 
 struct MihomoInfo: Codable, Sendable {
     let online: Bool
+    let clientName: String
     let tunEnable: Bool
     let mixedPort: Int
     let activeConnections: Int
@@ -303,6 +304,7 @@ struct MihomoInfo: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case online, groups
+        case clientName = "client_name"
         case tunEnable = "tun_enable"
         case mixedPort = "mixed_port"
         case activeConnections = "active_connections"
@@ -317,6 +319,7 @@ struct MihomoInfo: Codable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         online = try c.decode(Bool.self, forKey: .online)
+        clientName = try c.decodeIfPresent(String.self, forKey: .clientName) ?? ""
         tunEnable = try c.decode(Bool.self, forKey: .tunEnable)
         mixedPort = try c.decode(Int.self, forKey: .mixedPort)
         activeConnections = try c.decode(Int.self, forKey: .activeConnections)

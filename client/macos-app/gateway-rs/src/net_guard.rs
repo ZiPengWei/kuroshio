@@ -21,7 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::mihomo::{find_mihomo_socket, mihomo_request};
+use crate::mihomo::{active_client_paths, find_mihomo_socket, mihomo_request};
 use crate::{
     atomic_write_bytes, build_strict_tls_config, expand_home, find_header_end, is_tcp_port_open,
     normalize_domain_bare, unix_now_secs, AppState, ClientConfigFile, ClusterProfile, LogHub,
@@ -287,6 +287,8 @@ fn ensure_tun_antiloop_rule(yaml: &str) -> String {
     let required = [
         ("kuroshio-gatewayd", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT"),
         ("verge-mihomo", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,verge-mihomo)),DIRECT"),
+        ("mihomo-alpha", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo-alpha)),DIRECT"),
+        ("mihomo-smart", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo-smart)),DIRECT"),
         ("mihomo", "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo)),DIRECT"),
     ];
     let mut missing: Vec<&str> = Vec::new();
@@ -408,18 +410,6 @@ fn learned_bulk_path() -> PathBuf {
     state_dir().join("learned-bulk.json")
 }
 
-fn clash_verge_dir() -> PathBuf {
-    expand_home("~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev")
-}
-
-fn clash_verge_profiles_yaml() -> PathBuf {
-    clash_verge_dir().join("profiles.yaml")
-}
-
-fn clash_verge_runtime_yaml() -> PathBuf {
-    clash_verge_dir().join("clash-verge.yaml")
-}
-
 fn gemini_config_dir() -> PathBuf {
     expand_home("~/Library/Application Support/com.google.GeminiMacOS")
 }
@@ -533,8 +523,8 @@ fn strip_yaml_scalar(raw: &str) -> String {
     }
 }
 
-/// 缩进感知解析 Clash Verge `profiles.yaml` 当前激活订阅；
-/// 仅提取与 `uid` 同级缩进的 `name`/`file`/`url`，严格跳过 `selected:` 等嵌套列表子项。
+/// 缩进感知解析 Clash Verge `profiles.yaml` / Clash Party `profile.yaml` 当前激活订阅；
+/// 仅提取与 `uid`/`id` 同级缩进的 `name`/`file`/`url`，严格跳过 `selected:`/`override:` 等嵌套列表子项。
 pub fn parse_clash_verge_active_profile(yaml_txt: &str) -> Option<ActiveClashProfile> {
     let mut current_uid = String::new();
     for line in yaml_txt.lines() {
@@ -557,7 +547,7 @@ pub fn parse_clash_verge_active_profile(yaml_txt: &str) -> Option<ActiveClashPro
     let mut cur_fields: HashMap<String, String> = HashMap::new();
 
     let flush_item = |fields: &HashMap<String, String>| -> Option<ActiveClashProfile> {
-        let uid = fields.get("uid")?.trim();
+        let uid = fields.get("uid").or_else(|| fields.get("id"))?.trim();
         if uid == current_uid {
             Some(ActiveClashProfile {
                 uid: uid.to_string(),
@@ -607,7 +597,7 @@ pub fn parse_clash_verge_active_profile(yaml_txt: &str) -> Option<ActiveClashPro
                     field_indent = Some(indent + 1 + dash_gap);
                     if let Some((k, v)) = after_dash.split_once(':') {
                         let key = k.trim();
-                        if matches!(key, "uid" | "name" | "file" | "url" | "type") {
+                        if matches!(key, "uid" | "id" | "name" | "file" | "url" | "type") {
                             cur_fields.insert(key.to_string(), strip_yaml_scalar(v));
                         }
                     }
@@ -623,7 +613,7 @@ pub fn parse_clash_verge_active_profile(yaml_txt: &str) -> Option<ActiveClashPro
         if field_indent == Some(indent) {
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key = k.trim();
-                if matches!(key, "uid" | "name" | "file" | "url" | "type") {
+                if matches!(key, "uid" | "id" | "name" | "file" | "url" | "type") {
                     cur_fields.insert(key.to_string(), strip_yaml_scalar(v));
                 }
             }
@@ -766,24 +756,26 @@ pub fn resolve_active_cluster_from_yaml(
 }
 
 pub fn resolve_active_cluster(client: &ClientConfigFile) -> ActiveClusterResolution {
-    let prof_yaml = fs::read_to_string(clash_verge_profiles_yaml()).ok();
-    let prof_dir = clash_verge_dir().join("profiles");
+    let paths = active_client_paths();
+    let prof_yaml = fs::read_to_string(&paths.profiles_index).ok();
     resolve_active_cluster_from_yaml(
         client,
         prof_yaml.as_deref(),
-        prof_dir.is_dir().then_some(prof_dir.as_path()),
+        paths.profiles_dir.is_dir().then_some(paths.profiles_dir.as_path()),
     )
 }
 
 fn read_current_profile_uid() -> Option<String> {
-    let txt = fs::read_to_string(clash_verge_profiles_yaml()).ok()?;
+    let paths = active_client_paths();
+    let txt = fs::read_to_string(&paths.profiles_index).ok()?;
     parse_clash_verge_active_profile(&txt).map(|p| p.uid)
 }
 
-fn profiles_yaml_fingerprint() -> Option<(std::time::SystemTime, u64)> {
-    let meta = fs::metadata(clash_verge_profiles_yaml()).ok()?;
+fn profiles_yaml_fingerprint() -> Option<(PathBuf, std::time::SystemTime, u64)> {
+    let paths = active_client_paths();
+    let meta = fs::metadata(&paths.profiles_index).ok()?;
     let modified = meta.modified().ok()?;
-    Some((modified, meta.len()))
+    Some((paths.profiles_index, modified, meta.len()))
 }
 
 pub fn sync_isp_precheck_external(state: &Arc<AppState>) -> Option<String> {
@@ -1845,7 +1837,7 @@ fn extract_relay_mode(yaml_txt: &str) -> String {
 }
 
 fn current_runtime_relay_mode() -> String {
-    let p = clash_verge_runtime_yaml();
+    let p = active_client_paths().runtime_yaml;
     let Ok(txt) = fs::read_to_string(&p) else {
         return "unknown".to_string();
     };
@@ -2018,7 +2010,7 @@ pub async fn set_tun_mode(state: &Arc<AppState>, enable: bool) -> Value {
         });
     }
 
-    let rt_path = clash_verge_runtime_yaml();
+    let rt_path = active_client_paths().runtime_yaml;
     let cur_rt_opt = fs::read_to_string(&rt_path).ok();
     let excludes = cur_rt_opt
         .as_deref()
@@ -2107,7 +2099,7 @@ pub async fn set_tun_mode(state: &Arc<AppState>, enable: bool) -> Value {
         }
     } else if !patch_ok {
         if enable {
-            "开启混合 TUN 失败：请确认 Clash Verge 服务模式已启用且具备管理员权限"
+            "开启混合 TUN 失败：请确认当前代理客户端（Clash Verge / Clash Party）服务模式或内核授权已启用"
         } else {
             "关闭混合 TUN 失败，请检查 Mihomo 服务状态"
         }
@@ -2735,7 +2727,7 @@ async fn merge_and_reload_subscription(
     let Some(sock_path) = find_mihomo_socket() else {
         return false;
     };
-    let rt_path = clash_verge_runtime_yaml();
+    let rt_path = active_client_paths().runtime_yaml;
     let Ok(old_rt) = fs::read_to_string(&rt_path) else {
         return false;
     };
@@ -3303,7 +3295,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
     let mut cur_slots = Vec::new();
     let mut cur_mode = "unknown".to_string();
     let mut missing_local_injections = false;
-    if let Ok(cur_rt) = fs::read_to_string(clash_verge_runtime_yaml()) {
+    if let Ok(cur_rt) = fs::read_to_string(active_client_paths().runtime_yaml) {
         cur_slots = extract_cf_slots(&cur_rt);
         cur_mode = extract_relay_mode(&cur_rt);
         let hedge_port = state.cfg.client.hedged_escape_port;
@@ -3662,7 +3654,7 @@ pub async fn run(state: Arc<AppState>) {
         });
     }
 
-    // 2s lightweight Clash Verge profiles.yaml watcher (auto-follows active cluster)
+    // 2s lightweight Clash Verge / Clash Party profile index watcher (auto-follows active cluster)
     {
         let st = Arc::clone(&state);
         let init_key = initial_cluster.cache_key();
@@ -4111,6 +4103,56 @@ items:
             "https://edge.example.org/sub/demo123/clash.yaml?flag=1"
         );
         assert!(parse_clash_verge_active_profile("current: null\nitems: []\n").is_none());
+    }
+
+    #[test]
+    fn parse_clash_party_profile_yaml_and_match_local_profile() {
+        let party_yaml = "\
+current: 'party-prof-1'
+items:
+  - id: other-prof
+    name: Other
+    type: remote
+    url: https://other.example.net/sub.yaml
+  - id: party-prof-1
+    name: \"Kuroshio Party\"
+    type: local
+    override:
+      - id: ov-nested
+        name: NestedOverride
+";
+        let active = parse_clash_verge_active_profile(party_yaml).expect("should parse party id");
+        assert_eq!(active.uid, "party-prof-1");
+        assert_eq!(active.name, "Kuroshio Party");
+        assert!(active.url.is_empty());
+
+        let base = std::env::temp_dir().join(format!("kuroshio-party-prof-{}", std::process::id()));
+        let prof_dir = base.join("profiles");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&prof_dir).unwrap();
+        fs::write(
+            prof_dir.join("party-prof-1.yaml"),
+            "proxies:\n  - name: jp\n    type: vless\n    server: node.example.com\n    port: 443\n",
+        )
+        .unwrap();
+
+        let client = ClientConfigFile {
+            base_domain: "example.com".to_string(),
+            cluster_label: "JP Cluster".to_string(),
+            edge_host: "edge.example.com".to_string(),
+            landing_host: "node.example.com".to_string(),
+            ..Default::default()
+        };
+        let res = resolve_active_cluster_from_yaml(&client, Some(party_yaml), Some(&prof_dir));
+        match res {
+            ActiveClusterResolution::Matched { cluster, profile_uid, profile_name, .. } => {
+                assert_eq!(cluster.base_domain, "example.com");
+                assert_eq!(profile_uid, "party-prof-1");
+                assert_eq!(profile_name, "Kuroshio Party");
+            }
+            _ => panic!("expected Matched for Clash Party local profile"),
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

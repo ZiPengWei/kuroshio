@@ -332,7 +332,7 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 } else {
-                    Text("Clash Verge 未运行，暂无本机流量")
+                    Text("代理客户端未运行，暂无本机流量")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
@@ -439,7 +439,7 @@ struct MenuBarView: View {
         return cardContainer {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Text("Mihomo 策略组")
+                    Text(mh.online && !mh.clientName.isEmpty ? "\(mh.clientName) 策略组" : "Mihomo 策略组")
                         .font(.system(size: 11.5, weight: .semibold))
                     if mh.online {
                         let portPrefix = mh.mixedPort > 0 ? ":\(mh.mixedPort) · " : ""
@@ -477,7 +477,7 @@ struct MenuBarView: View {
                         }
                     }
                 } else {
-                    Text(mh.online ? "当前未加载 \(ov.brandName) 策略组" : "Clash Verge 未运行，\(ov.smartProxy.portSuffix) 将自动直连兜底")
+                    Text(mh.online ? "当前未加载 \(ov.brandName) 策略组" : "代理客户端未运行，\(ov.smartProxy.portSuffix) 将自动直连兜底")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 2)

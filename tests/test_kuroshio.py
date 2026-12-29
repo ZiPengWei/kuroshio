@@ -303,6 +303,8 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             for antiloop_rule in (
                 "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT",
                 "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,verge-mihomo)),DIRECT",
+                "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo-alpha)),DIRECT",
+                "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo-smart)),DIRECT",
                 "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo)),DIRECT",
             ):
                 ar_pos = yaml_txt.find(antiloop_rule)
@@ -2294,6 +2296,96 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
                 ):
                     self.assertEqual(al_mod.resolve_proxy_port(cfg), custom_port)
                     self.assertEqual(al_mod.resolve_proxy_port(cfg, explicit_port=18888), 18888)
+
+    def test_python_clients_support_clash_party_sockets_and_configs(self) -> None:
+        import socket
+        from unittest import mock
+
+        def load_mod(name: str, rel_path: str):
+            spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        sp_mod = load_mod("kuroshio_smart_proxy_party_test", "client/smart_proxy.py")
+        al_mod = load_mod("kuroshio_ai_learner_party_test", "client/ai_learner.py")
+        ng_mod = load_mod("kuroshio_net_guard_party_test", "client/net_guard.py")
+
+        for mod in (sp_mod, al_mod, ng_mod):
+            self.assertTrue(mod._is_party_sock_name("mihomo-party-501-12345.sock"))
+            self.assertTrue(mod._is_party_sock_name("clash-party.sock"))
+            self.assertFalse(mod._is_party_sock_name("mihomo-party-helper.sock"))
+            self.assertFalse(mod._is_party_sock_name("clash-party-helper.sock"))
+            self.assertFalse(mod._is_party_sock_name("helper.sock"))
+
+        with tempfile.TemporaryDirectory(prefix="kp-") as td:
+            base = Path(td)
+            dead_sock = base / "mihomo-party-501-dead.sock"
+            helper_sock = base / "mihomo-party-helper.sock"
+            live_sock = base / "mihomo-party-501-live.sock"
+
+            s_dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_dead.bind(str(dead_sock))
+            s_dead.close()
+            # 人为将 dead_sock mtime 调得比 live_sock 更新，确认仍会跳过死 socket
+            s_live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_live.bind(str(live_sock))
+            s_live.listen(16)
+            s_helper = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_helper.bind(str(helper_sock))
+            s_helper.listen(16)
+            now = 2_000_000_000.0
+            os.utime(live_sock, (now, now))
+            os.utime(helper_sock, (now + 10, now + 10))
+            os.utime(dead_sock, (now + 20, now + 20))
+            real_listdir = os.listdir
+            base_str = str(base)
+            try:
+                self.assertEqual(
+                    sp_mod._pick_live_unix_socket([str(dead_sock), str(live_sock)]),
+                    str(live_sock),
+                )
+                with (
+                    mock.patch.object(sp_mod.tempfile, "gettempdir", return_value=base_str),
+                    mock.patch.object(sp_mod.glob, "glob", return_value=[]),
+                    mock.patch.object(al_mod.tempfile, "gettempdir", return_value=base_str),
+                    mock.patch.object(al_mod.glob, "glob", return_value=[]),
+                    mock.patch.object(ng_mod.tempfile, "gettempdir", return_value=base_str),
+                    mock.patch.object(ng_mod.glob, "glob", return_value=[]),
+                    mock.patch.object(
+                        os,
+                        "listdir",
+                        side_effect=lambda d: real_listdir(base_str) if d == base_str else [],
+                    ),
+                ):
+                    self.assertEqual(sp_mod._find_mihomo_socket(), str(live_sock))
+                    self.assertEqual(al_mod._find_mihomo_socket(), str(live_sock))
+                    self.assertEqual(ng_mod.find_mihomo_socket(), str(live_sock))
+            finally:
+                s_live.close()
+                s_helper.close()
+
+            # Clash Party work/config.yaml + mihomo.yaml 非 7897 端口读取
+            party_dir = base / "mihomo-party"
+            (party_dir / "work" / "prof1").mkdir(parents=True)
+            work_cfg = party_dir / "work" / "config.yaml"
+            mihomo_cfg = party_dir / "mihomo.yaml"
+            prof_cfg = party_dir / "work" / "prof1" / "config.yaml"
+            work_cfg.write_text("mixed-port: 18890\nsocks-port: 10808\n", encoding="utf-8")
+            mihomo_cfg.write_text("mixed-port: 18891\n", encoding="utf-8")
+            prof_cfg.write_text("mixed-port: 18892\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(sp_mod, "CLASH_CONFIG_CANDIDATES", (str(work_cfg), str(mihomo_cfg))),
+                mock.patch.object(sp_mod, "CLASH_PARTY_WORK_GLOBS", (str(party_dir / "work" / "*" / "config.yaml"),)),
+                mock.patch.object(al_mod, "CLASH_CONFIG_CANDIDATES", (str(work_cfg), str(mihomo_cfg))),
+                mock.patch.object(al_mod, "CLASH_PARTY_WORK_GLOBS", (str(party_dir / "work" / "*" / "config.yaml"),)),
+            ):
+                self.assertEqual(sp_mod.read_clash_configured_ports(), [18890, 18891, 18892])
+                self.assertEqual(
+                    [p.name for p in al_mod._expand_config_candidates()],
+                    ["config.yaml", "mihomo.yaml", "config.yaml"],
+                )
 
 
 if __name__ == "__main__":

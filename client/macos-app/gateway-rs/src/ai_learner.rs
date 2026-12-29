@@ -613,10 +613,15 @@ async fn preload_known_domains(
     let (domains, source) = match fetch_known_domains_from_console(cfg).await {
         Some(list) => (list, "console"),
         None => {
-            let rs_dir = expand_home(
-                "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/ruleset",
-            );
-            (load_domains_from_ruleset_dir(&rs_dir), "ruleset")
+            let mut merged = Vec::new();
+            for rs_dir in crate::mihomo::ordered_ruleset_dirs() {
+                for dom in load_domains_from_ruleset_dir(&rs_dir) {
+                    if !merged.contains(&dom) {
+                        merged.push(dom);
+                    }
+                }
+            }
+            (merged, "ruleset")
         }
     };
     let _ = apply_preloaded_domains(learner, active_cfg, &cfg.cluster_id, &domains, source);

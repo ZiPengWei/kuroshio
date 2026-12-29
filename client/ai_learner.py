@@ -26,8 +26,92 @@ CONFIG_PATH = Path(os.environ.get("KUROSHIO_CLIENT_CONFIG", os.path.expanduser("
 CLASH_CONFIG_CANDIDATES = (
     "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
     "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
+    "~/Library/Application Support/mihomo-party/work/config.yaml",
+    "~/Library/Application Support/mihomo-party/mihomo.yaml",
+    "~/Library/Application Support/clash-party/work/config.yaml",
+    "~/Library/Application Support/clash-party/mihomo.yaml",
+    "~/.config/mihomo-party/work/config.yaml",
+    "~/.config/mihomo-party/mihomo.yaml",
+    "~/.config/clash-party/work/config.yaml",
+    "~/.config/clash-party/mihomo.yaml",
     "~/.config/mihomo/config.yaml",
 )
+CLASH_PARTY_WORK_GLOBS = (
+    "~/Library/Application Support/mihomo-party/work/*/config.yaml",
+    "~/Library/Application Support/clash-party/work/*/config.yaml",
+    "~/.config/mihomo-party/work/*/config.yaml",
+    "~/.config/clash-party/work/*/config.yaml",
+)
+
+
+def _is_party_sock_name(name: str) -> bool:
+    low = name.lower()
+    if not low.endswith(".sock") or "helper" in low:
+        return False
+    return low.startswith(("mihomo-party", "clash-party"))
+
+
+def _file_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _collect_mihomo_socket_candidates() -> List[str]:
+    raw_cands: List[str] = []
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    tmp_dir = tempfile.gettempdir()
+    raw_cands.extend([
+        f"/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock",
+        os.path.join(tmp_dir, "verge-mihomo.sock"),
+    ])
+    raw_cands.extend(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
+    raw_cands.extend(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
+
+    for base in {"/tmp", tmp_dir}:
+        try:
+            for name in os.listdir(base):
+                if _is_party_sock_name(name):
+                    raw_cands.append(os.path.join(base, name))
+        except OSError:
+            continue
+    for path in glob.glob("/run/clash-party/*.sock"):
+        if "helper" not in os.path.basename(path).lower():
+            raw_cands.append(path)
+
+    existing = [p for p in dict.fromkeys(raw_cands) if os.path.exists(p)]
+    return sorted(existing, key=lambda p: (_file_mtime(p), p), reverse=True)
+
+
+def _find_mihomo_socket() -> Optional[str]:
+    for sock_path in _collect_mihomo_socket_candidates():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.3)
+                s.connect(sock_path)
+            return sock_path
+        except OSError:
+            continue
+    return None
+
+
+def _expand_config_candidates() -> List[Path]:
+    paths: List[Path] = []
+    seen = set()
+    for raw_path in CLASH_CONFIG_CANDIDATES:
+        p = os.path.expanduser(raw_path)
+        if p not in seen:
+            seen.add(p)
+            paths.append(Path(p))
+    dynamic_party: List[str] = []
+    for pat in CLASH_PARTY_WORK_GLOBS:
+        dynamic_party.extend(glob.glob(os.path.expanduser(pat)))
+    for p in sorted(set(dynamic_party), key=_file_mtime, reverse=True):
+        if p not in seen:
+            seen.add(p)
+            paths.append(Path(p))
+    return paths
 
 
 def _valid_port(val: Any) -> Optional[int]:
@@ -72,35 +156,28 @@ def _parse_yaml_proxy_ports(text: str) -> List[int]:
 
 
 def _query_live_mihomo_port(api_base: str = "http://127.0.0.1:9097", secret: str = "") -> Optional[int]:
-    if platform.system() == "Darwin":
-        sock_cands = [
-            f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock",
-            os.path.join(tempfile.gettempdir(), "verge-mihomo.sock"),
-        ]
-        sock_cands += sorted(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
-        sock_cands += sorted(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
-        sock_path = next((p for p in sock_cands if os.path.exists(p)), None)
-        if sock_path:
-            try:
-                class _UConn(http.client.HTTPConnection):
-                    def connect(self) -> None:
-                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        s.settimeout(0.8)
-                        s.connect(sock_path)
-                        self.sock = s
+    sock_path = _find_mihomo_socket()
+    if sock_path:
+        try:
+            class _UConn(http.client.HTTPConnection):
+                def connect(self) -> None:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.8)
+                    s.connect(sock_path)
+                    self.sock = s
 
-                conn = _UConn("localhost", timeout=0.8)
-                conn.request("GET", "/configs", headers={"Host": "localhost", "Connection": "close"})
-                resp = conn.getresponse()
-                body = resp.read().decode("utf-8", errors="ignore") if 200 <= resp.status < 300 else ""
-                conn.close()
-                if body:
-                    data = json.loads(body)
-                    port = _valid_port(data.get("mixed-port")) or _valid_port(data.get("port"))
-                    if port:
-                        return port
-            except Exception:
-                pass
+            conn = _UConn("localhost", timeout=0.8)
+            conn.request("GET", "/configs", headers={"Host": "localhost", "Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="ignore") if 200 <= resp.status < 300 else ""
+            conn.close()
+            if body:
+                data = json.loads(body)
+                port = _valid_port(data.get("mixed-port")) or _valid_port(data.get("port"))
+                if port:
+                    return port
+        except Exception:
+            pass
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     bases: List[str] = []
@@ -179,8 +256,7 @@ def resolve_proxy_port(cfg: Dict[str, Any], explicit_port: int = 0) -> int:
 
     push(_query_live_mihomo_port(str(cfg.get("clash_api_url") or "http://127.0.0.1:9097"), str(cfg.get("clash_api_secret") or "")))
     push(_read_scutil_loopback_port(excluded))
-    for raw_path in CLASH_CONFIG_CANDIDATES:
-        path = Path(os.path.expanduser(raw_path))
+    for path in _expand_config_candidates():
         try:
             if path.is_file():
                 for p in _parse_yaml_proxy_ports(path.read_text(encoding="utf-8", errors="ignore")):

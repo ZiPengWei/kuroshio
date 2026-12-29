@@ -1058,7 +1058,7 @@ pub fn collect_overview(
                 "title": "Clash / Mihomo 订阅（CF 加速防封）",
                 "badge": "推荐",
                 "url": payload["meta"]["sub_url_cf"],
-                "clients": "Clash Verge Rev / Mihomo Party / FlClash / Stash / OpenClash / CMFA",
+                "clients": "Clash Verge Rev / Clash Party (Mihomo Party) / FlClash / Stash / OpenClash / CMFA",
             },
             {
                 "id": "nodes_cf",
@@ -1072,7 +1072,7 @@ pub fn collect_overview(
                 "title": "Clash / Mihomo 订阅（落地源站直连）",
                 "badge": "直连备用",
                 "url": payload["meta"]["sub_url_direct"],
-                "clients": "Clash Verge Rev / Mihomo Party / Stash / OpenClash",
+                "clients": "Clash Verge Rev / Clash Party (Mihomo Party) / Stash / OpenClash",
             },
             {
                 "id": "nodes_direct",

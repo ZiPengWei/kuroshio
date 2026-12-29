@@ -186,9 +186,55 @@ def parse_host_port(authority: str, default_port: int) -> Tuple[str, int]:
 CLASH_CONFIG_CANDIDATES = (
     "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
     "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
+    "~/Library/Application Support/mihomo-party/work/config.yaml",
+    "~/Library/Application Support/mihomo-party/mihomo.yaml",
+    "~/Library/Application Support/clash-party/work/config.yaml",
+    "~/Library/Application Support/clash-party/mihomo.yaml",
+    "~/.config/mihomo-party/work/config.yaml",
+    "~/.config/mihomo-party/mihomo.yaml",
+    "~/.config/clash-party/work/config.yaml",
+    "~/.config/clash-party/mihomo.yaml",
     "~/.config/mihomo/config.yaml",
 )
+CLASH_PARTY_WORK_GLOBS = (
+    "~/Library/Application Support/mihomo-party/work/*/config.yaml",
+    "~/Library/Application Support/clash-party/work/*/config.yaml",
+    "~/.config/mihomo-party/work/*/config.yaml",
+    "~/.config/clash-party/work/*/config.yaml",
+)
 DISCOVERY_CACHE_TTL_SEC = 5.0
+
+
+def _is_party_sock_name(name: str) -> bool:
+    low = name.lower()
+    if not low.endswith(".sock") or "helper" in low:
+        return False
+    return low.startswith(("mihomo-party", "clash-party"))
+
+
+def _file_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _expand_config_candidates() -> List[Path]:
+    paths: List[Path] = []
+    seen = set()
+    for raw_path in CLASH_CONFIG_CANDIDATES:
+        p = os.path.expanduser(raw_path)
+        if p not in seen:
+            seen.add(p)
+            paths.append(Path(p))
+    dynamic_party: List[str] = []
+    for pat in CLASH_PARTY_WORK_GLOBS:
+        dynamic_party.extend(glob.glob(os.path.expanduser(pat)))
+    for p in sorted(set(dynamic_party), key=_file_mtime, reverse=True):
+        if p not in seen:
+            seen.add(p)
+            paths.append(Path(p))
+    return paths
 
 
 def _valid_port(val: Any) -> Optional[int]:
@@ -228,8 +274,7 @@ def parse_yaml_proxy_ports(text: str) -> List[int]:
 
 def read_clash_configured_ports() -> List[int]:
     ports: List[int] = []
-    for raw_path in CLASH_CONFIG_CANDIDATES:
-        path = Path(os.path.expanduser(raw_path))
+    for path in _expand_config_candidates():
         try:
             if not path.is_file():
                 continue
@@ -242,16 +287,46 @@ def read_clash_configured_ports() -> List[int]:
     return ports
 
 
+def _collect_mihomo_socket_candidates() -> List[str]:
+    raw_cands: List[str] = []
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    tmp_dir = tempfile.gettempdir()
+    raw_cands.extend([
+        f"/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock",
+        os.path.join(tmp_dir, "verge-mihomo.sock"),
+    ])
+    raw_cands.extend(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
+    raw_cands.extend(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
+
+    for base in {"/tmp", tmp_dir}:
+        try:
+            for name in os.listdir(base):
+                if _is_party_sock_name(name):
+                    raw_cands.append(os.path.join(base, name))
+        except OSError:
+            continue
+    for path in glob.glob("/run/clash-party/*.sock"):
+        if "helper" not in os.path.basename(path).lower():
+            raw_cands.append(path)
+
+    existing = [p for p in dict.fromkeys(raw_cands) if os.path.exists(p)]
+    return sorted(existing, key=lambda p: (_file_mtime(p), p), reverse=True)
+
+
+def _pick_live_unix_socket(candidates: List[str]) -> Optional[str]:
+    for sock_path in sorted(candidates, key=lambda p: (_file_mtime(p), p), reverse=True):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.3)
+                s.connect(sock_path)
+            return sock_path
+        except OSError:
+            continue
+    return None
+
+
 def _find_mihomo_socket() -> Optional[str]:
-    if platform.system() != "Darwin":
-        return None
-    candidates = [
-        f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock",
-        os.path.join(tempfile.gettempdir(), "verge-mihomo.sock"),
-    ]
-    candidates += sorted(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
-    candidates += sorted(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
-    return next((p for p in candidates if os.path.exists(p)), None)
+    return _pick_live_unix_socket(_collect_mihomo_socket_candidates())
 
 
 def _extract_mihomo_port(payload: str) -> Optional[int]:

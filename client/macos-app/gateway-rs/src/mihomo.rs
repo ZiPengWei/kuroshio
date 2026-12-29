@@ -1,7 +1,8 @@
 use std::fs;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -97,29 +98,94 @@ fn reset_global_traffic_sampler() {
     *sampler_cell().lock() = None;
 }
 
-pub fn find_mihomo_socket() -> Option<PathBuf> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MihomoClientKind {
+    ClashVerge,
+    ClashParty,
+    Unknown,
+}
+
+impl MihomoClientKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            MihomoClientKind::ClashVerge => "Clash Verge",
+            MihomoClientKind::ClashParty => "Clash Party",
+            MihomoClientKind::Unknown => "Mihomo",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MihomoClientPaths {
+    #[allow(dead_code)]
+    pub kind: MihomoClientKind,
+    #[allow(dead_code)]
+    pub data_dir: PathBuf,
+    pub profiles_index: PathBuf,
+    pub profiles_dir: PathBuf,
+    pub runtime_yaml: PathBuf,
+    pub config_yamls: Vec<PathBuf>,
+    pub ruleset_dirs: Vec<PathBuf>,
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|p| p == &path) {
+        list.push(path);
+    }
+}
+
+pub fn is_party_mihomo_sock_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if !low.ends_with(".sock") || low.contains("helper") {
+        return false;
+    }
+    low.starts_with("mihomo-party") || low.starts_with("clash-party")
+}
+
+fn file_mtime(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn push_sock_candidate(
+    out: &mut Vec<(PathBuf, MihomoClientKind, SystemTime)>,
+    path: PathBuf,
+    kind: MihomoClientKind,
+) {
+    if !path.exists() || out.iter().any(|(p, _, _)| p == &path) {
+        return;
+    }
+    let mtime = file_mtime(&path);
+    out.push((path, kind, mtime));
+}
+
+fn collect_socket_candidates() -> Vec<(PathBuf, MihomoClientKind, SystemTime)> {
+    let mut cands = Vec::new();
     let uid = unsafe { libc::getuid() };
-    let primary = PathBuf::from(format!(
-        "/var/run/clash-verge-service/users/{}/verge-mihomo.sock",
-        uid
-    ));
-    if primary.exists() {
-        return Some(primary);
-    }
-    let tmp_sock = std::env::temp_dir().join("verge-mihomo.sock");
-    if tmp_sock.exists() {
-        return Some(tmp_sock);
-    }
+
+    // 1) Clash Verge Rev 候选
+    push_sock_candidate(
+        &mut cands,
+        PathBuf::from(format!(
+            "/var/run/clash-verge-service/users/{}/verge-mihomo.sock",
+            uid
+        )),
+        MihomoClientKind::ClashVerge,
+    );
+    push_sock_candidate(
+        &mut cands,
+        std::env::temp_dir().join("verge-mihomo.sock"),
+        MihomoClientKind::ClashVerge,
+    );
     let users_dir = Path::new("/var/run/clash-verge-service/users");
     if let Ok(rd) = fs::read_dir(users_dir) {
-        let mut entries: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path().join("verge-mihomo.sock"))
-            .filter(|p| p.exists())
-            .collect();
-        entries.sort();
-        if let Some(first) = entries.into_iter().next() {
-            return Some(first);
+        for e in rd.flatten() {
+            push_sock_candidate(
+                &mut cands,
+                e.path().join("verge-mihomo.sock"),
+                MihomoClientKind::ClashVerge,
+            );
         }
     }
     let vf = Path::new("/var/folders");
@@ -127,15 +193,269 @@ pub fn find_mihomo_socket() -> Option<PathBuf> {
         for e1 in rd1.flatten() {
             if let Ok(rd2) = fs::read_dir(e1.path()) {
                 for e2 in rd2.flatten() {
-                    let cand = e2.path().join("T").join("verge-mihomo.sock");
-                    if cand.exists() {
-                        return Some(cand);
-                    }
+                    push_sock_candidate(
+                        &mut cands,
+                        e2.path().join("T").join("verge-mihomo.sock"),
+                        MihomoClientKind::ClashVerge,
+                    );
                 }
             }
         }
     }
+
+    // 2) Clash Party（原 Mihomo Party）候选（严格排除 helper socket）
+    let mut party_dirs = vec![PathBuf::from("/tmp")];
+    let tmp_dir = std::env::temp_dir();
+    if tmp_dir != Path::new("/tmp") {
+        party_dirs.push(tmp_dir);
+    }
+    for dir in party_dirs {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if is_party_mihomo_sock_name(&name) {
+                    push_sock_candidate(&mut cands, p, MihomoClientKind::ClashParty);
+                }
+            }
+        }
+    }
+    let run_party_dir = Path::new("/run/clash-party");
+    if let Ok(rd) = fs::read_dir(run_party_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".sock") && !name.contains("helper") {
+                push_sock_candidate(&mut cands, e.path(), MihomoClientKind::ClashParty);
+            }
+        }
+    }
+
+    cands
+}
+
+fn pick_live_socket(
+    mut candidates: Vec<(PathBuf, MihomoClientKind, SystemTime)>,
+) -> Option<(PathBuf, MihomoClientKind)> {
+    // 按 mtime 降序排列，优先命中最新启动的客户端
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (path, kind, _) in candidates {
+        if StdUnixStream::connect(&path).is_ok() {
+            return Some((path, kind));
+        }
+    }
     None
+}
+
+pub fn find_mihomo_socket_with_kind() -> Option<(PathBuf, MihomoClientKind)> {
+    pick_live_socket(collect_socket_candidates())
+}
+
+pub fn find_mihomo_socket() -> Option<PathBuf> {
+    find_mihomo_socket_with_kind().map(|(p, _)| p)
+}
+
+fn clash_verge_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        expand_home("~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        expand_home("~/.local/share/io.github.clash-verge-rev.clash-verge-rev")
+    }
+}
+
+fn clash_party_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let cands = [
+        "~/Library/Application Support/mihomo-party",
+        "~/Library/Application Support/clash-party",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let cands = ["~/.config/mihomo-party", "~/.config/clash-party"];
+    for raw in cands {
+        let p = expand_home(raw);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    expand_home(cands[0])
+}
+
+fn strip_simple_yaml_scalar(raw: &str) -> String {
+    let val = raw.split('#').next().unwrap_or("").trim();
+    let unquoted = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(val)
+        .trim();
+    if matches!(unquoted.to_ascii_lowercase().as_str(), "null" | "~") {
+        String::new()
+    } else {
+        unquoted.to_string()
+    }
+}
+
+fn parse_clash_party_diff_work_dir(config_yaml_txt: &str) -> bool {
+    for line in config_yaml_txt.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("diffWorkDir:") {
+            return strip_simple_yaml_scalar(rest).eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
+fn parse_yaml_top_current(yaml_txt: &str) -> Option<String> {
+    for line in yaml_txt.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("current:") {
+            let v = strip_simple_yaml_scalar(rest);
+            return (!v.is_empty()).then_some(v);
+        }
+    }
+    None
+}
+
+pub fn resolve_clash_party_runtime_yaml(data_dir: &Path) -> PathBuf {
+    let default_rt = data_dir.join("work").join("config.yaml");
+    let app_cfg = fs::read_to_string(data_dir.join("config.yaml")).unwrap_or_default();
+    if !parse_clash_party_diff_work_dir(&app_cfg) {
+        return default_rt;
+    }
+    let prof_txt = fs::read_to_string(data_dir.join("profile.yaml")).unwrap_or_default();
+    let Some(cur_id) = parse_yaml_top_current(&prof_txt) else {
+        return default_rt;
+    };
+    let safe_id = cur_id.trim();
+    if safe_id.is_empty() || safe_id.contains('/') || safe_id.contains('\\') || safe_id.contains("..") {
+        return default_rt;
+    }
+    let per_profile = data_dir.join("work").join(safe_id).join("config.yaml");
+    if per_profile.exists() {
+        per_profile
+    } else {
+        default_rt
+    }
+}
+
+fn build_verge_paths() -> MihomoClientPaths {
+    let data_dir = clash_verge_data_dir();
+    let runtime_yaml = data_dir.join("clash-verge.yaml");
+    let mut ruleset_dirs = Vec::new();
+    push_unique_path(&mut ruleset_dirs, data_dir.join("ruleset"));
+    MihomoClientPaths {
+        kind: MihomoClientKind::ClashVerge,
+        profiles_index: data_dir.join("profiles.yaml"),
+        profiles_dir: data_dir.join("profiles"),
+        config_yamls: vec![runtime_yaml.clone(), data_dir.join("verge.yaml")],
+        runtime_yaml,
+        ruleset_dirs,
+        data_dir,
+    }
+}
+
+fn build_party_paths() -> MihomoClientPaths {
+    let data_dir = clash_party_data_dir();
+    let runtime_yaml = resolve_clash_party_runtime_yaml(&data_dir);
+    let mut config_yamls = Vec::new();
+    push_unique_path(&mut config_yamls, runtime_yaml.clone());
+    push_unique_path(&mut config_yamls, data_dir.join("mihomo.yaml"));
+    push_unique_path(&mut config_yamls, data_dir.join("work").join("config.yaml"));
+
+    let mut ruleset_dirs = Vec::new();
+    if let Some(parent) = runtime_yaml.parent() {
+        push_unique_path(&mut ruleset_dirs, parent.join("ruleset"));
+    }
+    push_unique_path(&mut ruleset_dirs, data_dir.join("work").join("ruleset"));
+    push_unique_path(&mut ruleset_dirs, data_dir.join("rules"));
+
+    MihomoClientPaths {
+        kind: MihomoClientKind::ClashParty,
+        profiles_index: data_dir.join("profile.yaml"),
+        profiles_dir: data_dir.join("profiles"),
+        runtime_yaml,
+        config_yamls,
+        ruleset_dirs,
+        data_dir,
+    }
+}
+
+pub fn detect_active_client_kind() -> MihomoClientKind {
+    if let Some((_, kind)) = find_mihomo_socket_with_kind() {
+        return kind;
+    }
+    let verge_idx = clash_verge_data_dir().join("profiles.yaml");
+    let party_idx = clash_party_data_dir().join("profile.yaml");
+    let v_ok = verge_idx.is_file();
+    let p_ok = party_idx.is_file();
+    match (v_ok, p_ok) {
+        (true, false) => MihomoClientKind::ClashVerge,
+        (false, true) => MihomoClientKind::ClashParty,
+        (true, true) => {
+            if file_mtime(&party_idx) > file_mtime(&verge_idx) {
+                MihomoClientKind::ClashParty
+            } else {
+                MihomoClientKind::ClashVerge
+            }
+        }
+        (false, false) => MihomoClientKind::Unknown,
+    }
+}
+
+pub fn active_client_paths() -> MihomoClientPaths {
+    match detect_active_client_kind() {
+        MihomoClientKind::ClashParty => build_party_paths(),
+        MihomoClientKind::ClashVerge | MihomoClientKind::Unknown => build_verge_paths(),
+    }
+}
+
+pub fn ordered_runtime_yaml_candidates() -> Vec<PathBuf> {
+    let verge = build_verge_paths();
+    let party = build_party_paths();
+    let mut out = Vec::new();
+    match detect_active_client_kind() {
+        MihomoClientKind::ClashParty => {
+            push_unique_path(&mut out, party.runtime_yaml);
+            push_unique_path(&mut out, party.data_dir.join("work").join("config.yaml"));
+            push_unique_path(&mut out, verge.runtime_yaml);
+        }
+        _ => {
+            push_unique_path(&mut out, verge.runtime_yaml);
+            push_unique_path(&mut out, party.runtime_yaml);
+            push_unique_path(&mut out, party.data_dir.join("work").join("config.yaml"));
+        }
+    }
+    push_unique_path(&mut out, expand_home("~/.config/mihomo/config.yaml"));
+    out
+}
+
+pub fn ordered_ruleset_dirs() -> Vec<PathBuf> {
+    let verge = build_verge_paths();
+    let party = build_party_paths();
+    let mut out = Vec::new();
+    let (first, second) = match detect_active_client_kind() {
+        MihomoClientKind::ClashParty => (party.ruleset_dirs, verge.ruleset_dirs),
+        _ => (verge.ruleset_dirs, party.ruleset_dirs),
+    };
+    for p in first.into_iter().chain(second) {
+        push_unique_path(&mut out, p);
+    }
+    push_unique_path(&mut out, expand_home("~/.config/mihomo/ruleset"));
+    out
 }
 
 pub async fn mihomo_request(
@@ -329,14 +649,20 @@ pub fn parse_yaml_proxy_ports(text: &str) -> Vec<u16> {
 }
 
 pub fn read_clash_configured_ports() -> Vec<u16> {
-    let candidates = [
-        "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
-        "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
-        "~/.config/mihomo/config.yaml",
-    ];
+    let verge = build_verge_paths();
+    let party = build_party_paths();
+    let mut candidates = Vec::new();
+    let (first, second) = match detect_active_client_kind() {
+        MihomoClientKind::ClashParty => (party.config_yamls, verge.config_yamls),
+        _ => (verge.config_yamls, party.config_yamls),
+    };
+    for p in first.into_iter().chain(second) {
+        push_unique_path(&mut candidates, p);
+    }
+    push_unique_path(&mut candidates, expand_home("~/.config/mihomo/config.yaml"));
+
     let mut ports = Vec::new();
-    for raw in candidates {
-        let path = expand_home(raw);
+    for path in candidates {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
@@ -350,6 +676,7 @@ pub fn read_clash_configured_ports() -> Vec<u16> {
 }
 
 pub async fn query_overview() -> Value {
+    let active_kind = find_mihomo_socket_with_kind().map(|(_, k)| k);
     let (cfg_res, proxy_res, conn_res) = tokio::join!(
         mihomo_request("GET", "/configs", None, 1.5),
         mihomo_request("GET", "/proxies", None, 1.5),
@@ -360,6 +687,7 @@ pub async fn query_overview() -> Value {
         reset_global_traffic_sampler();
         return json!({
             "online": false,
+            "client_name": "",
             "tun_enable": false,
             "mixed_port": 0,
             "active_connections": 0,
@@ -471,6 +799,7 @@ pub async fn query_overview() -> Value {
 
     json!({
         "online": true,
+        "client_name": active_kind.unwrap_or(MihomoClientKind::Unknown).display_name(),
         "mode": mode,
         "tun_enable": tun_enable,
         "mixed_port": mixed_port,
@@ -672,5 +1001,54 @@ port: 17899
         assert_eq!(parse_yaml_proxy_ports(yaml), vec![17897, 17898, 17899]);
         let only_socks = "socks-port: 10808\n  port: 443\n";
         assert!(parse_yaml_proxy_ports(only_socks).is_empty());
+    }
+
+    #[test]
+    fn clash_party_socket_filter_runtime_path_and_live_probe() {
+        assert!(is_party_mihomo_sock_name("mihomo-party-501-12345.sock"));
+        assert!(is_party_mihomo_sock_name("mihomo-party.sock"));
+        assert!(is_party_mihomo_sock_name("clash-party-501-99.sock"));
+        assert!(!is_party_mihomo_sock_name("mihomo-party-helper.sock"));
+        assert!(!is_party_mihomo_sock_name("clash-party-helper.sock"));
+        assert!(!is_party_mihomo_sock_name("helper.sock"));
+        assert!(!is_party_mihomo_sock_name("random.sock"));
+
+        let base = std::env::temp_dir().join(format!("kuroshio-party-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("work").join("prof-abc")).unwrap();
+        fs::write(base.join("work").join("config.yaml"), "mixed-port: 17890\n").unwrap();
+        fs::write(
+            base.join("work").join("prof-abc").join("config.yaml"),
+            "mixed-port: 17891\n",
+        )
+        .unwrap();
+        fs::write(base.join("profile.yaml"), "current: 'prof-abc'\nitems: []\n").unwrap();
+
+        fs::write(base.join("config.yaml"), "diffWorkDir: false\n").unwrap();
+        assert_eq!(
+            resolve_clash_party_runtime_yaml(&base),
+            base.join("work").join("config.yaml")
+        );
+        fs::write(base.join("config.yaml"), "diffWorkDir: true\n").unwrap();
+        assert_eq!(
+            resolve_clash_party_runtime_yaml(&base),
+            base.join("work").join("prof-abc").join("config.yaml")
+        );
+
+        // 创建死 socket（绑定后立即关闭并保留文件）与活跃 socket
+        let dead_sock = base.join("mihomo-party-501-old.sock");
+        {
+            let _l = std::os::unix::net::UnixListener::bind(&dead_sock).unwrap();
+        }
+        let live_sock = base.join("mihomo-party-501-live.sock");
+        let _live_listener = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+        let now = SystemTime::now();
+        let picked = pick_live_socket(vec![
+            (dead_sock, MihomoClientKind::ClashParty, now + Duration::from_secs(60)),
+            (live_sock.clone(), MihomoClientKind::ClashParty, now),
+        ]);
+        assert_eq!(picked, Some((live_sock, MihomoClientKind::ClashParty)));
+        drop(_live_listener);
+        let _ = fs::remove_dir_all(&base);
     }
 }

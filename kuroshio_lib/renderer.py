@@ -1285,6 +1285,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     rules_lines.extend([
         "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,kuroshio-gatewayd)),DIRECT",
         "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,verge-mihomo)),DIRECT",
+        "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo-alpha)),DIRECT",
+        "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo-smart)),DIRECT",
         "  - AND,((IN-TYPE,TUN),(PROCESS-NAME,mihomo)),DIRECT",
     ])
     for ip in node_v4_ips:

@@ -184,7 +184,7 @@ curl -fL "https://github.com/ZiPengWei/kuroshio/releases/latest/download/kuroshi
 | `[notify]` | Optional | `provider` (`none`/`wecom`/`telegram`/`bark`/`dingtalk`/`feishu`/`webhook`) and credentials (also editable live in Ops Console) |
 | `[routing]` | Optional | `direct_bypass_domains`, `landing_locked_domains`, `relay_locked_domains`, `media_apps_via_landing` (keeps video/IM off metered relays) |
 | `[console]` | Optional | `base_path` (default `/console`), `loopback_port` (default `19443`), `https_port` (`9443` loopback Nginx) |
-| `[client]` | Optional | `smart_proxy_port` (`7898`), `ai_accel_port` (`7899`), `hedged_escape_port` (`7895`), `hedge_delay_sec` (`1.35`), `route_aliases` (`anthropic`/`openai`), `upstream_ports` (fallback ports & template default `mixed-port`; clients auto-detect any non-`7897` Mihomo/Clash Verge or system proxy port), `extra_no_proxy` |
+| `[client]` | Optional | `smart_proxy_port` (`7898`), `ai_accel_port` (`7899`), `hedged_escape_port` (`7895`), `hedge_delay_sec` (`1.35`), `route_aliases` (`anthropic`/`openai`), `upstream_ports` (fallback ports & template default `mixed-port`; clients auto-detect any non-`7897` Clash Verge Rev / Clash Party or system proxy port), `extra_no_proxy` |
 | `[secrets]` | Auto-generated | Derived offline by `./deploy.py init` (UUIDs, X25519 Reality keys, Hy2 password, tokens). **Never commit to Git.** |
 
 ---

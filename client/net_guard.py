@@ -3,7 +3,7 @@
 
 Reads ~/.config/kuroshio-client/config.json (zero third-party dependencies).
 - Detects OS network interface / gateway changes (macOS scutil / Linux ip route),
-  purges stale Mihomo/Clash connections via Unix socket (Clash Verge Rev) or REST API,
+  purges stale Mihomo/Clash connections via Unix socket (Clash Verge Rev / Clash Party) or REST API,
   and resets smart_proxy state (/__smart_proxy_reset).
 - On macOS, exports zero-TUN GUI session proxy env vars via `launchctl setenv` and
   idempotently enables macOS Gemini.app's native proxy resolver (`sys_preferences.json`).
@@ -134,16 +134,50 @@ def network_fingerprint() -> str:
         return ""
 
 
+def _is_party_sock_name(name: str) -> bool:
+    low = name.lower()
+    if not low.endswith(".sock") or "helper" in low:
+        return False
+    return low.startswith(("mihomo-party", "clash-party"))
+
+
+def _file_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def find_mihomo_socket() -> Optional[str]:
-    if platform.system() != "Darwin":
-        return None
-    candidates = [
-        f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock",
-        os.path.join(tempfile.gettempdir(), "verge-mihomo.sock"),
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    tmp_dir = tempfile.gettempdir()
+    raw_cands = [
+        f"/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock",
+        os.path.join(tmp_dir, "verge-mihomo.sock"),
     ]
-    candidates += sorted(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
-    candidates += sorted(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
-    return next((p for p in candidates if os.path.exists(p)), None)
+    raw_cands += glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock")
+    raw_cands += glob.glob("/var/folders/*/*/T/verge-mihomo.sock")
+    for base in {"/tmp", tmp_dir}:
+        try:
+            for name in os.listdir(base):
+                if _is_party_sock_name(name):
+                    raw_cands.append(os.path.join(base, name))
+        except OSError:
+            continue
+    for path in glob.glob("/run/clash-party/*.sock"):
+        if "helper" not in os.path.basename(path).lower():
+            raw_cands.append(path)
+
+    existing = [p for p in dict.fromkeys(raw_cands) if os.path.exists(p)]
+    for sock_path in sorted(existing, key=lambda p: (_file_mtime(p), p), reverse=True):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.3)
+                s.connect(sock_path)
+            return sock_path
+        except OSError:
+            continue
+    return None
 
 
 def purge_clash_connections(api_base: str = "http://127.0.0.1:9097", secret: str = "") -> bool:
