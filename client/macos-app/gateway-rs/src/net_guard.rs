@@ -35,6 +35,7 @@ const BULK_LEARN_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 const BULK_LEARN_TTL_SEC: f64 = 7.0 * 86400.0;
 const BULK_POLL_INTERVAL_SEC: Duration = Duration::from_secs(5);
 static LAST_SMART_PORT: AtomicU16 = AtomicU16::new(7898);
+static LAST_UPSTREAM_PORT: AtomicU16 = AtomicU16::new(0);
 
 const BULK_SKIP_HOST_SUFFIXES: &[&str] = &[
     "google.com",
@@ -1480,7 +1481,33 @@ pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
     {
         return;
     }
-    let upstreams = &state.cfg.client.upstream_ports;
+    let hedge_port = state.cfg.client.hedged_escape_port;
+    let mut upstreams: Vec<u16> = state
+        .cfg
+        .client
+        .upstream_ports
+        .iter()
+        .copied()
+        .filter(|&p| p > 0 && p != smart_port && p != hedge_port)
+        .collect();
+    if let Some(live_port) = crate::mihomo::query_live_proxy_port().await {
+        if live_port > 0
+            && live_port != smart_port
+            && live_port != hedge_port
+            && !upstreams.contains(&live_port)
+        {
+            upstreams.push(live_port);
+        }
+    }
+    for cfg_port in crate::mihomo::read_clash_configured_ports() {
+        if cfg_port > 0
+            && cfg_port != smart_port
+            && cfg_port != hedge_port
+            && !upstreams.contains(&cfg_port)
+        {
+            upstreams.push(cfg_port);
+        }
+    }
     let is_managed_port = |p: u16| p == smart_port || upstreams.contains(&p);
     let any_upstream = (http_en && upstreams.contains(&http_port))
         || (https_en && upstreams.contains(&https_port))
@@ -1491,6 +1518,15 @@ pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
     if !all_managed {
         return;
     }
+    let captured_prev_port = if http_en && upstreams.contains(&http_port) {
+        Some(http_port)
+    } else if https_en && upstreams.contains(&https_port) {
+        Some(https_port)
+    } else if socks_en && upstreams.contains(&socks_port) {
+        Some(socks_port)
+    } else {
+        None
+    };
     let Some(service) = resolve_active_network_service().await else {
         return;
     };
@@ -1570,6 +1606,13 @@ pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
         return;
     }
 
+    if let Some(prev_port) = captured_prev_port {
+        LAST_UPSTREAM_PORT.store(prev_port, Ordering::Relaxed);
+        state
+            .smart
+            .remember_upstream("127.0.0.1".to_string(), prev_port);
+    }
+
     let port_s = smart_port.to_string();
     let mut ok = true;
     ok &= run_networksetup(&["-setwebproxy".into(), service.clone(), "127.0.0.1".into(), port_s.clone()]).await;
@@ -1597,8 +1640,45 @@ pub async fn ensure_macos_system_proxy(state: &Arc<AppState>) {
     }
 }
 
-pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<LogHub>) {
-    let mihomo_open = is_tcp_port_open("127.0.0.1", fallback_port, 250).await;
+pub async fn resolve_shutdown_fallback_port(state: &Arc<AppState>) -> Option<u16> {
+    let smart_port = state.cfg.smart_port;
+    let hedge_port = state.cfg.client.hedged_escape_port;
+    let mut candidates: Vec<u16> = Vec::new();
+    let mut push_cand = |p: u16| {
+        if p > 0 && p != smart_port && p != hedge_port && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(live) = crate::mihomo::query_live_proxy_port().await {
+        push_cand(live);
+    }
+    push_cand(LAST_UPSTREAM_PORT.load(Ordering::Relaxed));
+    if let Some((host, port)) = state.smart.current_upstream() {
+        if is_loopback_proxy_host(&host) {
+            push_cand(port);
+        }
+    }
+    for p in crate::mihomo::read_clash_configured_ports() {
+        push_cand(p);
+    }
+    for &p in &state.cfg.client.upstream_ports {
+        push_cand(p);
+    }
+
+    for p in candidates {
+        if is_tcp_port_open("127.0.0.1", p, 250).await {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: Option<u16>, log: &Arc<LogHub>) {
+    let active_fallback = match fallback_port {
+        Some(p) if p > 0 && is_tcp_port_open("127.0.0.1", p, 250).await => Some(p),
+        _ => None,
+    };
     let smart_port = LAST_SMART_PORT.load(Ordering::Relaxed);
     let pm = read_scutil_proxy().await;
     let on_smart = (pm.get("HTTPEnable").map(|s| s.as_str()) == Some("1")
@@ -1609,8 +1689,8 @@ pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<Log
             && pm.get("SOCKSPort").and_then(|s| s.parse::<u16>().ok()) == Some(smart_port));
     if on_smart {
         if let Some(service) = resolve_active_network_service().await {
-            if mihomo_open {
-                let fp = fallback_port.to_string();
+            if let Some(port) = active_fallback {
+                let fp = port.to_string();
                 let _ = run_networksetup(&["-setwebproxy".into(), service.clone(), "127.0.0.1".into(), fp.clone()]).await;
                 let _ = run_networksetup(&["-setsecurewebproxy".into(), service.clone(), "127.0.0.1".into(), fp.clone()]).await;
                 let _ = run_networksetup(&["-setsocksfirewallproxy".into(), service.clone(), "127.0.0.1".into(), fp]).await;
@@ -1618,7 +1698,7 @@ pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<Log
                     "net_guard",
                     format!(
                         "Shutdown cleanup: stepped macOS System Proxy ({}) back to 127.0.0.1:{}",
-                        service, fallback_port
+                        service, port
                     ),
                 );
             } else {
@@ -1628,15 +1708,15 @@ pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<Log
                 log.info(
                     "net_guard",
                     format!(
-                        "Shutdown cleanup: disabled macOS System Proxy ({}) because 127.0.0.1:{} is closed",
-                        service, fallback_port
+                        "Shutdown cleanup: disabled macOS System Proxy ({}) because no upstream proxy port is open",
+                        service
                     ),
                 );
             }
         }
     }
-    if mihomo_open {
-        let fallback_url = format!("http://127.0.0.1:{}", fallback_port);
+    if let Some(port) = active_fallback {
+        let fallback_url = format!("http://127.0.0.1:{}", port);
         for &k in PROXY_ENV_KEYS {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -1669,10 +1749,7 @@ pub async fn cleanup_gui_proxy_env_on_shutdown(fallback_port: u16, log: &Arc<Log
         }
         log.info(
             "net_guard",
-            format!(
-                "Shutdown cleanup: unset GUI proxy env (127.0.0.1:{} closed)",
-                fallback_port
-            ),
+            "Shutdown cleanup: unset GUI proxy env (no upstream proxy port open)",
         );
     }
 }
@@ -2665,6 +2742,10 @@ async fn merge_and_reload_subscription(
 
     let preserve_keys = [
         "mixed-port",
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
         "external-controller",
         "external-controller-unix",
         "secret",

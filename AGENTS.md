@@ -9,7 +9,7 @@
   - `gateway-rs`：`cd client/macos-app/gateway-rs && cargo test`。
   - Python 编排与服务端脚本：`python3 -m unittest discover -s tests -p 'test_*.py'`。
   - 敏感信息扫描（必跑）：`python3 scripts/check_secrets.py` 必须 `0 findings`；单测占位数据一律使用 `synthetic-*`、`/tmp/...`、`example.invalid` 等明确非敏感值。
-- **本地全量构建并上传 GitHub Release（默认发版路径，禁用慢速云端打包）**：仅在用户明确要求发版/发布时执行。因 GitHub Actions macOS/musl 发版流水线排队与构包过慢，后续发版**一律在本机完成全部资产构建与校验，再通过 `gh release create` 直接上传至 GitHub Release**：
+- **本地全量构建并上传 GitHub Release（默认发版路径，禁用慢速云端打包）**：仅在用户明确要求发版/发布时执行。因 GitHub Actions macOS/musl 发版流水线排队与构包过慢，`.github/workflows/ci-release.yml` 已关闭 `v*` 标签及日常 `push`/`pull_request` 的自动云端打包（仅保留手动 `workflow_dispatch` 应急入口），后续发版**一律在本机完成全部资产构建与校验，再通过 `gh release create` 直接上传至 GitHub Release**（推荐直接运行 `bash scripts/release_local.sh v<ver>`，支持 `--build-only` 干跑）：
   1. 统一递增 9 处版本号并补齐双语 `CHANGELOG.md`（`kuroshio_lib/__init__.py`、`console-rs/Cargo.{toml,lock}`、`client/macos-app/gateway-rs/Cargo.{toml,lock}`、`console-rs/index.html`、`client/macos-app/build-app.sh` 的 `CFBundleShortVersionString`/`CFBundleVersion`、`tests/test_kuroshio.py` 双语提取断言），跑通全量 Python/Rust 单测、JS 语法校验与 `scripts/check_secrets.py`（`0 findings`）。
   2. 在本机并行构建全套发布资产与 `.sha256`：
      - macOS App：`bash client/macos-app/build-app.sh --no-install --package`（产出 `Kuroshio-Gateway-macOS-arm64.{dmg,zip}` 及 `.sha256`，并通过 `codesign --verify --deep --strict`）；

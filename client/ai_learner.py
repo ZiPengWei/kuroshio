@@ -7,17 +7,195 @@ and publishes optimal 0%-loss route choices to {console_base_url}/api/ai-routes/
 """
 
 import argparse
+import glob
+import http.client
 import json
 import os
+import platform
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 CONFIG_PATH = Path(os.environ.get("KUROSHIO_CLIENT_CONFIG", os.path.expanduser("~/.config/kuroshio-client/config.json")))
+CLASH_CONFIG_CANDIDATES = (
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
+    "~/.config/mihomo/config.yaml",
+)
+
+
+def _valid_port(val: Any) -> Optional[int]:
+    if isinstance(val, bool):
+        return None
+    try:
+        p = int(str(val).strip().strip('"').strip("'"))
+    except (TypeError, ValueError):
+        return None
+    return p if 1 <= p <= 65535 else None
+
+
+def _is_port_open(port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _parse_yaml_proxy_ports(text: str) -> List[int]:
+    found: Dict[str, int] = {}
+    for raw in text.splitlines():
+        if raw.startswith((" ", "\t")):
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or ":" not in raw:
+            continue
+        key, rest = raw.split(":", 1)
+        k = key.strip()
+        if k not in ("mixed-port", "verge_mixed_port", "port"):
+            continue
+        port = _valid_port(rest.split("#", 1)[0])
+        if port and k not in found:
+            found[k] = port
+    out: List[int] = []
+    for k in ("mixed-port", "verge_mixed_port", "port"):
+        p = found.get(k)
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _query_live_mihomo_port(api_base: str = "http://127.0.0.1:9097", secret: str = "") -> Optional[int]:
+    if platform.system() == "Darwin":
+        sock_cands = [
+            f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock",
+            os.path.join(tempfile.gettempdir(), "verge-mihomo.sock"),
+        ]
+        sock_cands += sorted(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
+        sock_cands += sorted(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
+        sock_path = next((p for p in sock_cands if os.path.exists(p)), None)
+        if sock_path:
+            try:
+                class _UConn(http.client.HTTPConnection):
+                    def connect(self) -> None:
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s.settimeout(0.8)
+                        s.connect(sock_path)
+                        self.sock = s
+
+                conn = _UConn("localhost", timeout=0.8)
+                conn.request("GET", "/configs", headers={"Host": "localhost", "Connection": "close"})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="ignore") if 200 <= resp.status < 300 else ""
+                conn.close()
+                if body:
+                    data = json.loads(body)
+                    port = _valid_port(data.get("mixed-port")) or _valid_port(data.get("port"))
+                    if port:
+                        return port
+            except Exception:
+                pass
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    bases: List[str] = []
+    for cand in (api_base, "http://127.0.0.1:9097", "http://127.0.0.1:9090"):
+        b = str(cand or "").strip().rstrip("/")
+        if b and b not in bases:
+            bases.append(b)
+    for base in bases:
+        try:
+            headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+            req = urllib.request.Request(f"{base}/configs", headers=headers, method="GET")
+            with opener.open(req, timeout=0.8) as resp:
+                if 200 <= resp.getcode() < 300:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    port = _valid_port(data.get("mixed-port")) or _valid_port(data.get("port"))
+                    if port:
+                        return port
+        except Exception:
+            continue
+    return None
+
+
+def _read_scutil_loopback_port(excluded_ports: set) -> Optional[int]:
+    if platform.system() != "Darwin":
+        return None
+    try:
+        r = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0:
+            return None
+    except Exception:
+        return None
+    kv: Dict[str, str] = {}
+    in_exc = False
+    for line in r.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("ExceptionsList"):
+            in_exc = True
+            continue
+        if in_exc:
+            if s == "}":
+                in_exc = False
+            continue
+        if ":" in s:
+            k, v = s.split(":", 1)
+            kv[k.strip()] = v.strip()
+    for en_k, host_k, port_k in (("HTTPEnable", "HTTPProxy", "HTTPPort"), ("HTTPSEnable", "HTTPSProxy", "HTTPSPort")):
+        if kv.get(en_k) == "1":
+            h = kv.get(host_k, "").strip().lower()
+            p = _valid_port(kv.get(port_k))
+            if h in ("127.0.0.1", "localhost", "::1") and p and p not in excluded_ports:
+                return p
+    return None
+
+
+def resolve_proxy_port(cfg: Dict[str, Any], explicit_port: int = 0) -> int:
+    """按优先级自动解析本地 HTTP/mixed 代理端口，兼容任意非 7897 端口。"""
+    exp = _valid_port(explicit_port)
+    if exp:
+        return exp
+
+    smart_port = _valid_port(cfg.get("smart_proxy_port"))
+    hedge_port = _valid_port(cfg.get("hedged_escape_port"))
+    excluded = {p for p in (smart_port, hedge_port) if p}
+
+    configured_upstreams: List[int] = []
+    for item in cfg.get("upstream_ports") or [7897, 7890]:
+        p = _valid_port(item)
+        if p and p not in configured_upstreams:
+            configured_upstreams.append(p)
+
+    candidates: List[int] = []
+
+    def push(p: Optional[int]) -> None:
+        if p and p not in excluded and p not in candidates:
+            candidates.append(p)
+
+    push(_query_live_mihomo_port(str(cfg.get("clash_api_url") or "http://127.0.0.1:9097"), str(cfg.get("clash_api_secret") or "")))
+    push(_read_scutil_loopback_port(excluded))
+    for raw_path in CLASH_CONFIG_CANDIDATES:
+        path = Path(os.path.expanduser(raw_path))
+        try:
+            if path.is_file():
+                for p in _parse_yaml_proxy_ports(path.read_text(encoding="utf-8", errors="ignore")):
+                    push(p)
+        except OSError:
+            continue
+    for p in configured_upstreams:
+        push(p)
+
+    for p in candidates:
+        if _is_port_open(p):
+            return p
+    if smart_port and _is_port_open(smart_port):
+        return smart_port
+    return configured_upstreams[0] if configured_upstreams else 7897
 
 
 def load_config() -> Dict[str, Any]:
@@ -77,6 +255,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Kuroshio AI API route learner")
     parser.add_argument("domain", help="Third-party AI API domain to benchmark and register (e.g. api.example.org)")
     parser.add_argument("--route", choices=("auto", "landing_first", "relay_direct", "cf_opt", "direct"), default="auto")
+    parser.add_argument("--proxy-port", type=int, default=0, help="Explicit local HTTP/mixed proxy port (0 = auto-detect)")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -92,7 +271,7 @@ def main() -> int:
         return 0 if ok else 1
 
     d_ok, d_rtt = probe_direct_tls(dom)
-    p_port = int((cfg.get("upstream_ports") or [7897])[0])
+    p_port = resolve_proxy_port(cfg, explicit_port=args.proxy_port)
     p_ok, p_rtt = probe_via_http_proxy(p_port, dom)
 
     if d_ok and (not p_ok or d_rtt <= p_rtt * 0.85):

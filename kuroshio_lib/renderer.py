@@ -1692,10 +1692,12 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
     deduped_rules = list(dict.fromkeys(rules_lines[rules_hdr_idx + 1 :]))
     rules_lines = rules_lines[: rules_hdr_idx + 1] + deduped_rules
 
+    upstreams = (cfg.get("client") or {}).get("upstream_ports") or [7897]
+    default_mixed_port = int(upstreams[0]) if upstreams else 7897
     header = f"""# {cfg['project']['sub_profile_name']} Clash / Mihomo Subscription Template
 # Kuroshio-Relay-Mode: {'normal' if has_relays else 'solo'}
 # Mode: {'Multi-Relay Pool (' + str(len(cfg['relays'])) + ' relays)' if has_relays else 'Single Landing Node'}
-mixed-port: 7897
+mixed-port: {default_mixed_port}
 allow-lan: false
 mode: rule
 log-level: warning

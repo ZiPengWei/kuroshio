@@ -14,14 +14,21 @@ Reads ~/.config/kuroshio-client/config.json (zero third-party dependencies).
 """
 
 import asyncio
+import glob
+import http.client
 import ipaddress
 import json
 import os
+import platform
 import signal
+import socket
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 CONFIG_PATH = Path(
@@ -176,18 +183,195 @@ def parse_host_port(authority: str, default_port: int) -> Tuple[str, int]:
     return a, default_port
 
 
+CLASH_CONFIG_CANDIDATES = (
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+    "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
+    "~/.config/mihomo/config.yaml",
+)
+DISCOVERY_CACHE_TTL_SEC = 5.0
+
+
+def _valid_port(val: Any) -> Optional[int]:
+    if isinstance(val, bool):
+        return None
+    try:
+        p = int(str(val).strip().strip('"').strip("'"))
+    except (TypeError, ValueError):
+        return None
+    return p if 1 <= p <= 65535 else None
+
+
+def parse_yaml_proxy_ports(text: str) -> List[int]:
+    """解析 Clash/Mihomo/Verge 顶层 HTTP/mixed 端口（忽略缩进字段、注释与 socks-port）。"""
+    found: Dict[str, int] = {}
+    for raw in text.splitlines():
+        if raw.startswith((" ", "\t")):
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or ":" not in raw:
+            continue
+        key, rest = raw.split(":", 1)
+        k = key.strip()
+        if k not in ("mixed-port", "verge_mixed_port", "port"):
+            continue
+        val_part = rest.split("#", 1)[0].strip()
+        port = _valid_port(val_part)
+        if port and k not in found:
+            found[k] = port
+    out: List[int] = []
+    for k in ("mixed-port", "verge_mixed_port", "port"):
+        p = found.get(k)
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def read_clash_configured_ports() -> List[int]:
+    ports: List[int] = []
+    for raw_path in CLASH_CONFIG_CANDIDATES:
+        path = Path(os.path.expanduser(raw_path))
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for p in parse_yaml_proxy_ports(text):
+            if p not in ports:
+                ports.append(p)
+    return ports
+
+
+def _find_mihomo_socket() -> Optional[str]:
+    if platform.system() != "Darwin":
+        return None
+    candidates = [
+        f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock",
+        os.path.join(tempfile.gettempdir(), "verge-mihomo.sock"),
+    ]
+    candidates += sorted(glob.glob("/var/run/clash-verge-service/users/*/verge-mihomo.sock"))
+    candidates += sorted(glob.glob("/var/folders/*/*/T/verge-mihomo.sock"))
+    return next((p for p in candidates if os.path.exists(p)), None)
+
+
+def _extract_mihomo_port(payload: str) -> Optional[int]:
+    try:
+        data = json.loads(payload)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _valid_port(data.get("mixed-port")) or _valid_port(data.get("port"))
+
+
+def query_live_mihomo_port(api_base: str = "http://127.0.0.1:9097", secret: str = "") -> Optional[int]:
+    sock_path = _find_mihomo_socket()
+    if sock_path:
+        try:
+            class _UConn(http.client.HTTPConnection):
+                def connect(self) -> None:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.8)
+                    s.connect(sock_path)
+                    self.sock = s
+
+            conn = _UConn("localhost", timeout=0.8)
+            conn.request("GET", "/configs", headers={"Host": "localhost", "Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="ignore") if 200 <= resp.status < 300 else ""
+            conn.close()
+            port = _extract_mihomo_port(body)
+            if port:
+                return port
+        except Exception:
+            pass
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    bases = []
+    for cand in (api_base, "http://127.0.0.1:9097", "http://127.0.0.1:9090"):
+        b = str(cand or "").strip().rstrip("/")
+        if b and b not in bases:
+            bases.append(b)
+    for base in bases:
+        try:
+            headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+            req = urllib.request.Request(f"{base}/configs", headers=headers, method="GET")
+            with opener.open(req, timeout=0.8) as resp:
+                if 200 <= resp.getcode() < 300:
+                    port = _extract_mihomo_port(resp.read().decode("utf-8", errors="ignore"))
+                    if port:
+                        return port
+        except Exception:
+            continue
+    return None
+
+
+def read_scutil_proxy_endpoint() -> Optional[Tuple[str, int]]:
+    if platform.system() != "Darwin":
+        return None
+    try:
+        r = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0:
+            return None
+    except Exception:
+        return None
+    kv: Dict[str, str] = {}
+    in_exc = False
+    for line in r.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("ExceptionsList"):
+            in_exc = True
+            continue
+        if in_exc:
+            if s == "}":
+                in_exc = False
+            continue
+        if ":" in s:
+            k, v = s.split(":", 1)
+            kv[k.strip()] = v.strip()
+    if kv.get("HTTPEnable") == "1":
+        h, p = kv.get("HTTPProxy", "").strip(), _valid_port(kv.get("HTTPPort"))
+        if h and p:
+            return h, p
+    if kv.get("HTTPSEnable") == "1":
+        h, p = kv.get("HTTPSProxy", "").strip(), _valid_port(kv.get("HTTPSPort"))
+        if h and p:
+            return h, p
+    return None
+
+
+def _normalize_endpoint(endpoint: Union[int, Tuple[str, int]]) -> Tuple[str, int]:
+    if isinstance(endpoint, tuple):
+        return endpoint[0], int(endpoint[1])
+    return "127.0.0.1", int(endpoint)
+
+
+def _format_endpoint(endpoint: Tuple[str, int]) -> str:
+    return format_host_port(endpoint[0], endpoint[1])
+
+
 class ProxyState:
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg
         self.listen_port = int(cfg.get("smart_proxy_port", 7898))
         self.escape_port = int(cfg.get("hedged_escape_port") or 0)
         self.hedge_delay = max(0.1, float(cfg.get("hedge_delay_sec", 1.35)))
-        self.upstream_ports = [int(p) for p in (cfg.get("upstream_ports") or [7897, 7890]) if int(p) != self.listen_port]
+        self.clash_api_url = str(cfg.get("clash_api_url") or "http://127.0.0.1:9097")
+        self.clash_api_secret = str(cfg.get("clash_api_secret") or "")
+        self.upstream_ports = [
+            int(p)
+            for p in (cfg.get("upstream_ports") or [7897, 7890])
+            if 1 <= int(p) <= 65535 and int(p) != self.listen_port and int(p) != self.escape_port
+        ]
         self.extra_no_proxy = list(cfg.get("extra_no_proxy") or [])
         self.base_domain = str(cfg.get("base_domain") or "")
         self.started_at = time.time()
         self.upstream_state = "healthy"
-        self.last_upstream: Optional[int] = self.upstream_ports[0] if self.upstream_ports else None
+        self.remembered_upstream: Optional[Tuple[str, int]] = None
+        self.last_upstream: Optional[Tuple[str, int]] = (
+            ("127.0.0.1", self.upstream_ports[0]) if self.upstream_ports else None
+        )
+        self._discovery_cached_at: float = 0.0
         self.direct_cache: Dict[str, float] = {}
         self.stats = {
             "proxied": 0,
@@ -197,17 +381,73 @@ class ProxyState:
             "failed": 0,
         }
 
-    async def pick_active_upstream(self) -> Optional[int]:
-        for port in self.upstream_ports:
-            try:
-                _, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=0.25)
-                w.close()
-                await w.wait_closed()
-                self.last_upstream = port
+    def _is_forbidden_upstream(self, host: str, port: int) -> bool:
+        if port <= 0 or port > 65535:
+            return True
+        is_loop = _normalize_host(host) in ("127.0.0.1", "localhost", "::1")
+        if is_loop and (port == self.listen_port or (self.escape_port and port == self.escape_port)):
+            return True
+        return False
+
+    def discover_upstream_candidates(self) -> List[Tuple[str, int]]:
+        cands: List[Tuple[str, int]] = []
+
+        def add(host: str, port: int) -> None:
+            ep = (host, int(port))
+            if not self._is_forbidden_upstream(ep[0], ep[1]) and ep not in cands:
+                cands.append(ep)
+
+        scutil_ep = read_scutil_proxy_endpoint()
+        if scutil_ep:
+            add(scutil_ep[0], scutil_ep[1])
+
+        live_port = query_live_mihomo_port(self.clash_api_url, self.clash_api_secret)
+        if live_port:
+            add("127.0.0.1", live_port)
+
+        for p in read_clash_configured_ports():
+            add("127.0.0.1", p)
+
+        if self.remembered_upstream:
+            add(self.remembered_upstream[0], self.remembered_upstream[1])
+
+        for p in self.upstream_ports:
+            add("127.0.0.1", p)
+
+        return cands
+
+    async def _is_endpoint_open(self, ep: Tuple[str, int], timeout: float = 0.25) -> bool:
+        try:
+            _, w = await asyncio.wait_for(asyncio.open_connection(ep[0], ep[1]), timeout=timeout)
+            w.close()
+            await w.wait_closed()
+            return True
+        except Exception:
+            return False
+
+    async def pick_active_upstream(self) -> Optional[Tuple[str, int]]:
+        now = time.monotonic()
+        if (
+            self.last_upstream
+            and self.upstream_state == "healthy"
+            and (now - self._discovery_cached_at) < DISCOVERY_CACHE_TTL_SEC
+            and not self._is_forbidden_upstream(self.last_upstream[0], self.last_upstream[1])
+        ):
+            if await self._is_endpoint_open(self.last_upstream, timeout=0.2):
+                return self.last_upstream
+            self._discovery_cached_at = 0.0
+
+        loop = asyncio.get_running_loop()
+        candidates = await loop.run_in_executor(None, self.discover_upstream_candidates)
+        for ep in candidates:
+            if await self._is_endpoint_open(ep, timeout=0.25):
+                self.last_upstream = ep
+                self.remembered_upstream = ep
                 self.upstream_state = "healthy"
-                return port
-            except Exception:
-                continue
+                self._discovery_cached_at = time.monotonic()
+                return ep
+
+        self._discovery_cached_at = 0.0
         self.upstream_state = "port_closed"
         return None
 
@@ -218,7 +458,7 @@ class ProxyState:
         return {
             "mode": "auto",
             "listen": f"127.0.0.1:{self.listen_port}",
-            "upstream": f"127.0.0.1:{up}" if up else None,
+            "upstream": _format_endpoint(up) if up else None,
             "upstream_state": self.upstream_state,
             "cooldown_remaining_sec": 0.0,
             "uptime_sec": round(time.time() - self.started_at, 1),
@@ -229,11 +469,12 @@ class ProxyState:
     async def reset(self) -> Dict[str, Any]:
         cleared = len(self.direct_cache)
         self.direct_cache.clear()
+        self._discovery_cached_at = 0.0
         up = await self.pick_active_upstream()
         return {
             "ok": True,
             "cleared_direct_hosts": cleared,
-            "upstream": f"127.0.0.1:{up}" if up else None,
+            "upstream": _format_endpoint(up) if up else None,
             "upstream_state": self.upstream_state,
         }
 
@@ -262,9 +503,10 @@ async def read_initial_client_payload(cr: asyncio.StreamReader, timeout: float =
 
 
 async def open_http_connect_upstream(
-    upstream_port: int, target_host: str, target_port: int, timeout: float = 6.0
+    upstream: Union[int, Tuple[str, int]], target_host: str, target_port: int, timeout: float = 6.0
 ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", upstream_port), timeout=2.0)
+    up_host, up_port = _normalize_endpoint(upstream)
+    r, w = await asyncio.wait_for(asyncio.open_connection(up_host, up_port), timeout=2.0)
     try:
         auth = format_host_port(target_host, target_port)
         w.write(f"CONNECT {auth} HTTP/1.1\r\nHost: {auth}\r\n\r\n".encode("latin1"))
@@ -280,15 +522,18 @@ async def open_http_connect_upstream(
 
 
 async def hedged_tls_dial(
-    primary_port: int,
+    primary_upstream: Union[int, Tuple[str, int]],
     escape_port: int,
     target_host: str,
     target_port: int,
     client_hello: bytes,
     hedge_delay: float,
 ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes, bool]:
-    async def attempt(uport: int, is_hedge: bool) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes, bool]:
-        r, w = await open_http_connect_upstream(uport, target_host, target_port, timeout=10.0)
+    primary_ep = _normalize_endpoint(primary_upstream)
+    escape_ep = ("127.0.0.1", int(escape_port)) if escape_port else None
+
+    async def attempt(up_ep: Tuple[str, int], is_hedge: bool) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes, bool]:
+        r, w = await open_http_connect_upstream(up_ep, target_host, target_port, timeout=10.0)
         try:
             w.write(client_hello)
             await w.drain()
@@ -300,15 +545,15 @@ async def hedged_tls_dial(
             w.close()
             raise
 
-    t_primary = asyncio.create_task(attempt(primary_port, False))
+    t_primary = asyncio.create_task(attempt(primary_ep, False))
     t_escape: Optional[asyncio.Task] = None
     try:
         done, _ = await asyncio.wait({t_primary}, timeout=max(0.1, hedge_delay))
         if t_primary in done and not t_primary.cancelled() and t_primary.exception() is None:
             return t_primary.result()
 
-        if escape_port and escape_port != primary_port:
-            t_escape = asyncio.create_task(attempt(escape_port, True))
+        if escape_ep and escape_ep != primary_ep:
+            t_escape = asyncio.create_task(attempt(escape_ep, True))
             tasks = {t_primary, t_escape}
             while tasks:
                 done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -386,7 +631,7 @@ async def handle_connect(target: str, cr: asyncio.StreamReader, cw: asyncio.Stre
     if upstream is not None:
         try:
             is_tls_hello = len(initial) >= 2 and initial[0] == 0x16 and initial[1] == 0x03
-            if is_tls_hello and st.escape_port and st.escape_port != upstream and is_never_direct_host(host):
+            if is_tls_hello and st.escape_port and upstream != ("127.0.0.1", st.escape_port) and is_never_direct_host(host):
                 ur, uw, server_first, hedged = await hedged_tls_dial(
                     upstream, st.escape_port, host, port, initial, st.hedge_delay
                 )
@@ -448,7 +693,7 @@ async def handle_client(cr: asyncio.StreamReader, cw: asyncio.StreamWriter, st: 
             upstream = await st.pick_active_upstream()
             if not upstream:
                 return
-            ur, uw = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", upstream), timeout=5.0)
+            ur, uw = await asyncio.wait_for(asyncio.open_connection(upstream[0], upstream[1]), timeout=5.0)
             try:
                 uw.write(first_byte)
                 await uw.drain()
@@ -486,7 +731,7 @@ async def handle_client(cr: asyncio.StreamReader, cw: asyncio.StreamWriter, st: 
 
         if upstream is not None:
             try:
-                ur, uw = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", upstream), timeout=3.0)
+                ur, uw = await asyncio.wait_for(asyncio.open_connection(upstream[0], upstream[1]), timeout=3.0)
                 try:
                     uw.write(raw_head)
                     await uw.drain()

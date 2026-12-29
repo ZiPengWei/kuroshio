@@ -1347,7 +1347,7 @@ async fn main() {
 
     if !state.cleaned_up.swap(true, Ordering::SeqCst) {
         if !cfg.no_gui_env {
-            let fallback_port = cfg.client.upstream_ports.first().copied().unwrap_or(7897);
+            let fallback_port = net_guard::resolve_shutdown_fallback_port(&state).await;
             net_guard::cleanup_gui_proxy_env_on_shutdown(fallback_port, &log).await;
             remove_pid_file();
         }

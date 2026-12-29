@@ -3,6 +3,8 @@
 import base64
 import importlib.util
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -2175,6 +2177,123 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
             self.assertNotIn("old.example.org", warp_rule["domain_suffix"])
             self.assertNotIn("scholar.google.com", warp_rule["domain_suffix"])
             m_run.assert_called_once()
+
+    def test_ci_workflow_disables_automatic_tag_and_macos_release(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "ci-release.yml"
+        text = wf_path.read_text(encoding="utf-8")
+        # 推送 v* 标签不再自动触发云端发版，仅保留手动 workflow_dispatch 应急开关
+        on_section = text.split("\nconcurrency:", 1)[0]
+        self.assertIn("branches: [main]", on_section)
+        self.assertNotIn('tags: ["v*"]', on_section)
+        self.assertNotIn("tags:", on_section)
+        self.assertIn("workflow_dispatch:", on_section)
+        self.assertIn("run_macos:", on_section)
+        self.assertIn("publish_tag:", on_section)
+        self.assertNotIn("startsWith(github.ref, 'refs/tags/v')", text)
+        for job_header in ("verify-macos-app:", "build-musl:", "build-server-bundle:", "publish-release:"):
+            self.assertIn(job_header, text)
+            after = text.split(f"\n  {job_header}\n", 1)[1]
+            job_block = re.split(r"\n  [a-z0-9-]+:\n", after, maxsplit=1)[0]
+            if_line = next((line.strip() for line in job_block.splitlines() if line.strip().startswith("if:")), "")
+            self.assertIn("github.event_name == 'workflow_dispatch'", if_line)
+        # 手动 workflow_dispatch 下 action-gh-release 必须显式指定 tag_name
+        self.assertIn("tag_name: ${{ inputs.publish_tag }}", text)
+
+    def test_release_local_script_syntax_and_help(self) -> None:
+        script_path = REPO_ROOT / "scripts" / "release_local.sh"
+        self.assertTrue(script_path.is_file())
+        self.assertTrue(os.access(script_path, os.X_OK))
+        res_syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(res_syntax.returncode, 0, res_syntax.stderr)
+        res_help = subprocess.run(["bash", str(script_path), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        self.assertIn("--build-only", res_help.stdout)
+
+    def test_upstream_ports_schema_and_renderer_mixed_port(self) -> None:
+        raw_default = load_config_file(REPO_ROOT / "examples/single-node.toml")
+        cfg_default = normalize_and_validate(raw_default)
+        self.assertEqual(cfg_default["client"]["upstream_ports"], [7897, 7890])
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg_default, out)
+            yaml_txt = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            self.assertIn("\nmixed-port: 7897\n", yaml_txt)
+
+        raw_custom = load_config_file(REPO_ROOT / "examples/single-node.toml")
+        raw_custom.setdefault("client", {})["upstream_ports"] = [17897, 7890, 17897]
+        cfg_custom = normalize_and_validate(raw_custom)
+        self.assertEqual(cfg_custom["client"]["upstream_ports"], [17897, 7890])
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(cfg_custom, out)
+            yaml_txt = (out / "landing/etc/sing-box/clash-template.yaml").read_text(encoding="utf-8")
+            self.assertIn("\nmixed-port: 17897\n", yaml_txt)
+
+        for bad_val in ("7897", [0], [70000], [True]):
+            raw_bad = load_config_file(REPO_ROOT / "examples/single-node.toml")
+            raw_bad.setdefault("client", {})["upstream_ports"] = bad_val
+            with self.assertRaises(ValueError):
+                normalize_and_validate(raw_bad)
+
+    def test_python_clients_auto_detect_non_7897_proxy_port(self) -> None:
+        import asyncio
+        import socket
+        from unittest import mock
+
+        def load_mod(name: str, rel_path: str):
+            spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        sp_mod = load_mod("kuroshio_smart_proxy_test", "client/smart_proxy.py")
+        al_mod = load_mod("kuroshio_ai_learner_test", "client/ai_learner.py")
+
+        sample_yaml = (
+            "# mixed-port: 9999\n"
+            "mixed-port: '17897' # custom\n"
+            "socks-port: 17891\n"
+            "proxies:\n"
+            "  - name: synthetic\n"
+            "    port: 443\n"
+            "verge_mixed_port: 17898\n"
+            "port: 17899\n"
+        )
+        self.assertEqual(sp_mod.parse_yaml_proxy_ports(sample_yaml), [17897, 17898, 17899])
+        self.assertEqual(al_mod._parse_yaml_proxy_ports(sample_yaml), [17897, 17898, 17899])
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            custom_port = srv.getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as td:
+                fake_yaml = Path(td) / "clash-verge.yaml"
+                fake_yaml.write_text(f"mixed-port: {custom_port}\nsocks-port: 10808\n", encoding="utf-8")
+
+                cfg = {
+                    "smart_proxy_port": 7898,
+                    "hedged_escape_port": 7895,
+                    "upstream_ports": [7897, 7890],
+                }
+                st = sp_mod.ProxyState(cfg)
+                with (
+                    mock.patch.object(sp_mod, "CLASH_CONFIG_CANDIDATES", (str(fake_yaml),)),
+                    mock.patch.object(sp_mod, "read_scutil_proxy_endpoint", return_value=("127.0.0.1", 7898)),
+                    mock.patch.object(sp_mod, "query_live_mihomo_port", return_value=None),
+                ):
+                    picked = asyncio.run(st.pick_active_upstream())
+                    self.assertEqual(picked, ("127.0.0.1", custom_port))
+                    self.assertEqual(st.remembered_upstream, ("127.0.0.1", custom_port))
+                    self.assertEqual(st.upstream_state, "healthy")
+
+                with (
+                    mock.patch.object(al_mod, "CLASH_CONFIG_CANDIDATES", (str(fake_yaml),)),
+                    mock.patch.object(al_mod, "_query_live_mihomo_port", return_value=None),
+                    mock.patch.object(al_mod, "_read_scutil_loopback_port", return_value=None),
+                ):
+                    self.assertEqual(al_mod.resolve_proxy_port(cfg), custom_port)
+                    self.assertEqual(al_mod.resolve_proxy_port(cfg, explicit_port=18888), 18888)
 
 
 if __name__ == "__main__":

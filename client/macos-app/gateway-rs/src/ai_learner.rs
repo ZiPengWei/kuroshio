@@ -1232,6 +1232,20 @@ fn build_learner_cfg_for_cluster(
     })
 }
 
+async fn resolve_learner_proxy_url(state: &Arc<AppState>) -> String {
+    if let Some((host, port)) = state.smart.refresh_discovery().await {
+        return format!("http://{}", crate::format_host_port(&host, port));
+    }
+    let fallback_port = state
+        .cfg
+        .client
+        .upstream_ports
+        .first()
+        .copied()
+        .unwrap_or(7897);
+    format!("http://127.0.0.1:{}", fallback_port)
+}
+
 pub async fn run(state: Arc<AppState>) {
     let has_any_configured = state
         .cfg
@@ -1257,8 +1271,6 @@ pub async fn run(state: Arc<AppState>) {
         return;
     }
 
-    let upstream_port = state.cfg.client.upstream_ports.first().copied().unwrap_or(7897);
-    let proxy_url = format!("http://127.0.0.1:{}", upstream_port);
     let (exact_infra, prefix_infra) = collect_cluster_infra_hosts(&state.cfg.client);
     let active_cfg: Arc<Mutex<Option<LearnerConfig>>> = Arc::new(Mutex::new(None));
 
@@ -1303,6 +1315,7 @@ pub async fn run(state: Arc<AppState>) {
     let mut last_seed_scan = Instant::now() - Duration::from_secs(60);
     let mut srx = state.shutdown_rx.clone();
     while !*srx.borrow() {
+        let proxy_url = resolve_learner_proxy_url(&state).await;
         let res = state.guard.active_cluster_snapshot(&state.cfg.client);
         let (next_key, next_cfg, status_desc) = match res {
             crate::net_guard::ActiveClusterResolution::Matched { cluster, .. } => {
@@ -1365,6 +1378,17 @@ pub async fn run(state: Arc<AppState>) {
                 tokio::spawn(async move {
                     preload_known_domains(&l, &ac, &cfg_to_preload).await;
                 });
+            }
+        } else if let Some(ref mut cur_cfg) = *active_cfg.lock() {
+            if cur_cfg.proxy_url != proxy_url {
+                let old_proxy = std::mem::replace(&mut cur_cfg.proxy_url, proxy_url.clone());
+                state.log.info(
+                    "ai_learner",
+                    format!(
+                        "AI learner updated upstream proxy: {} -> {}",
+                        old_proxy, proxy_url
+                    ),
+                );
             }
         }
 

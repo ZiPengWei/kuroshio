@@ -127,6 +127,7 @@ smart_proxy_port = 7898
 ai_accel_port = 7899
 hedged_escape_port = 7895
 hedge_delay_sec = 1.35
+# 客户端会自动探测 Mihomo/Clash Verge 与系统代理的任意端口（如 7890/17897/6152 等）；upstream_ports 用作候补与模板默认 mixed-port
 upstream_ports = [7897, 7890]
 extra_no_proxy = []
 route_aliases = { anthropic = "api.anthropic.com:443", openai = "api.openai.com:443" }

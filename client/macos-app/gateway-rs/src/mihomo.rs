@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use crate::{decode_chunked_body, find_header_end};
+use crate::{decode_chunked_body, expand_home, find_header_end};
 
 const MIN_RATE_SAMPLE_SECS: f64 = 0.25;
 const MAX_RATE_SAMPLE_SECS: f64 = 15.0;
@@ -259,6 +259,96 @@ fn resolve_leaf_and_delay(
     (first_now, cur, delay_ms)
 }
 
+fn parse_valid_port_value(v: &Value) -> Option<u16> {
+    v.as_u64()
+        .filter(|&p| (1..=65535).contains(&p))
+        .map(|p| p as u16)
+}
+
+/// 从 Mihomo `GET /configs` JSON 提取支持 HTTP CONNECT 的代理端口（优先 `mixed-port`，回退 `port`，严禁使用 `socks-port`）。
+pub fn parse_mihomo_proxy_port_from_configs_json(body: &str) -> Option<u16> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    val.get("mixed-port")
+        .and_then(parse_valid_port_value)
+        .or_else(|| val.get("port").and_then(parse_valid_port_value))
+}
+
+pub async fn query_live_proxy_port() -> Option<u16> {
+    let (status, body) = mihomo_request("GET", "/configs", None, 0.8).await;
+    if status != 200 {
+        return None;
+    }
+    parse_mihomo_proxy_port_from_configs_json(&body)
+}
+
+/// 解析 Clash/Mihomo/Verge 配置文件中的顶层代理端口（忽略缩进字段、注释与 `socks-port`）。
+pub fn parse_yaml_proxy_ports(text: &str) -> Vec<u16> {
+    let mut mixed_port: Option<u16> = None;
+    let mut verge_mixed_port: Option<u16> = None;
+    let mut http_port: Option<u16> = None;
+
+    for raw_line in text.lines() {
+        // 仅接受列首顶层键，避免误采缩进在 proxies/listeners 下的 `port: 443`
+        if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let k = key.trim();
+        if !matches!(k, "mixed-port" | "verge_mixed_port" | "port") {
+            continue;
+        }
+        let val_raw = rest.split('#').next().unwrap_or("").trim();
+        let val_clean = val_raw.trim_matches(|c| c == '"' || c == '\'').trim();
+        let Ok(p) = val_clean.parse::<u16>() else {
+            continue;
+        };
+        if p == 0 {
+            continue;
+        }
+        match k {
+            "mixed-port" if mixed_port.is_none() => mixed_port = Some(p),
+            "verge_mixed_port" if verge_mixed_port.is_none() => verge_mixed_port = Some(p),
+            "port" if http_port.is_none() => http_port = Some(p),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for cand in [mixed_port, verge_mixed_port, http_port].into_iter().flatten() {
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+pub fn read_clash_configured_ports() -> Vec<u16> {
+    let candidates = [
+        "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+        "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
+        "~/.config/mihomo/config.yaml",
+    ];
+    let mut ports = Vec::new();
+    for raw in candidates {
+        let path = expand_home(raw);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for p in parse_yaml_proxy_ports(&text) {
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    ports
+}
+
 pub async fn query_overview() -> Value {
     let (cfg_res, proxy_res, conn_res) = tokio::join!(
         mihomo_request("GET", "/configs", None, 1.5),
@@ -296,8 +386,9 @@ pub async fn query_overview() -> Value {
         .unwrap_or(false);
     let mixed_port = cfg_val
         .get("mixed-port")
-        .and_then(|p| p.as_u64())
-        .unwrap_or(0);
+        .and_then(parse_valid_port_value)
+        .or_else(|| cfg_val.get("port").and_then(parse_valid_port_value))
+        .unwrap_or(0) as u64;
 
     let (
         active_connections,
@@ -542,5 +633,44 @@ mod tests {
         assert_eq!(s_rb.last_at, t_rb);
         assert_eq!(s_rb.last_up, 400);
         assert_eq!(s_rb.last_down, 800);
+    }
+
+    #[test]
+    fn parse_mihomo_configs_and_yaml_proxy_ports() {
+        assert_eq!(
+            parse_mihomo_proxy_port_from_configs_json(
+                r#"{"mixed-port": 17897, "port": 17899, "socks-port": 17891}"#
+            ),
+            Some(17897)
+        );
+        assert_eq!(
+            parse_mihomo_proxy_port_from_configs_json(
+                r#"{"mixed-port": 0, "port": 17890, "socks-port": 17891}"#
+            ),
+            Some(17890)
+        );
+        assert_eq!(
+            parse_mihomo_proxy_port_from_configs_json(r#"{"mixed-port": 0, "socks-port": 10808}"#),
+            None
+        );
+        assert_eq!(
+            parse_mihomo_proxy_port_from_configs_json(r#"{"mixed-port": 70000}"#),
+            None
+        );
+        assert_eq!(parse_mihomo_proxy_port_from_configs_json("not-json"), None);
+
+        let yaml = r#"
+# mixed-port: 9999
+mixed-port: '17897' # custom mixed port
+socks-port: 17891
+proxies:
+  - name: node1
+    port: 443
+verge_mixed_port: 17898
+port: 17899
+"#;
+        assert_eq!(parse_yaml_proxy_ports(yaml), vec![17897, 17898, 17899]);
+        let only_socks = "socks-port: 10808\n  port: 443\n";
+        assert!(parse_yaml_proxy_ports(only_socks).is_empty());
     }
 }

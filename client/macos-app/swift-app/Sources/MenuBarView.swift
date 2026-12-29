@@ -211,6 +211,12 @@ struct MenuBarView: View {
                         Text(sp.stateLabel)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(spColor)
+                        if sp.upstreamState == "healthy", let upPort = sp.upstreamPortSuffix {
+                            Text("→\(upPort)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                         if sp.hedgeAddr != nil {
                             Text(sp.hedgeOpen ? "\(sp.hedgePortSuffix) 开" : "\(sp.hedgePortSuffix) 关")
                                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
@@ -228,6 +234,7 @@ struct MenuBarView: View {
                         .lineLimit(1)
                 }
             }
+            .help("监听 \(sp.listen) → 上游 \(sp.upstream ?? "未探测")")
 
             let ac = ov.aiAccel
             let acColor: Color = ac.ok ? .green : .red
@@ -435,7 +442,8 @@ struct MenuBarView: View {
                     Text("Mihomo 策略组")
                         .font(.system(size: 11.5, weight: .semibold))
                     if mh.online {
-                        Text(mh.tunEnable ? "\(mh.activeConnections) 连接 · TUN \(mh.tunActiveConnections)" : "\(mh.activeConnections) 连接")
+                        let portPrefix = mh.mixedPort > 0 ? ":\(mh.mixedPort) · " : ""
+                        Text(mh.tunEnable ? "\(portPrefix)\(mh.activeConnections) 连接 · TUN \(mh.tunActiveConnections)" : "\(portPrefix)\(mh.activeConnections) 连接")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()

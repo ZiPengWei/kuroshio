@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::mihomo::mihomo_request;
+use crate::mihomo::{self, mihomo_request};
 use crate::{
     build_insecure_tls_config, expand_home, find_header_end, format_host_port, ip_in_cidr,
     is_private_ip, is_tcp_port_open, parse_host_port, tune_tcp_stream, AppState, LogHub,
@@ -427,6 +427,7 @@ struct InnerState {
     consecutive_probe_failures: u32,
     last_probe_at: Option<Instant>,
     cached_upstream: Option<(String, u16)>,
+    remembered_upstream: Option<(String, u16)>,
     scutil_last_at: Option<Instant>,
 }
 
@@ -535,6 +536,7 @@ impl UpstreamManager {
                 consecutive_probe_failures: 0,
                 last_probe_at: None,
                 cached_upstream: Some(initial_up),
+                remembered_upstream: None,
                 scutil_last_at: None,
             }),
             scutil_lock: AsyncMutex::new(()),
@@ -615,6 +617,35 @@ impl UpstreamManager {
             || h == "localhost"
             || h == "::1"
             || h == self.listen_host.to_ascii_lowercase()
+    }
+
+    fn is_hedge_target(&self, host: &str, port: u16) -> bool {
+        let Some((ref hh, hp)) = self.hedged_upstream else {
+            return false;
+        };
+        if port != hp {
+            return false;
+        }
+        let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+        let h_target = hh.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+        h == h_target
+            || (matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
+                && matches!(h_target.as_str(), "127.0.0.1" | "localhost" | "::1"))
+    }
+
+    pub fn remember_upstream(&self, host: String, port: u16) {
+        if port == 0 || self.is_self_target(&host, port) || self.is_hedge_target(&host, port) {
+            return;
+        }
+        let mut st = self.inner.lock();
+        st.remembered_upstream = Some((host, port));
+    }
+
+    pub fn current_upstream(&self) -> Option<(String, u16)> {
+        let st = self.inner.lock();
+        st.cached_upstream
+            .clone()
+            .or_else(|| st.remembered_upstream.clone())
     }
 
     pub fn invalidate_subscription_rules(&self) {
@@ -726,95 +757,203 @@ impl UpstreamManager {
             && snap.evaluate_host(host) == RuleTarget::AiGroup
     }
 
-    pub async fn refresh_discovery(&self) -> Option<(String, u16)> {
-        if let Some(ref fixed) = self.fixed_upstream {
-            return Some(fixed.clone());
-        }
-        {
-            let st = self.inner.lock();
-            if let (Some(ts), Some(ref up)) = (st.scutil_last_at, &st.cached_upstream) {
-                if ts.elapsed() < SCUTIL_CACHE_TTL {
-                    return Some(up.clone());
-                }
-            }
-        }
-        let _guard = self.scutil_lock.lock().await;
-        {
-            let st = self.inner.lock();
-            if let (Some(ts), Some(ref up)) = (st.scutil_last_at, &st.cached_upstream) {
-                if ts.elapsed() < SCUTIL_CACHE_TTL {
-                    return Some(up.clone());
-                }
-            }
-        }
-
-        let mut upstream: Option<(String, u16)> = None;
-
-        if let Ok(Ok(out)) = tokio::time::timeout(
+    async fn read_scutil_system_proxy(&self) -> Option<(String, u16)> {
+        let out = tokio::time::timeout(
             Duration::from_millis(1500),
             tokio::process::Command::new("/usr/sbin/scutil")
                 .arg("--proxy")
                 .output(),
         )
         .await
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut kv: HashMap<String, String> = HashMap::new();
-            let mut in_exc = false;
-            let re_kv = Regex::new(r"^([A-Za-z0-9_]+)\s*:\s*(.+)$").unwrap();
-            for line in text.lines() {
-                let s = line.trim();
-                if s.starts_with("ExceptionsList") {
-                    in_exc = true;
-                    continue;
+        .ok()?
+        .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut kv: HashMap<String, String> = HashMap::new();
+        let mut in_exc = false;
+        let re_kv = Regex::new(r"^([A-Za-z0-9_]+)\s*:\s*(.+)$").unwrap();
+        for line in text.lines() {
+            let s = line.trim();
+            if s.starts_with("ExceptionsList") {
+                in_exc = true;
+                continue;
+            }
+            if in_exc {
+                if s == "}" {
+                    in_exc = false;
                 }
-                if in_exc {
-                    if s == "}" {
-                        in_exc = false;
+                continue;
+            }
+            if let Some(cap) = re_kv.captures(s) {
+                kv.insert(cap[1].to_string(), cap[2].trim().to_string());
+            }
+        }
+        if kv.get("HTTPEnable").map(|v| v == "1").unwrap_or(false) {
+            if let (Some(h), Some(ps)) = (kv.get("HTTPProxy"), kv.get("HTTPPort")) {
+                if let Ok(p) = ps.parse::<u16>() {
+                    if p > 0 && !self.is_self_target(h, p) && !self.is_hedge_target(h, p) {
+                        return Some((h.clone(), p));
                     }
-                    continue;
-                }
-                if let Some(cap) = re_kv.captures(s) {
-                    kv.insert(cap[1].to_string(), cap[2].trim().to_string());
                 }
             }
-            if kv.get("HTTPEnable").map(|v| v == "1").unwrap_or(false) {
-                if let (Some(h), Some(ps)) = (kv.get("HTTPProxy"), kv.get("HTTPPort")) {
-                    if let Ok(p) = ps.parse::<u16>() {
-                        if !self.is_self_target(h, p) {
-                            upstream = Some((h.clone(), p));
-                        }
+        } else if kv.get("HTTPSEnable").map(|v| v == "1").unwrap_or(false) {
+            if let (Some(h), Some(ps)) = (kv.get("HTTPSProxy"), kv.get("HTTPSPort")) {
+                if let Ok(p) = ps.parse::<u16>() {
+                    if p > 0 && !self.is_self_target(h, p) && !self.is_hedge_target(h, p) {
+                        return Some((h.clone(), p));
                     }
                 }
-            } else if kv.get("HTTPSEnable").map(|v| v == "1").unwrap_or(false) {
-                if let (Some(h), Some(ps)) = (kv.get("HTTPSProxy"), kv.get("HTTPSPort")) {
-                    if let Ok(p) = ps.parse::<u16>() {
-                        if !self.is_self_target(h, p) {
-                            upstream = Some((h.clone(), p));
-                        }
+            }
+        }
+        None
+    }
+
+    pub async fn refresh_discovery(&self) -> Option<(String, u16)> {
+        if let Some(ref fixed) = self.fixed_upstream {
+            return Some(fixed.clone());
+        }
+        {
+            let st = self.inner.lock();
+            if st.circuit != CircuitState::PortClosed {
+                if let (Some(ts), Some(ref up)) = (st.scutil_last_at, &st.cached_upstream) {
+                    if ts.elapsed() < SCUTIL_CACHE_TTL {
+                        return Some(up.clone());
+                    }
+                }
+            }
+        }
+        let _guard = self.scutil_lock.lock().await;
+        {
+            let st = self.inner.lock();
+            if st.circuit != CircuitState::PortClosed {
+                if let (Some(ts), Some(ref up)) = (st.scutil_last_at, &st.cached_upstream) {
+                    if ts.elapsed() < SCUTIL_CACHE_TTL {
+                        return Some(up.clone());
                     }
                 }
             }
         }
 
+        let scutil_up = self.read_scutil_system_proxy().await;
+        let live_mihomo_port = mihomo::query_live_proxy_port().await;
+        let remembered = self.inner.lock().remembered_upstream.clone();
+        let clash_ports = mihomo::read_clash_configured_ports();
+
+        let mut upstream: Option<(String, u16)> = None;
+        let mut live_found = false;
+
+        // 1) 实时系统代理（非自身、非逃生端口且 TCP 可连）
+        if let Some((h, p)) = scutil_up {
+            if is_tcp_port_open(&h, p, 150).await {
+                upstream = Some((h, p));
+                live_found = true;
+            }
+        }
+
+        // 2) 实时 Mihomo `/configs` 端口
         if upstream.is_none() {
-            for &p in &self.candidate_ports {
-                if self.is_self_target("127.0.0.1", p) {
-                    continue;
+            if let Some(p) = live_mihomo_port {
+                if !self.is_self_target("127.0.0.1", p)
+                    && !self.is_hedge_target("127.0.0.1", p)
+                    && is_tcp_port_open("127.0.0.1", p, 120).await
+                {
+                    upstream = Some(("127.0.0.1".to_string(), p));
+                    live_found = true;
                 }
+            }
+        }
+
+        // 3) 记住的上游端口（例如系统代理切至 smart_port 前捕获的非 Clash Verge 代理端口）
+        if upstream.is_none() {
+            if let Some((h, p)) = remembered.clone() {
+                if !self.is_self_target(&h, p)
+                    && !self.is_hedge_target(&h, p)
+                    && is_tcp_port_open(&h, p, 120).await
+                {
+                    upstream = Some((h, p));
+                    live_found = true;
+                }
+            }
+        }
+
+        // 4) 本地 Clash/Verge 配置端口 ∪ config.json upstream_ports
+        if upstream.is_none() {
+            let mut merged_ports = Vec::new();
+            for p in clash_ports
+                .iter()
+                .copied()
+                .chain(self.candidate_ports.iter().copied())
+            {
+                if p > 0
+                    && !self.is_self_target("127.0.0.1", p)
+                    && !self.is_hedge_target("127.0.0.1", p)
+                    && !merged_ports.contains(&p)
+                {
+                    merged_ports.push(p);
+                }
+            }
+            for p in merged_ports {
                 if is_tcp_port_open("127.0.0.1", p, 120).await {
                     upstream = Some(("127.0.0.1".to_string(), p));
+                    live_found = true;
                     break;
                 }
             }
-            if upstream.is_none() {
-                upstream = Some(("127.0.0.1".to_string(), self.candidate_ports[0]));
-            }
         }
 
-        let mut st = self.inner.lock();
-        st.cached_upstream = upstream.clone();
-        st.scutil_last_at = Some(Instant::now());
+        // 5) 全离线兜底（仅供 port_closed 展示预期目标）
+        if upstream.is_none() {
+            upstream = remembered
+                .filter(|(h, p)| !self.is_self_target(h, *p) && !self.is_hedge_target(h, *p))
+                .or_else(|| {
+                    clash_ports
+                        .into_iter()
+                        .find(|&p| {
+                            p > 0
+                                && !self.is_self_target("127.0.0.1", p)
+                                && !self.is_hedge_target("127.0.0.1", p)
+                        })
+                        .map(|p| ("127.0.0.1".to_string(), p))
+                })
+                .or_else(|| Some(("127.0.0.1".to_string(), self.candidate_ports[0])));
+        }
+
+        let mut changed_log: Option<String> = None;
+        let mut recovered_from_closed = false;
+        {
+            let mut st = self.inner.lock();
+            if live_found {
+                let prev = st.cached_upstream.clone();
+                if let Some(ref next_up) = upstream {
+                    st.remembered_upstream = Some(next_up.clone());
+                    if prev.as_ref() != Some(next_up) {
+                        let old_s = prev
+                            .as_ref()
+                            .map(|(h, p)| format_host_port(h, *p))
+                            .unwrap_or_else(|| "none".to_string());
+                        changed_log = Some(format!(
+                            "Discovered upstream proxy change: {} -> {}",
+                            old_s,
+                            format_host_port(&next_up.0, next_up.1)
+                        ));
+                    }
+                }
+                if st.circuit == CircuitState::PortClosed {
+                    st.circuit = CircuitState::Healthy;
+                    st.open_until = None;
+                    st.consecutive_probe_failures = 0;
+                    recovered_from_closed = true;
+                }
+            }
+            st.cached_upstream = upstream.clone();
+            st.scutil_last_at = Some(Instant::now());
+        }
+        if let Some(msg) = changed_log {
+            self.log.info("smart_proxy", msg);
+        }
+        if recovered_from_closed {
+            self.log
+                .info("smart_proxy", "Upstream recovered: port_closed -> healthy");
+        }
         upstream
     }
 
@@ -868,6 +1007,7 @@ impl UpstreamManager {
         let prev = st.circuit.as_str();
         st.circuit = CircuitState::PortClosed;
         st.open_until = Some(Instant::now() + PORT_CLOSED_COOLDOWN);
+        st.scutil_last_at = None;
         drop(st);
         if changed {
             self.log
@@ -2566,5 +2706,51 @@ mod tests {
         assert!(entries[1].message.contains("Connection failure summary (last 60s, total=1):"));
         assert!(entries[1].message.contains("bypass_connect cdn.example.net x1"));
         assert!(!entries[1].message.contains("abc"));
+    }
+
+    #[tokio::test]
+    async fn remember_upstream_filters_self_and_hedge_and_recovers_port_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let custom_port = listener.local_addr().unwrap().port();
+        let log = Arc::new(LogHub::new(None));
+        let cfg = RuntimeConfig {
+            client: crate::ClientConfigFile::default(),
+            host: "127.0.0.1".to_string(),
+            smart_port: 7898,
+            accel_port: 7899,
+            hedge_addr: Some(("127.0.0.1".to_string(), 7895)),
+            hedge_delay_sec: 1.0,
+            fixed_upstream: None,
+            parent_pid: None,
+            auto_gzip: true,
+            flush_once: false,
+            no_log_file: true,
+            no_gui_env: true,
+        };
+        let mgr = UpstreamManager::new(&cfg, log);
+        mgr.remember_upstream("127.0.0.1".to_string(), 7898);
+        mgr.remember_upstream("127.0.0.1".to_string(), 7895);
+        mgr.remember_upstream("127.0.0.1".to_string(), 0);
+        assert_eq!(mgr.inner.lock().remembered_upstream, None);
+
+        mgr.remember_upstream("127.0.0.1".to_string(), custom_port);
+        assert_eq!(
+            mgr.inner.lock().remembered_upstream,
+            Some(("127.0.0.1".to_string(), custom_port))
+        );
+        // 标记 port_closed 后应清缓存并重新探测到 custom_port
+        mgr.record_port_closed();
+        assert!(mgr.inner.lock().scutil_last_at.is_none());
+        let discovered = mgr.refresh_discovery().await;
+        // 本机若存在活跃系统代理/Mihomo，则只验证返回值是合法非 self/hedge 端口
+        if let Some((h, p)) = discovered {
+            assert!(!mgr.is_self_target(&h, p));
+            assert!(!mgr.is_hedge_target(&h, p));
+            assert!(p > 0);
+        } else {
+            panic!("expected discovered upstream");
+        }
+        assert_eq!(mgr.inner.lock().circuit, CircuitState::Healthy);
+        drop(listener);
     }
 }

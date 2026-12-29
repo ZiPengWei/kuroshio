@@ -569,6 +569,20 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
     if he_port != 0 and not (1024 <= he_port <= 65535):
         errors.append("client.hedged_escape_port 必须为 0 或在 1024..65535 之间")
     cli["hedged_escape_port"] = he_port
+    raw_upstreams = cli.get("upstream_ports")
+    if raw_upstreams is None:
+        cli["upstream_ports"] = [7897, 7890]
+    elif not isinstance(raw_upstreams, list):
+        errors.append("client.upstream_ports 必须为整数端口数组")
+    else:
+        clean_upstreams: List[int] = []
+        for idx, item in enumerate(raw_upstreams):
+            if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 65535):
+                errors.append(f"client.upstream_ports[{idx}] 必须为 1..65535 之间的整数端口")
+                continue
+            if item not in clean_upstreams:
+                clean_upstreams.append(item)
+        cli["upstream_ports"] = clean_upstreams if clean_upstreams else [7897, 7890]
     cli["tun_enable"] = bool(cli.get("tun_enable", False))
     if not isinstance(cli.get("route_aliases"), dict):
         cli["route_aliases"] = {

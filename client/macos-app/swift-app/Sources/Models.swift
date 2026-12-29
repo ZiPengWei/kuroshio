@@ -141,6 +141,12 @@ struct SmartProxyInfo: Codable, Sendable {
         GatewayFormatters.portSuffix(listen, fallback: ":7898")
     }
 
+    var upstreamPortSuffix: String? {
+        guard let up = upstream, !up.isEmpty else { return nil }
+        let suffix = GatewayFormatters.portSuffix(up, fallback: "")
+        return suffix.isEmpty ? nil : suffix
+    }
+
     var hedgePortSuffix: String {
         guard let addr = hedgeAddr else { return ":7895" }
         return GatewayFormatters.portSuffix(addr, fallback: ":7895")

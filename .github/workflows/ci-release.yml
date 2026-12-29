@@ -3,10 +3,19 @@ name: CI & Release
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
     inputs:
+      run_macos:
+        description: "是否手动在云端执行 macOS 构建与测试（默认否，日常请使用 scripts/release_local.sh）"
+        required: false
+        type: boolean
+        default: false
+      publish_tag:
+        description: "应急云端发版标签（如 v1.3.10）；留空则不打包也不发布 Release"
+        required: false
+        type: string
+        default: ""
       macos_runner:
         description: "macOS runner 标签覆写（默认 macos-latest）"
         required: false
@@ -14,18 +23,29 @@ on:
         default: macos-latest
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.publish_tag || 'ci' }}
+  cancel-in-progress: ${{ inputs.publish_tag == '' }}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      run_macos: ${{ steps.macos-gate.outputs.run_macos }}
     steps:
+      - name: Validate publish_tag input
+        if: ${{ inputs.publish_tag != '' }}
+        shell: bash
+        env:
+          PUBLISH_TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${PUBLISH_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "错误: publish_tag 必须匹配 ^v[0-9]+\.[0-9]+\.[0-9]+$，当前为: ${PUBLISH_TAG}" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.publish_tag }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
@@ -50,82 +70,25 @@ jobs:
           node -e '
             const fs = require("fs");
             const html = fs.readFileSync("console-rs/index.html", "utf8");
-            const m = html.match(/<script>([\s\S]*?)<\/script>/);
-            if (!m) process.exit(1);
-            new Function(m[1]);
-            console.log("index.html JS syntax OK");
+            const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+            if (scripts.length === 0) process.exit(1);
+            for (const m of scripts) new Function(m[1]);
+            console.log(`index.html JS syntax OK (${scripts.length} script block(s))`);
           '
 
       - name: Rust unit tests (kuroshio-console)
         working-directory: console-rs
         run: cargo test --verbose
 
-      - name: Decide whether to run macOS job
-        id: macos-gate
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref }}
-          HEAD_SHA: ${{ github.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          # 1) 发版标签与手动触发始终执行 macOS 构建与打包
-          if [[ "${REF_NAME}" == refs/tags/v* || "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
-            echo "触发方式要求执行 macOS 作业 (${EVENT_NAME} / ${REF_NAME})"
-            exit 0
-          fi
-
-          # 2) 同时推送分支与 v* 标签时，由标签流水线独占 macOS runner
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            TAG_REF="$(git ls-remote --tags origin 'refs/tags/v*' 2>/dev/null | awk -v sha="${HEAD_SHA}" '$1 == sha { print $2; exit }' || true)"
-            if [[ -n "${TAG_REF}" ]]; then
-              echo "run_macos=false" >> "${GITHUB_OUTPUT}"
-              echo "当前提交已关联标签 ${TAG_REF}，跳过分支侧 macOS 作业以避免争抢 runner"
-              exit 0
-            fi
-          fi
-
-          # 3) 按变更路径判断是否需要执行 macOS 校验
-          CHANGED_FILES=""
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            if git rev-parse --verify "HEAD^1" >/dev/null 2>&1; then
-              CHANGED_FILES="$(git diff --name-only "HEAD^1" HEAD)"
-            else
-              echo "run_macos=true" >> "${GITHUB_OUTPUT}"
-              echo "无法确定 PR 基线提交，保守执行 macOS 作业"
-              exit 0
-            fi
-          elif [[ "${EVENT_NAME}" == "push" ]]; then
-            if [[ -n "${PUSH_BEFORE}" && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-              CHANGED_FILES="$(git diff --name-only "${PUSH_BEFORE}" "${HEAD_SHA}")"
-            else
-              echo "run_macos=true" >> "${GITHUB_OUTPUT}"
-              echo "无法确定 push 基线提交，保守执行 macOS 作业"
-              exit 0
-            fi
-          else
-            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
-            echo "未知事件 ${EVENT_NAME}，保守执行 macOS 作业"
-            exit 0
-          fi
-
-          if grep -Eq '^(client/macos-app/|assets/logo\.png$|\.github/workflows/ci-release\.yml$)' <<< "${CHANGED_FILES}"; then
-            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
-            echo "检测到 macOS 相关文件变更，执行 macOS 作业"
-          else
-            echo "run_macos=false" >> "${GITHUB_OUTPUT}"
-            echo "未检测到 macOS 相关文件变更，跳过 macOS 作业"
-          fi
-
   verify-macos-app:
     needs: [verify]
-    if: ${{ needs.verify.outputs.run_macos == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_macos == true || inputs.publish_tag != '') }}
     runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.publish_tag }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -147,7 +110,7 @@ jobs:
           ls -lh dist/macos-app/Kuroshio-Gateway-macOS-*
 
       - name: Upload macOS installer artifacts
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ inputs.publish_tag != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: gateway-macos-arm64
@@ -159,7 +122,7 @@ jobs:
 
   build-musl:
     needs: [verify]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -171,6 +134,8 @@ jobs:
             arch: aarch64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.publish_tag }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -193,17 +158,21 @@ jobs:
 
   build-server-bundle:
     needs: [verify]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.publish_tag }}
 
       - name: Package kuroshio-server-bundle.tar.gz
+        env:
+          PUBLISH_TAG: ${{ inputs.publish_tag }}
         run: |
           rm -rf bundle-stage kuroshio-server-bundle.tar.gz kuroshio-server-bundle.tar.gz.sha256
           mkdir -p bundle-stage/server bundle-stage/console-rs
-          printf '%s\n' "${GITHUB_REF_NAME#v}" > bundle-stage/VERSION
+          printf '%s\n' "${PUBLISH_TAG#v}" > bundle-stage/VERSION
           cp -R server/landing bundle-stage/server/landing
           cp -R server/relay bundle-stage/server/relay
           cp console-rs/index.html bundle-stage/console-rs/index.html
@@ -223,13 +192,15 @@ jobs:
 
   publish-release:
     needs: [verify, verify-macos-app, build-musl, build-server-bundle]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.publish_tag }}
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -238,15 +209,18 @@ jobs:
           merge-multiple: true
 
       - name: Extract bilingual release notes
+        env:
+          PUBLISH_TAG: ${{ inputs.publish_tag }}
         run: |
-          python3 scripts/extract_release_notes.py "${GITHUB_REF_NAME}" > release-notes.md
+          python3 scripts/extract_release_notes.py "${PUBLISH_TAG}" > release-notes.md
           ls -lh release-assets/
           head -n 30 release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Kuroshio ${{ github.ref_name }}"
+          tag_name: ${{ inputs.publish_tag }}
+          name: "Kuroshio ${{ inputs.publish_tag }}"
           body_path: release-notes.md
           generate_release_notes: false
           files: release-assets/*
