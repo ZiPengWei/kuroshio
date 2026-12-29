@@ -5,6 +5,70 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.11] - 2026-12-29
+
+### 简体中文
+
+#### ✨ 核心更新
+- **任意非 `7897` 本地代理端口全链路自动探测与热跟随**：
+  - `gateway-rs/src/mihomo.rs` 新增实时 Mihomo `/configs`（`mixed-port` 优先、回退 `port`）与顶层 YAML（`clash-verge.yaml` / `verge.yaml` / `~/.config/mihomo/config.yaml` 的 `mixed-port`/`verge_mixed_port`/`port`）解析，严格排除 `socks-port` 与缩进字段，同步优化 `/overview` 中 `mixed_port` 提取。
+  - `gateway-rs/src/smart_proxy.rs` 升级 `refresh_discovery` 多级探测优先级（`--upstream` → 健康缓存 → 实时 `scutil` 且 TCP 可连 → 实时 Mihomo `/configs` 且 TCP 可连 → `remembered_upstream` → 本地 YAML 端口 ∪ `upstream_ports` → 全离线兜底），严格过滤自身与 `:7895` 逃生口；运行中端口变更自动记录日志并从 `PortClosed` 恢复 `Healthy`，`record_port_closed` 立即失效缓存。
+  - `gateway-rs/src/net_guard.rs` 与 `main.rs` 动态合并受管上游端口集合（保持 `all_managed` 保护不劫持无关抓包工具），在引导系统代理前记忆原激活端口，`merge_and_reload_subscription` 顶层保留 `port`/`socks-port`/`redir-port`/`tproxy-port`，退出时经 `resolve_shutdown_fallback_port` 回切至真实可连端口（无活跃上游时才关闭系统代理并 `unsetenv`）。
+  - `gateway-rs/src/ai_learner.rs` 改为每轮动态调用 `resolve_learner_proxy_url`，同集群运行中代理端口变更时原地更新 `proxy_url`（不清空 `known_domains`）。
+  - macOS 原生菜单栏 `Models.swift` / `MenuBarView.swift` 在「智能代理」卡片旁展示 `→:<上游端口>` 并附带监听/上游 tooltip，在「Mihomo 策略组」标题行展示 `:<端口> · N 连接`。
+  - Python 客户端 `client/smart_proxy.py`、`client/ai_learner.py` 同步支持多级动态端口自动探测与 `--proxy-port` 参数；`kuroshio_lib/schema.py` 校验并去重 `client.upstream_ports`，`renderer.py` 使用 `upstream_ports[0]` 渲染 `clash-template.yaml` 默认 `mixed-port`（默认仍为 `7897`）。
+- **本机一键全量构建发版与 CI 降噪**：
+  - `.github/workflows/ci-release.yml` 移除 `tags: ["v*"]` 与日常 push/PR 的慢速云端 macOS 打包触发，保留快速 `verify`（`ubuntu-latest`）自动运行，云端发版/macOS 构建仅保留手动 `workflow_dispatch` 应急入口。
+  - 新增 `scripts/release_local.sh`，封装版本一致性与 `CHANGELOG.md` 校验、全量测试门禁、三路并行构建 10 份发布资产（macOS `.dmg`/`.zip`、Linux `x86_64`/`aarch64` 静态 musl、Python `tarfile` `GNU_FORMAT` 确定性 `kuroshio-server-bundle.tar.gz` 及全部 basename-only `.sha256`）并直传发布 GitHub Release。
+- **测试覆盖**：新增 `mihomo.rs` 配置解析、`smart_proxy.rs` 动态发现与恢复、`upstream_ports` schema/渲染、Python 客户端非 `7897` 自动探测、CI 触发契约、`release_local.sh` 语法/帮助及 `v1.3.11` 双语发版说明提取单测。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **End-to-End Auto-Detection for Non-`7897` Local Proxy Ports**:
+  - `gateway-rs/src/mihomo.rs` adds live Mihomo `/configs` (`mixed-port` fallback to `port`) and top-level YAML (`clash-verge.yaml`, `verge.yaml`, `~/.config/mihomo/config.yaml`) parsing, strictly ignoring `socks-port` and indented fields, and improves `mixed_port` in `/overview`.
+  - `gateway-rs/src/smart_proxy.rs` upgrades `refresh_discovery` to probe `--upstream` → healthy cache → live reachable `scutil` → live reachable Mihomo `/configs` → `remembered_upstream` → YAML ports ∪ `upstream_ports` → offline fallback, skipping self and `:7895` hedge ports; upstream port changes log and recover from `PortClosed` to `Healthy`, while `record_port_closed` invalidates the discovery cache immediately.
+  - `gateway-rs/src/net_guard.rs` and `main.rs` dynamically merge managed upstream ports (keeping `all_managed` guard intact so unrelated debugging proxies are untouched), remember the active port before steering System Proxy, preserve top-level `port`/`socks-port`/`redir-port`/`tproxy-port` during subscription reload, and restore only a live verified port on shutdown via `resolve_shutdown_fallback_port`.
+  - `gateway-rs/src/ai_learner.rs` dynamically refreshes `proxy_url` via `resolve_learner_proxy_url` on every loop without wiping `known_domains` when the port changes.
+  - SwiftUI menu bar (`Models.swift` / `MenuBarView.swift`) now displays `→:<upstream_port>` with listen/upstream tooltip on the Smart Proxy card and `:<port> · N connections` on the Mihomo card header.
+  - Python clients (`client/smart_proxy.py`, `client/ai_learner.py`) add matching multi-level auto-detection and `--proxy-port`; `kuroshio_lib/schema.py` validates/deduplicates `client.upstream_ports`, and `renderer.py` renders `upstream_ports[0]` as the default `mixed-port` in `clash-template.yaml` (still defaulting to `7897`).
+- **Local One-Command Release & CI De-noising**:
+  - `.github/workflows/ci-release.yml` removes `tags: ["v*"]` and automatic push/PR macOS builds, keeping the fast `verify` job (`ubuntu-latest`) active and relegating cloud macOS/release builds to manual `workflow_dispatch`.
+  - Added `scripts/release_local.sh` to run version/changelog checks, full test gates, 3-way parallel local asset builds (macOS `.dmg`/`.zip`, Linux `x86_64`/`aarch64` static musl, deterministic `GNU_FORMAT` `kuroshio-server-bundle.tar.gz`, and basename-only `.sha256` files), and direct GitHub Release publishing.
+- **Tests**: Added unit tests for `mihomo.rs` port parsing, `smart_proxy.rs` dynamic discovery/recovery, `upstream_ports` schema/renderer handling, Python client non-`7897` auto-detection, CI trigger policy, `release_local.sh` syntax/help, and `v1.3.11` bilingual release notes extraction.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.10] - 2026-12-29
 
 ### 简体中文
