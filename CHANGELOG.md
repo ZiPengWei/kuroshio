@@ -5,6 +5,64 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.12] - 2026-12-29
+
+### 简体中文
+
+#### ✨ 核心更新
+- **网关全面支持 Clash Party（原 Mihomo Party）与双客户端无感兼容**：
+  - `gateway-rs/src/mihomo.rs` 新增 `MihomoClientKind` / `MihomoClientPaths` 统一抽象；`find_mihomo_socket_with_kind()` 同时扫描 Clash Verge Rev 与 Clash Party（`/tmp`、`$TMPDIR` 下 `mihomo-party*.sock`/`clash-party*.sock` 及 `/run/clash-party/*.sock`，**严格排除含 `helper` 的特权助手 socket**），按 `mtime` 降序并用真实 `UnixStream::connect` 探活跳过死 socket。
+  - 新增 `resolve_clash_party_runtime_yaml()`（兼容 `diffWorkDir: false` → `work/config.yaml` 与 `diffWorkDir: true` → `work/<current>/config.yaml`）、`active_client_paths()`、`ordered_runtime_yaml_candidates()`、`ordered_ruleset_dirs()`，并升级 `read_clash_configured_ports()` 覆盖 Clash Party 的 `runtime_yaml` / `mihomo.yaml` / `work/config.yaml`。
+  - `gateway-rs/src/net_guard.rs` 升级 `parse_clash_verge_active_profile()` 同时支持 Clash Verge `uid:` 与 Clash Party `id:`（保持缩进感知跳过嵌套 `selected:`/`override:`）；所有配置/索引/运行时路径切至 `active_client_paths()` 并支持双端热切换监听；`smart_proxy.rs` 与 `ai_learner.rs` 改用统一候选路径与规则集目录。
+  - `kuroshio_lib/renderer.py` 与 `net_guard.rs` 的 TUN 防回环规则补齐 `mihomo-alpha`、`mihomo-smart` 内核进程豁免。
+  - `query_overview()` 新增 `client_name` 字段，SwiftUI 菜单栏（`Models.swift` / `MenuBarView.swift`）以 `decodeIfPresent` 向后兼容，策略组标题动态显示 `Clash Party 策略组` / `Clash Verge 策略组` / `Mihomo 策略组`，离线提示中性化为「代理客户端未运行」。
+  - Python 客户端（`client/smart_proxy.py`、`client/ai_learner.py`、`client/net_guard.py`）同步支持 macOS 与 Linux 上的 Clash Party / Clash Verge socket 探活（跳过 `*helper*.sock` 与死 socket）及 Clash Party `work/config.yaml` / `work/*/config.yaml` / `mihomo.yaml` 端口解析。
+- **测试覆盖**：新增 `mihomo.rs` socket 过滤与 `diffWorkDir` 运行时路径解析/死 socket 跳过、`net_guard.rs` Clash Party `profile.yaml` 本地匹配、`mihomo-alpha`/`mihomo-smart` TUN 防回环断言、Python 三脚本 Clash Party socket 与配置解析，以及 `v1.3.12` 双语发版说明提取单测。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Full Clash Party (formerly Mihomo Party) Support & Dual-Client Compatibility**:
+  - Added unified `MihomoClientKind` / `MihomoClientPaths` abstraction in `gateway-rs/src/mihomo.rs`; `find_mihomo_socket_with_kind()` scans both Clash Verge Rev and Clash Party (`mihomo-party*.sock`/`clash-party*.sock` in `/tmp`/`$TMPDIR` and `/run/clash-party/*.sock`, strictly excluding `*helper*.sock`), sorts by `mtime` descending, and probes liveness via `UnixStream::connect` to skip stale sockets.
+  - Added `resolve_clash_party_runtime_yaml()` (supporting both `diffWorkDir: false` → `work/config.yaml` and `diffWorkDir: true` → `work/<current>/config.yaml`), `active_client_paths()`, `ordered_runtime_yaml_candidates()`, and `ordered_ruleset_dirs()`, and extended `read_clash_configured_ports()` to read Clash Party `runtime_yaml` / `mihomo.yaml` / `work/config.yaml`.
+  - Updated `gateway-rs/src/net_guard.rs` so `parse_clash_verge_active_profile()` supports both Clash Verge `uid:` and Clash Party `id:` (indent-aware, skipping nested `selected:`/`override:` entries), switched all profile/runtime paths to `active_client_paths()` with hot-switch watching, and updated `smart_proxy.rs` and `ai_learner.rs` to use ordered runtime/ruleset lookups.
+  - Added `mihomo-alpha` and `mihomo-smart` TUN anti-loop exemptions in both `kuroshio_lib/renderer.py` and `net_guard.rs`.
+  - Added `client_name` to `query_overview()` with backward-compatible `decodeIfPresent` decoding in SwiftUI (`Models.swift` / `MenuBarView.swift`), dynamically showing `Clash Party 策略组` / `Clash Verge 策略组` / `Mihomo 策略组` and neutral offline text.
+  - Updated Python clients (`client/smart_proxy.py`, `client/ai_learner.py`, `client/net_guard.py`) with cross-platform (macOS & Linux) Clash Party / Clash Verge socket discovery (skipping `*helper*.sock` and dead sockets) and Clash Party `work/config.yaml` / `work/*/config.yaml` / `mihomo.yaml` port parsing.
+- **Tests**: Added unit tests for `mihomo.rs` socket filtering, `diffWorkDir` path resolution, and dead-socket skipping, `net_guard.rs` Clash Party `profile.yaml` matching, `mihomo-alpha`/`mihomo-smart` anti-loop rules, Python Clash Party socket/config discovery, and `v1.3.12` bilingual release notes extraction.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.11] - 2026-12-29
 
 ### 简体中文
