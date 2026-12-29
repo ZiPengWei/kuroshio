@@ -265,6 +265,10 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     lan_suffixes = list(routing.get("extra_lan_suffixes") or [])
     if lan_suffixes:
         route_rules.append({"domain_suffix": lan_suffixes, "action": "reject"})
+    route_rules.extend([
+        {"domain_suffix": [".invalid"], "action": "reject"},
+        {"domain": ["xpui.app.spotify.com", "pl.scdn.co"], "action": "reject"},
+    ])
     # Loopback hairpin route rules so inner-tunnel HTTPS probes to landing_fqdn:443
     # hit per-relay Nginx SSL probe lanes (9450+idx) or landing_hy2 (9447) / direct (9443).
     for idx, r in enumerate(cfg.get("relays") or []):
@@ -322,11 +326,30 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "aistudio.google.com",
                 "openai.com",
                 "chatgpt.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
                 "anthropic.com",
                 "claude.ai",
                 "claude.com",
+                "cursor.sh",
+                "cursor.com",
+                "github.com",
+                "githubusercontent.com",
                 "githubcopilot.com",
                 "openrouter.ai",
+                "perplexity.ai",
+                "poe.com",
+                "deepseek.com",
+                "mistral.ai",
+                "cohere.com",
+                "groq.com",
+                "together.xyz",
+                "fireworks.ai",
+                "cerebras.ai",
+                "replicate.com",
+                "vercel.ai",
+                "windsurf.com",
+                "codeium.com",
                 "x.ai",
                 "grok.com",
                 "huggingface.co",
@@ -797,9 +820,10 @@ table inet filter {{
 
     chain mss_clamp {{
         type filter hook postrouting priority mangle; policy accept;
-        oifname != "lo" tcp flags syn / syn,rst ip protocol tcp tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size set rt mtu
-        oifname != "lo" tcp flags syn / syn,rst ip protocol tcp tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size > 1360 tcp option maxseg size set 1360
-        oifname != "lo" tcp flags syn / syn,rst ip6 nexthdr tcp tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size > 1340 tcp option maxseg size set 1340
+        oifname != "lo" meta nfproto ipv4 tcp flags syn / syn,rst tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size > 1360 tcp option maxseg size set 1360
+        oifname != "lo" meta nfproto ipv6 tcp flags syn / syn,rst tcp sport {{ {ssh_port}, 443 }} tcp option maxseg size > 1340 tcp option maxseg size set 1340
+        oifname != "lo" meta nfproto ipv4 tcp flags syn / syn,rst tcp option maxseg size > 1420 tcp option maxseg size set 1420
+        oifname != "lo" meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1400 tcp option maxseg size set 1400
     }}
 }}
 
@@ -1016,7 +1040,7 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         if solo_ai_hy2
         else relay_tcp_names + [landing_reality, landing_hy2]
     )
-    landing_direct_pool = [landing_hy2, landing_reality] + cf_names
+    landing_direct_pool = cf_names + [landing_reality, landing_hy2]
     hedge_pool = (
         [landing_reality, landing_hy2]
         if solo_ai_hy2
@@ -1084,8 +1108,10 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             "    max-failed-times: 2",
             "    proxies:",
             f'      - "{r_flag} 中转精品 · Reality 极稳直出"',
-            f'      - {cf_names[0]}',
+            f'      - "{r_flag} 中转精品 · Hysteria2 极速直出"',
+            f'      - "{flag_l} 落地原生 · 中转GIA主力 (TCP:443)"',
             f'      - "{flag_l} 落地原生 · Reality 极稳 (TCP直连)"',
+            f'      - "{flag_l} 落地原生 · Hysteria2 极速 (UDP直连)"',
         ])
 
     probe_relay_url = f"https://{dom['landing_fqdn']}/probe/relay-204" if has_relays else "https://www.gstatic.com/generate_204"
@@ -1152,13 +1178,13 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "    proxies:",
     ] + [f"      - {p}" for p in cf_names] + [
         '  - name: "🧭 落地直连极速容灾"',
-        "    type: url-test",
+        "    type: fallback",
         "    hidden: true",
+        "    lazy: false",
         "    url: https://www.gstatic.com/generate_204",
-        "    interval: 60",
-        "    timeout: 1800",
-        "    tolerance: 40",
-        "    max-failed-times: 1",
+        "    interval: 45",
+        "    timeout: 2200",
+        "    max-failed-times: 2",
         "    proxies:",
     ] + [f"      - {p}" for p in landing_direct_pool])
 
@@ -1289,6 +1315,9 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
         "  - DOMAIN,connectivitycheck.gstatic.com,DIRECT",
         "  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
         "  - DOMAIN-SUFFIX,msftncsi.com,DIRECT",
+        "  - DOMAIN-SUFFIX,invalid,REJECT",
+        "  - DOMAIN,xpui.app.spotify.com,REJECT",
+        "  - DOMAIN,pl.scdn.co,REJECT",
         "  - RULE-SET,learned-ai-direct,DIRECT",
         "  - DOMAIN-SUFFIX,release-assets.githubusercontent.com,🚀 节点选择",
         "  - DOMAIN-SUFFIX,objects.githubusercontent.com,🚀 节点选择",
@@ -1600,7 +1629,8 @@ def render_clash_template(cfg: Dict[str, Any]) -> str:
             public_bypass_plus.append(entry)
         else:
             lan_bypass_plus.append(entry)
-    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com"] + cluster_fqdns))
+    direct_node_fqdns = [d for d in cluster_fqdns if d != dom["edge_fqdn"]]
+    skip_domains = list(dict.fromkeys(["Mijia Cloud", "+.push.apple.com"] + direct_node_fqdns))
     fake_ip_filters = list(dict.fromkeys(
         ["+.lan", "+.local", "+.home.arpa", "+.internal", "+.ts.net", "time.*.com", "time.*.apple.com", "time.*.gov", "time.*.edu.cn", "+.ntp.org.cn", "pool.ntp.org", "ntp.*.com"]
         + cluster_fqdns
@@ -2095,6 +2125,7 @@ PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LogFilterPatterns=~(REALITY: processed invalid connection|canceled by remote with error code 0|mux connection closed: read frame header: EOF|connection upload closed: (unexpected EOF|ws closed:))
 
 [Install]
 WantedBy=multi-user.target
@@ -2222,18 +2253,41 @@ ExecStop=/bin/sh -c "/usr/sbin/nft delete table inet raw 2>/dev/null || true; /u
 """)
 
     # Sysctl turbo & hardening
-    _write_text(landing_dir / "etc/sysctl.d/99-kuroshio-turbo.conf", """net.core.default_qdisc = fq
+    landing_ssh_port = int(cfg["landing"]["hardened_ssh_port"])
+    _write_text(landing_dir / "etc/sysctl.d/99-kuroshio-turbo.conf", f"""net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.netdev_max_backlog = 16384
+net.core.somaxconn = 8192
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+net.core.rps_sock_flow_entries = 32768
+net.core.optmem_max = 65536
 net.ipv4.tcp_rmem = 4096 262144 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1360
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_thin_linear_timeouts = 1
 net.ipv4.tcp_ecn = 2
+net.ipv4.tcp_recovery = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+net.ipv4.tcp_early_retrans = 3
 net.ipv4.tcp_reordering = 20
+net.ipv4.tcp_retries2 = 15
+net.ipv4.tcp_syn_retries = 3
+net.ipv4.tcp_synack_retries = 2
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.ip_local_reserved_ports = {landing_ssh_port}
 net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_autocorking = 0
 net.ipv4.tcp_no_metrics_save = 1
@@ -2241,18 +2295,40 @@ net.ipv4.tcp_keepalive_time = 20
 net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 3
 net.netfilter.nf_conntrack_max = 131072
+net.netfilter.nf_conntrack_tcp_timeout_established = 3600
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 net.netfilter.nf_conntrack_udp_timeout = 60
 net.netfilter.nf_conntrack_udp_timeout_stream = 180
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+vm.stat_interval = 10
 """)
     _write_text(landing_dir / "etc/sysctl.d/99-kuroshio-hardening.conf", """net.ipv4.conf.all.rp_filter = 1
 net.ipv4.conf.default.rp_filter = 1
 net.ipv4.conf.all.accept_redirects = 0
-net.ipv6.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
 net.ipv4.tcp_rfc1337 = 1
 kernel.kptr_restrict = 1
 kernel.yama.ptrace_scope = 1
 net.core.bpf_jit_harden = 2
+""")
+    _write_text(landing_dir / "etc/fail2ban/jail.d/99-kuroshio-sshd.conf", f"""[sshd]
+enabled = true
+port = {landing_ssh_port}
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
 """)
 
     if cfg["landing"]["enable_unbound_dot"]:
@@ -2263,6 +2339,14 @@ net.core.bpf_jit_harden = 2
     so-reuseport: yes
     so-rcvbuf: 4m
     so-sndbuf: 4m
+    num-queries-per-thread: 4096
+    outgoing-range: 8192
+    outgoing-num-tcp: 128
+    incoming-num-tcp: 128
+    tcp-idle-timeout: 120000
+    max-reuse-tcp-queries: 200
+    aggressive-nsec: yes
+    infra-keep-probing: yes
     do-ip4: yes
     do-ip6: yes
     do-udp: yes
@@ -2286,7 +2370,6 @@ forward-zone:
     name: "."
     forward-tls-upstream: yes
     forward-addr: 1.1.1.1@853#cloudflare-dns.com
-    forward-addr: 8.8.8.8@853#dns.google
     forward-addr: 1.0.0.1@853#cloudflare-dns.com
     forward-addr: 8.8.4.4@853#dns.google
     forward-addr: 9.9.9.9@853#dns.quad9.net

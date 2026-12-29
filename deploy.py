@@ -415,6 +415,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
         "etc/tmpfiles.d/kuroshio.conf",
         "etc/sysctl.d/99-kuroshio-turbo.conf",
         "etc/sysctl.d/99-kuroshio-hardening.conf",
+        "etc/fail2ban/jail.d/99-kuroshio-sshd.conf",
         "etc/systemd/system/kuroshio-console.service",
         "etc/systemd/system/kuroshio-self-update.service",
         "etc/systemd/system/kuroshio-self-update.path",
@@ -569,6 +570,19 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
                 subprocess.run(_ssh_base_args(relay) + ["umask 077 && cat > /etc/sing-box/cert/landing-privkey.pem && chmod 0640 /etc/sing-box/cert/landing-privkey.pem"], input=pk, check=True)
                 print(f"  [CERT] 已将落地机 TLS 证书同步至 {rid}:/etc/sing-box/cert/landing-*.pem")
 
+    relay_sys_probe = subprocess.run(
+        _ssh_base_args(relay) + ["systemctl --version 2>/dev/null | head -n 1 || true"],
+        capture_output=True,
+        text=True,
+    )
+    relay_sys_ver = parse_systemd_version(relay_sys_probe.stdout) if relay_sys_probe.returncode == 0 else None
+    relay_overrides: Dict[str, str] = {}
+    relay_sb_unit_fp = rroot / "etc/systemd/system/kuroshio-singbox.service"
+    if relay_sb_unit_fp.exists() and (relay_sys_ver is None or relay_sys_ver < 253):
+        relay_overrides["etc/systemd/system/kuroshio-singbox.service"] = strip_log_filter_patterns(
+            relay_sb_unit_fp.read_text(encoding="utf-8")
+        )
+
     bundle_files: List[Tuple[Path, str]] = []
     for rel in [
         "etc/kuroshio-relay/realm.json",
@@ -585,7 +599,7 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
         if fp.exists():
             bundle_files.append((fp, f"/{rel}"))
     bundle_files.append((REPO_ROOT / "server/relay/kuroshio-relay-probe.py", "/usr/local/bin/kuroshio-relay-probe.py"))
-    _push_tar_bundle(relay, bundle_files)
+    _push_tar_bundle(relay, bundle_files, text_overrides=relay_overrides)
     is_nat_bridge = relay.get("network_mode") == "ipv4_nat_bridge"
     if is_nat_bridge:
         svc_cmd = (

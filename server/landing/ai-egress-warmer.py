@@ -17,9 +17,14 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 RUNTIME_CFG_PATH = Path(os.environ.get("KUROSHIO_RUNTIME_CONFIG", "/etc/kuroshio/cluster-runtime.json"))
+BACKOFF_PATH = Path(os.environ.get("KUROSHIO_WARMER_BACKOFF", "/run/kuroshio-warmer-backoff.json"))
+MAX_WARM_TARGETS = 64
+MAX_WORKERS = 8
+BACKOFF_FAIL_THRESHOLD = 3
+BACKOFF_COOLDOWN_SEC = 3600
 
 CORE_AI_HOSTS = [
     "api.openai.com",
@@ -152,6 +157,65 @@ def warm_host(
         return False
 
 
+def _save_backoff(path: Path, data: Dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def select_warm_targets(
+    learned: Dict[str, Any],
+    backoff: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[float] = None,
+    max_targets: int = MAX_WARM_TARGETS,
+) -> List[str]:
+    """Always preserve CORE_AI_HOSTS, skip direct routes and backed-off dead hosts,
+    and append learned domains sorted by recency (updated_at desc)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    core_set: Set[str] = {h.strip().lower() for h in CORE_AI_HOSTS}
+    targets: List[str] = list(CORE_AI_HOSTS)
+    backoff_map = backoff if isinstance(backoff, dict) else {}
+
+    candidates: List[Tuple[float, str]] = []
+    domains = learned.get("domains") if isinstance(learned, dict) else None
+    if isinstance(domains, dict):
+        for raw_dom, info in domains.items():
+            if not isinstance(raw_dom, str):
+                continue
+            dom = raw_dom.strip().lower()
+            if "." not in dom or len(dom) >= 120 or dom in core_set:
+                continue
+            meta = info if isinstance(info, dict) else {}
+            if str(meta.get("route") or "").strip().lower() == "direct":
+                continue
+            bf = backoff_map.get(dom)
+            if isinstance(bf, dict):
+                skip_until = float(bf.get("skip_until", 0.0) or 0.0)
+                if skip_until > now:
+                    continue
+            try:
+                upd = float(meta.get("updated_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                upd = 0.0
+            candidates.append((upd, dom))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    seen: Set[str] = set(core_set)
+    limit = max(len(targets), int(max_targets))
+    for _, dom in candidates:
+        if len(targets) >= limit:
+            break
+        if dom not in seen:
+            seen.add(dom)
+            targets.append(dom)
+    return targets
+
+
 def _warm_one(host: str, use_unbound: bool, ssl_ctx: ssl.SSLContext) -> Tuple[bool, bool]:
     resolved_ip: Optional[str] = None
     dns_ok = False
@@ -168,23 +232,40 @@ def main() -> int:
     learned = load_json(state_dir / "learned-ai.json", {})
     use_unbound = bool((rt.get("landing") or {}).get("enable_unbound_dot", False))
 
-    hosts: Set[str] = set(CORE_AI_HOSTS)
-    for dom in (learned.get("domains") or {}).keys():
-        if isinstance(dom, str) and "." in dom and len(dom) < 120:
-            hosts.add(dom.strip().lower())
-
-    targets = sorted(hosts)[:32]
+    now = time.time()
+    raw_backoff = load_json(BACKOFF_PATH, {})
+    backoff: Dict[str, Any] = raw_backoff if isinstance(raw_backoff, dict) else {}
+    core_set: Set[str] = {h.strip().lower() for h in CORE_AI_HOSTS}
+    targets = select_warm_targets(learned, backoff=backoff, now_ts=now, max_targets=MAX_WARM_TARGETS)
     total = len(targets)
     ssl_ctx = ssl.create_default_context()
     dns_ok = 0
     tls_ok = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         results = list(ex.map(lambda h: _warm_one(h, use_unbound, ssl_ctx), targets))
-    for d_ok, t_ok in results:
+
+    backoff_dirty = False
+    for host, (d_ok, t_ok) in zip(targets, results):
         if d_ok:
             dns_ok += 1
         if t_ok:
             tls_ok += 1
+        if host.lower() in core_set:
+            continue
+        if (not use_unbound or d_ok) and t_ok:
+            if host in backoff:
+                backoff.pop(host, None)
+                backoff_dirty = True
+        elif (not d_ok) and (not t_ok):
+            entry = backoff.get(host) if isinstance(backoff.get(host), dict) else {}
+            fails = int(entry.get("fails", 0) or 0) + 1
+            skip_until = now + BACKOFF_COOLDOWN_SEC if fails >= BACKOFF_FAIL_THRESHOLD else 0.0
+            backoff[host] = {"fails": fails, "skip_until": skip_until, "last_fail": now}
+            backoff_dirty = True
+
+    if backoff_dirty:
+        _save_backoff(BACKOFF_PATH, backoff)
+
     print(f"kuroshio-ai-warmer: dns={dns_ok}/{total} tls={tls_ok}/{total}")
     return 0
 

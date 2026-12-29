@@ -283,7 +283,10 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertEqual(len(rule_lines), len(set(rule_lines)), f"Duplicate rules detected: {[ln for ln in rule_lines if rule_lines.count(ln) > 1]}")
             for fqdn in expected_cluster_fqdns:
                 self.assertIn(f"  - DOMAIN,{fqdn},DIRECT", yaml_txt, f"Missing exact cluster rule: {fqdn}")
-                self.assertIn(f'    - "{fqdn}"', skip_blk, f"Missing cluster fqdn in skip-domain: {fqdn}")
+                if fqdn == cfg["domains"]["edge_fqdn"]:
+                    self.assertNotIn(f'    - "{fqdn}"', skip_blk, f"edge_fqdn must not be in skip-domain so TUN can sniff SNI: {fqdn}")
+                else:
+                    self.assertIn(f'    - "{fqdn}"', skip_blk, f"Missing cluster fqdn in skip-domain: {fqdn}")
                 self.assertIn(f'    - "{fqdn}"', fip_blk, f"Missing cluster fqdn in fake-ip-filter: {fqdn}")
                 self.assertIn(f'    "{fqdn}":\n      - https://dns.alidns.com/dns-query', nsp_blk, f"Missing cluster fqdn in nameserver-policy: {fqdn}")
             for ns_key in (
@@ -481,7 +484,7 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
                 tun_dns_pos = yaml_tun.find("\ndns:\n")
                 tun_skip_blk = yaml_tun[tun_skip_pos:tun_dns_pos]
                 self.assertNotIn(f'    - "+.{cfg_tun["domains"]["base_domain"]}"', tun_skip_blk)
-                self.assertIn(f'    - "{cfg_tun["domains"]["edge_fqdn"]}"', tun_skip_blk)
+                self.assertNotIn(f'    - "{cfg_tun["domains"]["edge_fqdn"]}"', tun_skip_blk)
                 self.assertIn(f'    - "{cfg_tun["domains"]["landing_fqdn"]}"', tun_skip_blk)
                 for pub_dom in ("+.portal.example.com", "+.corp.example.cn", "+.git.example.net"):
                     self.assertNotIn(f'    - "{pub_dom}"', tun_skip_blk, f"Public bypass domain must not be in skip-domain: {pub_dom}")
@@ -507,9 +510,20 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertNotIn("AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,telegramcidr))", yaml_txt)
 
             direct_blk = group_block("🧭 落地直连极速容灾")
-            self.assertIn("    type: url-test", direct_blk)
-            self.assertLess(direct_blk.find("Hysteria2 极速 (UDP直连)"), direct_blk.find("Reality 极稳 (TCP直连)"))
-            self.assertLess(direct_blk.find("Reality 极稳 (TCP直连)"), direct_blk.find("CF优选1"))
+            self.assertIn("    type: fallback", direct_blk)
+            self.assertIn("    lazy: false", direct_blk)
+            self.assertLess(direct_blk.find("CF优选1"), direct_blk.find("Reality 极稳 (TCP直连)"))
+            self.assertLess(direct_blk.find("Reality 极稳 (TCP直连)"), direct_blk.find("Hysteria2 极速 (UDP直连)"))
+
+            ai_relay_blk = group_block("🛡️ AI 中转直出容灾")
+            self.assertNotIn("CF优选", ai_relay_blk)
+            self.assertIn("    type: fallback", ai_relay_blk)
+            self.assertIn("中转精品 · Reality 极稳直出", ai_relay_blk)
+            self.assertIn("落地原生 · Reality 极稳 (TCP直连)", ai_relay_blk)
+
+            self.assertIn("  - DOMAIN-SUFFIX,invalid,REJECT", yaml_txt)
+            self.assertIn("  - DOMAIN,xpui.app.spotify.com,REJECT", yaml_txt)
+            self.assertIn("  - DOMAIN,pl.scdn.co,REJECT", yaml_txt)
 
             vid_blk = group_block("📺 视频与大流量分流")
             self.assertLess(vid_blk.find("📺 视频大流量自动选快"), vid_blk.find("🧭 落地直连极速容灾"))
@@ -519,6 +533,21 @@ class TestRelayTierRoutingAndClientConfig(unittest.TestCase):
             self.assertNotIn("flush ruleset", land_nft)
             self.assertIn("table inet raw", land_nft)
             self.assertIn("maxseg size set 1360", land_nft)
+            self.assertIn('oifname != "lo" meta nfproto ipv4 tcp flags syn / syn,rst tcp sport { ', land_nft)
+            self.assertIn('oifname != "lo" meta nfproto ipv6 tcp flags syn / syn,rst tcp sport { ', land_nft)
+            self.assertIn("maxseg size > 1420 tcp option maxseg size set 1420", land_nft)
+            self.assertIn("maxseg size > 1400 tcp option maxseg size set 1400", land_nft)
+            unbound_conf = (out / "landing/etc/unbound/unbound.conf.d/99-kuroshio.conf").read_text(encoding="utf-8")
+            self.assertIn("outgoing-num-tcp: 128", unbound_conf)
+            self.assertIn("aggressive-nsec: yes", unbound_conf)
+            self.assertNotIn("8.8.8.8@853", unbound_conf)
+            f2b_jail = (out / "landing/etc/fail2ban/jail.d/99-kuroshio-sshd.conf").read_text(encoding="utf-8")
+            self.assertIn("_SYSTEMD_UNIT=ssh.service", f2b_jail)
+            sb_cfg = json.loads((out / "landing/etc/sing-box/config.json").read_text(encoding="utf-8"))
+            ipv4_rules = [r for r in sb_cfg["route"]["rules"] if r.get("strategy") == "ipv4_only" and r.get("server") == "local-unbound"]
+            self.assertTrue(ipv4_rules and "cursor.sh" in ipv4_rules[0]["domain_suffix"] and "github.com" in ipv4_rules[0]["domain_suffix"])
+            self.assertTrue(any(r.get("action") == "reject" and ".invalid" in (r.get("domain_suffix") or []) for r in sb_cfg["route"]["rules"]))
+            self.assertTrue(any(r.get("action") == "reject" and "xpui.app.spotify.com" in (r.get("domain") or []) for r in sb_cfg["route"]["rules"]))
             self.assertTrue((out / "landing/etc/systemd/system/ssh.service.d/oom.conf").is_file())
             self.assertTrue((out / "landing/etc/systemd/system/nftables.service.d/override.conf").is_file())
 
@@ -651,6 +680,8 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertTrue((out / "landing/etc/nginx/snippets/china-isp-geo.conf").is_file())
             self.assertTrue((out / "relays/relay1/etc/systemd/system/kuroshio-relay.service").is_file())
             self.assertTrue((out / "relays/relay1/etc/systemd/system/kuroshio-singbox.service").is_file())
+            r1_sb_unit = (out / "relays/relay1/etc/systemd/system/kuroshio-singbox.service").read_text(encoding="utf-8")
+            self.assertIn("LogFilterPatterns=", r1_sb_unit)
             sb = json.loads((out / "landing/etc/sing-box/config.json").read_text(encoding="utf-8"))
             self.assertTrue(any(r.get("override_port") == 9450 for r in sb["route"]["rules"]))
 
@@ -1053,6 +1084,21 @@ class TestStage1Optimizations(unittest.TestCase):
             self.assertEqual(m_dns.call_count, 13)
             self.assertEqual(m_tls.call_count, 13)
             self.assertIn("kuroshio-ai-warmer: dns=13/13 tls=13/13", buf.getvalue())
+
+        # Verify direct-route filtering, recency ordering, >32 capacity, and dead-host backoff
+        learned_domains = {f"z-ai-{i:02d}.example.invalid": {"route": "landing_first", "updated_at": 1000 + i} for i in range(30)}
+        learned_domains["direct-skip.example.invalid"] = {"route": "direct", "updated_at": 99999}
+        learned_domains["dead-backoff.example.invalid"] = {"route": "landing_first", "updated_at": 99998}
+        picked = mod.select_warm_targets(
+            {"domains": learned_domains},
+            backoff={"dead-backoff.example.invalid": {"fails": 3, "skip_until": 5000.0}},
+            now_ts=2000.0,
+        )
+        self.assertGreater(len(picked), 32)
+        self.assertEqual(set(mod.CORE_AI_HOSTS) <= set(picked), True)
+        self.assertNotIn("direct-skip.example.invalid", picked)
+        self.assertNotIn("dead-backoff.example.invalid", picked)
+        self.assertEqual(picked[len(mod.CORE_AI_HOSTS)], "z-ai-29.example.invalid")
 
     def test_anti_cn_guard_cold_starts_sticky_gfe_before_unbound(self) -> None:
         from unittest import mock

@@ -83,6 +83,17 @@ const SKIP_SUFFIXES: &[&str] = &[
     ".alipay.com",
     ".weibo.com",
     ".zhihu.com",
+    ".163.com",
+    ".126.net",
+    ".127.net",
+    ".netease.com",
+    ".kugou.com",
+    ".kuwo.cn",
+    ".douban.com",
+    ".xiaohongshu.com",
+    ".xhscdn.com",
+    ".mihoyo.com",
+    ".hoyoverse.com",
     ".figma.com",
     ".doubleclick.net",
     ".googlesyndication.com",
@@ -437,6 +448,11 @@ pub fn collect_cluster_infra_hosts(client: &ClientConfigFile) -> (HashSet<String
             if let Some(h) = normalize_domain(raw_url) {
                 prefix_set.insert(h);
             }
+        }
+    }
+    for raw_bypass in &client.extra_no_proxy {
+        if let Some(h) = normalize_domain(raw_bypass) {
+            prefix_set.insert(h);
         }
     }
 
@@ -1535,5 +1551,31 @@ IGNORED_API_URL=http://127.0.0.1:7899/https/edge.example.org/console
         );
         assert!(p_partial["bench"].get("direct").is_none());
         assert_eq!(p_partial["bench"]["landing_first"]["rtt_ms"], 120.0);
+    }
+
+    #[test]
+    fn skips_domestic_entertainment_and_extra_no_proxy_domains() {
+        let client = ClientConfigFile {
+            base_domain: "example.org".to_string(),
+            extra_no_proxy: vec![".corp-bypass.example.net".to_string(), "direct-app.test".to_string()],
+            ..Default::default()
+        };
+        let (exact_infra, prefix_infra) = collect_cluster_infra_hosts(&client);
+        for blocked in [
+            "music.163.com",
+            "interface.music.163.com",
+            "xiaohongshu.com",
+            "corp-bypass.example.net",
+            "ai.corp-bypass.example.net",
+            "direct-app.test",
+            "sub.direct-app.test",
+        ] {
+            assert!(
+                should_skip_domain(blocked, &exact_infra, &prefix_infra),
+                "expected {} to be skipped",
+                blocked
+            );
+        }
+        assert!(!should_skip_domain("api.openai-proxy.example.net", &exact_infra, &prefix_infra));
     }
 }

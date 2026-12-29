@@ -2372,27 +2372,114 @@ fn escape_curl_cfg(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Runs `/usr/bin/curl` passing URL & headers via stdin `-K -` so secrets never appear in `ps`.
-pub async fn curl_direct_http(
+fn sanitize_curl_interface(interface: Option<&str>) -> Option<&str> {
+    let raw = interface?.trim();
+    if raw.is_empty()
+        || raw.starts_with("utun")
+        || raw.starts_with("lo")
+        || raw.starts_with("bridge")
+    {
+        return None;
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn build_curl_direct_cfg(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
-    body: Option<&[u8]>,
+    body_path: Option<&Path>,
     timeout_sec: u64,
-) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
+    interface: Option<&str>,
+) -> String {
     let mut cfg = format!(
         "url = \"{}\"\nrequest = \"{}\"\nmax-time = {}\nnoproxy = \"*\"\nsilent\nshow-error\ninclude\n",
         escape_curl_cfg(url),
         method,
         timeout_sec
     );
+    if let Some(iface) = sanitize_curl_interface(interface) {
+        cfg.push_str(&format!("interface = \"{}\"\n", escape_curl_cfg(iface)));
+    }
     for &(k, v) in headers {
         cfg.push_str(&format!(
             "header = \"{}\"\n",
             escape_curl_cfg(&format!("{}: {}", k, v))
         ));
     }
+    if let Some(p) = body_path {
+        cfg.push_str(&format!(
+            "data-binary = \"@{}\"\n",
+            escape_curl_cfg(&p.to_string_lossy())
+        ));
+    }
+    cfg
+}
 
+fn is_curl_iface_bind_error(code: Option<i32>, stderr: &str) -> bool {
+    if code == Some(45) {
+        return true;
+    }
+    let low = stderr.to_ascii_lowercase();
+    low.contains("could not bind")
+        || low.contains("couldn't bind")
+        || low.contains("bind failed")
+        || low.contains("failed binding local connection")
+        || low.contains("no such device")
+}
+
+async fn run_curl_cfg(
+    cfg: &str,
+    timeout_sec: u64,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), (Option<i32>, String)> {
+    let mut child = Command::new("/usr/bin/curl")
+        .args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| (None, e.to_string()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .await
+            .map_err(|e| (None, e.to_string()))?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(timeout_sec + 3),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| (None, "curl timeout".to_string()))?
+    .map_err(|e| (None, e.to_string()))?;
+    if !out.status.success() {
+        return Err((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    parse_curl_include_response(&out.stdout).map_err(|e| (None, e))
+}
+
+/// Runs `/usr/bin/curl` passing URL & headers via stdin `-K -` so secrets never appear in `ps`.
+/// When `interface` is a valid physical interface, binds the request to bypass Clash TUN.
+pub async fn curl_direct_http(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout_sec: u64,
+    interface: Option<&str>,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
     let tmp_body = if let Some(b) = body {
         let p = std::env::temp_dir().join(format!(
             "kuroshio-curl-{}-{}.bin",
@@ -2400,44 +2487,37 @@ pub async fn curl_direct_http(
             unix_now_secs().to_bits()
         ));
         atomic_write_bytes(&p, b, 0o600).map_err(|e| e.to_string())?;
-        cfg.push_str(&format!(
-            "data-binary = \"@{}\"\n",
-            escape_curl_cfg(&p.to_string_lossy())
-        ));
         Some(p)
     } else {
         None
     };
 
-    let res = async {
-        let mut child = Command::new("/usr/bin/curl")
-            .args(["-K", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(cfg.as_bytes())
+    let bound_iface = sanitize_curl_interface(interface);
+    let cfg = build_curl_direct_cfg(
+        method,
+        url,
+        headers,
+        tmp_body.as_deref(),
+        timeout_sec,
+        bound_iface,
+    );
+    let res = match run_curl_cfg(&cfg, timeout_sec).await {
+        Ok(ok) => Ok(ok),
+        Err((code, err)) if bound_iface.is_some() && is_curl_iface_bind_error(code, &err) => {
+            let fallback_cfg = build_curl_direct_cfg(
+                method,
+                url,
+                headers,
+                tmp_body.as_deref(),
+                timeout_sec,
+                None,
+            );
+            run_curl_cfg(&fallback_cfg, timeout_sec)
                 .await
-                .map_err(|e| e.to_string())?;
-            let _ = stdin.shutdown().await;
+                .map_err(|(_, e)| e)
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(timeout_sec + 3),
-            child.wait_with_output(),
-        )
-        .await
-        .map_err(|_| "curl timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        parse_curl_include_response(&out.stdout)
-    }
-    .await;
+        Err((_, err)) => Err(err),
+    };
 
     if let Some(p) = tmp_body {
         let _ = fs::remove_file(p);
@@ -2861,6 +2941,7 @@ async fn probe_and_report_cf_telemetry(
             ],
             Some(&payload_bytes),
             8,
+            phys_iface.as_deref(),
         )
         .await
         {
@@ -2988,17 +3069,21 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         candidates.push(direct_alt);
     }
 
-    if force_telemetry {
-        let isp_state_pre = load_isp_state();
-        let entry_pre = read_cluster_isp_entry(&isp_state_pre, &cluster_id, &legacy_id);
-        let isp_hint = entry_pre
-            .get("last_isp")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
+    let phys_iface = state.guard.active_physical_iface();
+    let isp_state_pre = load_isp_state();
+    let entry_pre = read_cluster_isp_entry(&isp_state_pre, &cluster_id, &legacy_id);
+    let isp_hint = entry_pre
+        .get("last_isp")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    let mut telemetry_reported = false;
+    if force_telemetry && isp_hint != "default" {
         if probe_and_report_cf_telemetry(state, &cluster, &isp_hint, &sub_url).await {
+            telemetry_reported = true;
             let mut st_pre = load_isp_state();
             let mut entry = read_cluster_isp_entry(&st_pre, &cluster_id, &legacy_id);
             if let Some(obj) = entry.as_object_mut() {
@@ -3013,7 +3098,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
                     .get_mut("last_telemetry_ts_by_isp")
                     .and_then(|v| v.as_object_mut())
                 {
-                    tm.insert(isp_hint, json!(unix_now_secs()));
+                    tm.insert(isp_hint.clone(), json!(unix_now_secs()));
                 }
             }
             write_cluster_isp_entry(&mut st_pre, &cluster_id, &legacy_id, entry);
@@ -3029,6 +3114,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
             &[("User-Agent", "ClashVerge/Kuroshio-NetGuard")],
             None,
             10,
+            phys_iface.as_deref(),
         )
         .await
         {
@@ -3055,9 +3141,58 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
             }
         }
     }
-    let Some((detected_isp, sub_txt)) = fetched else {
+    let Some((mut detected_isp, mut sub_txt)) = fetched else {
         return false;
     };
+
+    if force_telemetry && !telemetry_reported {
+        if probe_and_report_cf_telemetry(state, &cluster, &detected_isp, &sub_url).await {
+            telemetry_reported = true;
+            let mut st_pre = load_isp_state();
+            let mut entry = read_cluster_isp_entry(&st_pre, &cluster_id, &legacy_id);
+            if let Some(obj) = entry.as_object_mut() {
+                if !obj
+                    .get("last_telemetry_ts_by_isp")
+                    .map(|v| v.is_object())
+                    .unwrap_or(false)
+                {
+                    obj.insert("last_telemetry_ts_by_isp".to_string(), json!({}));
+                }
+                if let Some(tm) = obj
+                    .get_mut("last_telemetry_ts_by_isp")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    tm.insert(detected_isp.clone(), json!(unix_now_secs()));
+                }
+            }
+            write_cluster_isp_entry(&mut st_pre, &cluster_id, &legacy_id, entry);
+            save_isp_state(&st_pre);
+
+            for cand in &candidates {
+                if let Ok((200, hdrs, body)) = curl_direct_http(
+                    "GET",
+                    cand,
+                    &[("User-Agent", "ClashVerge/Kuroshio-NetGuard")],
+                    None,
+                    10,
+                    phys_iface.as_deref(),
+                )
+                .await
+                {
+                    let fresh_txt = String::from_utf8_lossy(&body).into_owned();
+                    if fresh_txt.contains("proxies:") && fresh_txt.contains("proxy-groups:") {
+                        detected_isp = hdrs
+                            .get("x-kuroshio-isp")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(detected_isp);
+                        sub_txt = fresh_txt;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     if !sub_txt.contains("proxies:") || !sub_txt.contains("proxy-groups:") {
         state.log.warn(
@@ -3234,7 +3369,7 @@ async fn sync_isp_inner(state: &Arc<AppState>, reason: &str, force_telemetry: bo
         g.last_sync_at = Local::now().format("%H:%M:%S").to_string();
     }
 
-    if should_probe && !force_telemetry {
+    if should_probe && !force_telemetry && !telemetry_reported {
         if let Some(ref expected_uid) = profile_uid {
             if read_current_profile_uid().as_deref() != Some(expected_uid.as_str()) {
                 return false;
@@ -4091,5 +4226,37 @@ items:
         assert!(!np.contains("corp.example.cn"));
         assert!(!np.contains(".qq.com"));
         assert!(!np.contains(".taobao.com"));
+    }
+
+    #[test]
+    fn curl_direct_cfg_binds_valid_physical_interface_and_rejects_invalid() {
+        assert_eq!(super::sanitize_curl_interface(Some("en7")), Some("en7"));
+        assert_eq!(super::sanitize_curl_interface(Some("eth0.100")), Some("eth0.100"));
+        assert_eq!(super::sanitize_curl_interface(Some("utun6")), None);
+        assert_eq!(super::sanitize_curl_interface(Some("lo0")), None);
+        assert_eq!(super::sanitize_curl_interface(Some("bridge0")), None);
+        assert_eq!(super::sanitize_curl_interface(Some("en0\nurl=http://evil")), None);
+        assert_eq!(super::sanitize_curl_interface(Some("en0;id")), None);
+
+        let cfg_bound = super::build_curl_direct_cfg(
+            "GET",
+            "https://edge.example.invalid/sub/clash.yaml",
+            &[("User-Agent", "SyntheticAgent")],
+            None,
+            10,
+            Some("en7"),
+        );
+        assert!(cfg_bound.contains("interface = \"en7\"\n"));
+        assert!(cfg_bound.contains("noproxy = \"*\"\n"));
+
+        let cfg_unbound = super::build_curl_direct_cfg(
+            "GET",
+            "https://edge.example.invalid/sub/clash.yaml",
+            &[],
+            None,
+            10,
+            Some("utun6"),
+        );
+        assert!(!cfg_unbound.contains("interface = "));
     }
 }
