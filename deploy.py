@@ -594,6 +594,7 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
         "etc/systemd/system/kuroshio-relay-probe.service",
         "etc/systemd/system/ssh.service.d/oom.conf",
         "etc/systemd/system/nftables.service.d/override.conf",
+        "etc/fail2ban/jail.d/99-kuroshio-sshd.conf",
     ]:
         fp = rroot / rel
         if fp.exists():
@@ -618,6 +619,13 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
             "test -x /usr/local/bin/realm || (test -x /usr/bin/realm && ln -sf /usr/bin/realm /usr/local/bin/realm || true); "
             "test -f /var/www/kuroshio-relay/index.html || printf '<!doctype html><title>OK</title>\\n' > /var/www/kuroshio-relay/index.html; "
             "test -f /var/www/kuroshio-relay/robots.txt || printf 'User-agent: *\\nDisallow: /\\n' > /var/www/kuroshio-relay/robots.txt; "
+            "(id -u sing-box >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin sing-box) && "
+            "(id -u kuroshio-probe >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin kuroshio-probe) && "
+            "mkdir -p /etc/sing-box/cert && "
+            "chown root:sing-box /etc/sing-box /etc/sing-box/config.json && "
+            "chmod 0750 /etc/sing-box && chmod 0640 /etc/sing-box/config.json && "
+            "chown -R root:sing-box /etc/sing-box/cert && chmod 0750 /etc/sing-box/cert && "
+            "find /etc/sing-box/cert -maxdepth 1 -type f -name '*privkey*' -exec chmod 0640 {} + && "
             "(! command -v sing-box >/dev/null 2>&1 || sing-box check -c /etc/sing-box/config.json) && "
             "(! command -v nft >/dev/null 2>&1 || nft -c -f /etc/nftables.conf) && "
             "nginx -t && "
@@ -625,7 +633,7 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
             "systemctl daemon-reload && "
             + svc_cmd
             + "systemctl reload-or-restart nginx && "
-            + "(systemctl is-active --quiet fail2ban && systemctl reload fail2ban || true)"
+            + "(systemctl is-active --quiet fail2ban && systemctl restart fail2ban || true)"
         ],
         check=True,
     )

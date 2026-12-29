@@ -399,7 +399,7 @@ def render_landing_singbox_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     {"name": "kuroshio-warp", "uuid": sec["warp_uuid"], "flow": "xtls-rprx-vision"},
                     {"name": "kuroshio-mux", "uuid": _derive_mux_uuid(sec["vless_uuid"])},
                 ],
-                "multiplex": {"enabled": True, "padding": False},
+                "multiplex": {"enabled": True, "padding": True},
                 "tls": {
                     "enabled": True,
                     "server_name": dom["landing_fqdn"],
@@ -567,6 +567,13 @@ map $server_port $kuroshio_probe_lane {{
 {lane_map_body}
 }}
 
+map $trusted_sub_client_ip $kuroshio_login_rl_key {{
+    ""      $remote_addr;
+    default $trusted_sub_client_ip;
+}}
+
+limit_req_zone $kuroshio_login_rl_key zone=kuroshio_login:2m rate=10r/m;
+
 ssl_session_cache shared:SSL:30m;
 ssl_session_timeout 15m;
 ssl_session_tickets off;
@@ -660,6 +667,19 @@ server {{
         return 301 {con['base_path']}/;
     }}
 
+    location = {con['base_path']}/api/auth/login {{
+        limit_req zone=kuroshio_login burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Trusted-Client-IP "";
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+    }}
+
     location ^~ {con['base_path']}/ {{
         proxy_pass http://kuroshio_console;
         proxy_http_version 1.1;
@@ -721,6 +741,19 @@ server {{
 
     location = {con['base_path']} {{
         return 301 {con['base_path']}/;
+    }}
+
+    location = {con['base_path']}/api/auth/login {{
+        limit_req zone=kuroshio_login burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Trusted-Client-IP $trusted_sub_client_ip;
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
     }}
 
     location ^~ {con['base_path']}/ {{
@@ -787,6 +820,18 @@ table inet filter {{
     set throttled_relay_udp_v6 {{
         type ipv6_addr
     }}
+    set ssh_rl_v4 {{
+        type ipv4_addr
+        size 4096
+        flags dynamic,timeout
+        timeout 2m
+    }}
+    set ssh_rl_v6 {{
+        type ipv6_addr
+        size 4096
+        flags dynamic,timeout
+        timeout 2m
+    }}
 {counters_block}
 
     chain input {{
@@ -802,8 +847,14 @@ table inet filter {{
         ip6 saddr @throttled_relay_udp_v6 udp dport 443 reject with icmpx type port-unreachable
         ct state established,related accept
         ct state invalid drop
+        ip protocol icmp icmp type echo-request limit rate 20/second burst 40 packets accept
+        ip protocol icmp icmp type echo-request drop
         ip protocol icmp accept
+        ip6 nexthdr ipv6-icmp icmpv6 type echo-request limit rate 20/second burst 40 packets accept
+        ip6 nexthdr ipv6-icmp icmpv6 type echo-request drop
         ip6 nexthdr ipv6-icmp accept
+        meta nfproto ipv4 tcp dport {ssh_port} ct state new add @ssh_rl_v4 {{ ip saddr limit rate over 10/minute burst 15 packets }} drop
+        meta nfproto ipv6 tcp dport {ssh_port} ct state new add @ssh_rl_v6 {{ ip6 saddr limit rate over 10/minute burst 15 packets }} drop
         tcp dport {ssh_port} accept
         tcp dport 443 accept
         udp dport 443 accept
@@ -1917,7 +1968,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
                 "protocol": "h2mux",
                 "max_connections": 8,
                 "min_streams": 2,
-                "padding": False,
+                "padding": True,
             },
             "tls": {
                 "enabled": True,
@@ -2047,6 +2098,19 @@ table inet raw {{
 }}
 
 table inet filter {{
+    set ssh_rl_v4 {{
+        type ipv4_addr
+        size 4096
+        flags dynamic,timeout
+        timeout 2m
+    }}
+    set ssh_rl_v6 {{
+        type ipv6_addr
+        size 4096
+        flags dynamic,timeout
+        timeout 2m
+    }}
+
     chain input {{
         type filter hook input priority 0; policy drop;
         iifname "lo" accept
@@ -2054,8 +2118,14 @@ table inet filter {{
         meta nfproto ipv6 tcp flags syn / syn,rst tcp option maxseg size > 1340 tcp option maxseg size set 1340
         ct state established,related accept
         ct state invalid drop
+        ip protocol icmp icmp type echo-request limit rate 20/second burst 40 packets accept
+        ip protocol icmp icmp type echo-request drop
         ip protocol icmp accept
+        ip6 nexthdr ipv6-icmp icmpv6 type echo-request limit rate 20/second burst 40 packets accept
+        ip6 nexthdr ipv6-icmp icmpv6 type echo-request drop
         ip6 nexthdr ipv6-icmp accept
+        meta nfproto ipv4 tcp dport {int(relay['hardened_ssh_port'])} ct state new add @ssh_rl_v4 {{ ip saddr limit rate over 10/minute burst 15 packets }} drop
+        meta nfproto ipv6 tcp dport {int(relay['hardened_ssh_port'])} ct state new add @ssh_rl_v6 {{ ip6 saddr limit rate over 10/minute burst 15 packets }} drop
         tcp dport {int(relay['hardened_ssh_port'])} accept
         tcp dport {{ 443, {int(relay['direct_exit_port'])}, {int(relay['backup_v4_port'])} }} accept
         udp dport {{ 443, {int(relay['direct_exit_port'])} }} accept
@@ -2080,6 +2150,12 @@ OnFailure=vps-alert@%N.service
 [Service]
 ExecStop=
 ExecStop=/bin/sh -c "/usr/sbin/nft delete table inet raw 2>/dev/null || true; /usr/sbin/nft delete table inet filter 2>/dev/null || true{exec_stop_nat}"
+""")
+    _write_text(out_dir / "etc/fail2ban/jail.d/99-kuroshio-sshd.conf", f"""[sshd]
+enabled = true
+port = {int(relay['hardened_ssh_port'])}
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
 """)
 
 
@@ -2116,6 +2192,8 @@ After=network-online.target nftables.service
 
 [Service]
 Type=simple
+User=sing-box
+Group=sing-box
 ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
 Restart=always
 RestartSec=2s
@@ -2140,6 +2218,8 @@ After=network.target
 
 [Service]
 Type=simple
+User=kuroshio-probe
+Group=kuroshio-probe
 ExecStart=/usr/bin/python3 /usr/local/bin/kuroshio-relay-probe.py
 LoadCredential=probe_token:/etc/kuroshio/probe-token
 Restart=always
@@ -2147,7 +2227,10 @@ RestartSec=2s
 OOMScoreAdjust=-100
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
@@ -2397,7 +2480,13 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/kuroshio /root/.acme.sh /run /run/lock /var/log /var/www/kuroshio-site
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/kuroshio /run/lock -/run/kuroshio-probe /var/log /var/www/kuroshio-site
 
 [Install]
 WantedBy=multi-user.target
