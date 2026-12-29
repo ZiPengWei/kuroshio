@@ -5,6 +5,74 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.3.10] - 2026-12-29
+
+### 简体中文
+
+#### ✨ 核心更新
+- **客户端 TUN 物理网卡直连与三网优选防回环修复**：
+  - `gateway-rs/src/net_guard.rs` 为 `curl_direct_http` 增加物理网卡绑定（通过 stdin `-K -` 写入 `interface = "<iface>"`，严格过滤 `utun*`/`lo*`/`bridge*` 及非法字符，绑定异常时自动回退），确保直连探测与订阅拉取彻底绕开 TUN；同步修正首次 `isp_hint == "default"` 时先拉取订阅识别真实运营商再上报 CF 遥测，根除 `default` 桶污染。
+  - `kuroshio_lib/renderer.py` 将 `edge.<base_domain>` 从 `sniffer.skip-domain` 移除（保留 `fake-ip-filter` 与 `nameserver-policy`），使 TUN 下普通进程也能嗅探 SNI 并命中 `DIRECT` 规则，不再绕落地机回环。
+- **AI 策略组净化、预热器升级与防误学过滤**：
+  - 从 `🛡️ AI 中转直出容灾` 移除 `CF优选1 (WS)`，消除 Cloudflare 100s `524` 断流风险；`🧭 落地直连极速容灾` 修正为纯叶子 `fallback`（`CF优选1..4 → Reality → Hysteria2`），避免晚高峰高丢包下自动首选直连 Brutal Hy2 UDP。
+  - `server/landing/ai-egress-warmer.py` 强制保留全部 `CORE_AI_HOSTS`，跳过 `route == "direct"` 域，按 `updated_at` 倒序保留最多 `64` 个活跃 AI 域（并发 `8`），并新增非核心死域连续 `3` 次失败退避 `3600s` 机制。
+  - `gateway-rs/src/ai_learner.rs` 补充国内非 AI 娱乐/音乐域名过滤（`.163.com`、`.126.net`、`.netease.com`、`.xiaohongshu.com` 等），并将 `extra_no_proxy` 自动纳入跳过列表，防止直连业务域被误学入库。
+- **服务端全栈性能与安全加固**：
+  - `sing-box` `local-unbound` `ipv4_only` 清单扩充 19 个主流 AI 与开发域（`cursor.sh`/`cursor.com`/`github.com`/`oaistatic.com`/`perplexity.ai`/`deepseek.com` 等），双端同步静默 `REJECT` `.invalid`、`xpui.app.spotify.com`、`pl.scdn.co`。
+  - `etc/unbound/unbound.conf.d/99-kuroshio.conf` 调优 DoT 长连接复用与缓存参数（`num-queries-per-thread: 4096`、`outgoing-range: 8192`、`outgoing-num-tcp: 128`、`incoming-num-tcp: 128`、`tcp-idle-timeout: 120000`、`max-reuse-tcp-queries: 200`、`aggressive-nsec: yes`、`infra-keep-probing: yes`），剔除高延迟 `8.8.8.8@853`。
+  - 修复落地机 `nftables` `chain mss_clamp` 缺少显式 `meta nfproto ipv4` / `meta nfproto ipv6` 导致的 IPv4 `:443` 误钳制为 `1340` 问题，并补齐全局出站 `1420/1400` 兜底；合并完整 `99-kuroshio-turbo.conf` 与 `99-kuroshio-hardening.conf`。
+  - 新增 `etc/fail2ban/jail.d/99-kuroshio-sshd.conf` 显式监听 `_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session`，修复 Debian 12/13 下 Fail2ban 对 SSH 失明；为中转机 `kuroshio-singbox.service` 增加 `LogFilterPatterns` 探测噪音过滤，`deploy.py` 同步按远端 `systemd >= 253` 自动兼容剥离。
+- **测试覆盖**：新增 `edge_fqdn` `skip-domain`、AI 策略组去 CF WS、`fallback` 顺位、`mss_clamp` 协议族、Unbound DoT、Fail2ban `ssh.service`、预热器活跃度排序与死域退避、`curl_direct_http` 物理网卡校验及 `ai_learner` 防误学单测，并更新 `v1.3.10` 双语发版说明提取校验。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Client TUN Bypass & 3-ISP Preferred IP Anti-Loopback Fix**:
+  - Added physical NIC binding to `curl_direct_http` in `gateway-rs/src/net_guard.rs` (`interface = "<iface>"` via stdin `-K -`, rejecting `utun*`/`lo*`/`bridge*` and invalid characters with safe fallback) so direct probes and subscription fetches bypass TUN completely; fixed initial `isp_hint == "default"` ordering to fetch the real ISP header before reporting CF telemetry.
+  - Removed `edge.<base_domain>` from `sniffer.skip-domain` in `kuroshio_lib/renderer.py` (while keeping `fake-ip-filter` and `nameserver-policy`) so TUN traffic can sniff SNI and hit the `DIRECT` rule instead of looping through the landing node.
+- **AI Group Hygiene, Warmer Recency & False-Positive Filtering**:
+  - Removed `CF优选1 (WS)` from `🛡️ AI 中转直出容灾` to avoid Cloudflare 100s `524` timeouts; converted `🧭 落地直连极速容灾` to a leaf-only `fallback` (`CF优选1..4 → Reality → Hysteria2`) to prevent aggressive direct Brutal Hy2 UDP under peak loss.
+  - Upgraded `server/landing/ai-egress-warmer.py` to always preserve `CORE_AI_HOSTS`, skip `route == "direct"` entries, retain up to `64` most recently updated AI domains (`max_workers=8`), and back off non-core dead hosts for `3600s` after `3` consecutive failures.
+  - Extended `SKIP_SUFFIXES` in `gateway-rs/src/ai_learner.rs` with domestic entertainment/music domains and included `extra_no_proxy` hosts to prevent direct domains from being misclassified as AI gateways.
+- **Server-Side Performance & Security Hardening**:
+  - Expanded `sing-box` `local-unbound` `ipv4_only` rules with 19 AI/developer domains (`cursor.sh`/`cursor.com`/`github.com`/`oaistatic.com`/`perplexity.ai`/`deepseek.com`, etc.) and added silent `REJECT` rules for `.invalid`, `xpui.app.spotify.com`, and `pl.scdn.co` on both server and client.
+  - Tuned Unbound DoT connection reuse and caching (`num-queries-per-thread: 4096`, `outgoing-range: 8192`, `outgoing-num-tcp: 128`, `incoming-num-tcp: 128`, `tcp-idle-timeout: 120000`, `max-reuse-tcp-queries: 200`, `aggressive-nsec: yes`, `infra-keep-probing: yes`) and dropped the slower `8.8.8.8@853` upstream.
+  - Fixed landing `nftables` `chain mss_clamp` to use explicit `meta nfproto ipv4` / `meta nfproto ipv6` (preventing IPv4 `:443` from being clamped to `1340`) with `1420/1400` global fallbacks, and consolidated `99-kuroshio-turbo.conf` / `99-kuroshio-hardening.conf`.
+  - Added `etc/fail2ban/jail.d/99-kuroshio-sshd.conf` matching `_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session` for Debian 12/13, and added `LogFilterPatterns` to relay `kuroshio-singbox.service` with automatic `systemd >= 253` stripping in `deploy.py`.
+- **Tests**: Added unit test coverage for `edge_fqdn` `skip-domain`, CF-free AI relay fallback, `mss_clamp` address families, Unbound DoT tuning, Fail2ban `ssh.service`, warmer recency/backoff, `curl_direct_http` interface sanitization, `ai_learner` skip rules, and `v1.3.10` bilingual release notes extraction.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.9] - 2026-12-28
 
 ### 简体中文
