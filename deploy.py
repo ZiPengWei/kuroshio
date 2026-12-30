@@ -13,16 +13,19 @@ Commands:
 """
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -43,14 +46,40 @@ def _ssh_base_args(node: Dict[str, Any]) -> List[str]:
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=12",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=6",
         "-o", "StrictHostKeyChecking=accept-new",
         "-p", str(node.get("ssh_port", 22)),
     ]
+    proxy_cmd = str(os.environ.get("KUROSHIO_SSH_PROXY_CMD", "")).strip()
+    if proxy_cmd:
+        args.extend(["-o", f"ProxyCommand={proxy_cmd}"])
     key = str(node.get("ssh_key", "")).strip()
     if key:
         args.extend(["-i", os.path.expanduser(key)])
     args.append(f"{node.get('ssh_user', 'root')}@{node['ssh_host']}")
     return args
+
+
+def _push_binary_atomic(node: Dict[str, Any], local_path: Path, remote_path: str) -> None:
+    """Push a binary over gzip-compressed SSH stdin with unique temp name + SHA-256 verification."""
+    data = local_path.read_bytes()
+    local_sha = hashlib.sha256(data).hexdigest()
+    gz_data = gzip.compress(data, compresslevel=6)
+    tmp_remote = f"{remote_path}.new.{os.getpid()}.{int(time.time())}"
+    q_tmp = shlex.quote(tmp_remote)
+    q_dst = shlex.quote(remote_path)
+    cmd = (
+        f"set -e; "
+        f"trap 'rm -f {q_tmp}' EXIT; "
+        f"gunzip -c > {q_tmp}; "
+        f"chmod 0755 {q_tmp}; "
+        f"REMOTE_SHA=$(sha256sum {q_tmp} | awk '{{print $1}}'); "
+        f"test \"$REMOTE_SHA\" = {shlex.quote(local_sha)}; "
+        f"mv -f {q_tmp} {q_dst}; "
+        f"trap - EXIT"
+    )
+    subprocess.run(_ssh_base_args(node) + [cmd], input=gz_data, check=True)
 
 
 def _scp_file(node: Dict[str, Any], local_path: Path, remote_path: str) -> None:
@@ -467,6 +496,31 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
     bundle_files.append((REPO_ROOT / "console-rs/index.html", "/usr/local/share/kuroshio-console/index.html"))
     _push_tar_bundle(node, bundle_files, text_overrides=text_overrides)
 
+    # Push Hub agent token & minimal client profile via stdin only (never expose in CLI args or tar bundle)
+    hub_cfg = cfg.get("hub") or {}
+    if hub_cfg.get("enabled") and hub_cfg.get("agent_token"):
+        subprocess.run(
+            _ssh_base_args(node) + [
+                "umask 077 && mkdir -p /var/lib/kuroshio/hub-sub-fallback && "
+                "chmod 0750 /var/lib/kuroshio/hub-sub-fallback && "
+                "cat > /var/lib/kuroshio/hub-agent-token && "
+                "chmod 0600 /var/lib/kuroshio/hub-agent-token"
+            ],
+            input=(str(hub_cfg["agent_token"]).strip() + "\n").encode("utf-8"),
+            check=True,
+        )
+        profile_fp = lroot / "etc/kuroshio/hub-client-profile.json"
+        if profile_fp.exists():
+            subprocess.run(
+                _ssh_base_args(node) + [
+                    "umask 077 && mkdir -p /etc/kuroshio && "
+                    "cat > /etc/kuroshio/hub-client-profile.json && "
+                    "chmod 0600 /etc/kuroshio/hub-client-profile.json"
+                ],
+                input=profile_fp.read_bytes(),
+                check=True,
+            )
+
     # Push prebuilt binary via .new -> chmod -> mv -f to prevent ETXTBSY (supports x86_64 & aarch64)
     arch = "aarch64" if raw_arch in ("aarch64", "arm64") else "x86_64"
     candidates = [
@@ -475,8 +529,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
     ]
     local_bin = next((p for p in candidates if p.exists()), None)
     if local_bin is not None:
-        _scp_file(node, local_bin, "/usr/local/bin/kuroshio-console.new")
-        subprocess.run(_ssh_base_args(node) + ["chmod 0755 /usr/local/bin/kuroshio-console.new && mv -f /usr/local/bin/kuroshio-console.new /usr/local/bin/kuroshio-console"], check=True)
+        _push_binary_atomic(node, local_bin, "/usr/local/bin/kuroshio-console")
     else:
         print(
             f"  [提示] 未发现本地预编译 kuroshio-console ({arch})。"
@@ -684,27 +737,40 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 cfg = normalize_and_validate(cfg)
         except Exception as exc:
             print(f"[提示] 自动地域识别跳过（回退默认配置）: {exc}")
-    out_dir = REPO_ROOT / "dist" / "rendered"
-    render_all(cfg, out_dir)
-    if args.only in ("all", "dns"):
-        sync_cloudflare_dns(cfg, dry_run=args.dry_run)
-    if args.only in ("all", "landing"):
-        _deploy_landing(cfg, out_dir, dry_run=args.dry_run)
-    if args.only in ("all", "relays"):
-        for r in cfg["relays"]:
-            _deploy_relay(cfg, r, out_dir, dry_run=args.dry_run)
+    saved_client_cfg = REPO_ROOT / "dist" / "rendered" / "client" / "client-config.json"
+    with tempfile.TemporaryDirectory(prefix="kuroshio-apply-") as td:
+        out_dir = Path(td)
+        render_all(cfg, out_dir)
+        if args.only in ("all", "dns"):
+            sync_cloudflare_dns(cfg, dry_run=args.dry_run)
+        if args.only in ("all", "landing"):
+            _deploy_landing(cfg, out_dir, dry_run=args.dry_run)
+        if args.only in ("all", "relays"):
+            for r in cfg["relays"]:
+                _deploy_relay(cfg, r, out_dir, dry_run=args.dry_run)
+        src_client_cfg = out_dir / "client" / "client-config.json"
+        if src_client_cfg.exists():
+            saved_client_cfg.parent.mkdir(parents=True, exist_ok=True)
+            tmp_client = saved_client_cfg.with_suffix(".json.tmp")
+            shutil.copy2(src_client_cfg, tmp_client)
+            tmp_client.replace(saved_client_cfg)
 
     dom = cfg["domains"]
     sec = cfg["secrets"]
     con = cfg["console"]
+    hub = cfg.get("hub") or {}
     print("\n" + "=" * 66)
     print(f"  {cfg['project']['brand_name']} 部署汇总 {'[DRY-RUN]' if args.dry_run else '[APPLIED]'}")
     print("=" * 66)
-    print(f"  管制台入口 (CF 加速) : https://{dom['edge_fqdn']}{con['base_path']}/")
-    print(f"  管制台入口 (直连)    : https://{dom['landing_fqdn']}{con['base_path']}/")
+    if hub.get("enabled") and not hub.get("expose_local_console", False):
+        print(f"  统一总控台 (Hub)     : {hub['url']}")
+        print(f"  本地公网 /console/   : 已关闭（仅保留 127.0.0.1:{con['loopback_port']} 回环应急）")
+    else:
+        print(f"  管制台入口 (CF 加速) : https://{dom['edge_fqdn']}{con['base_path']}/")
+        print(f"  管制台入口 (直连)    : https://{dom['landing_fqdn']}{con['base_path']}/")
     print(f"  Clash 在线订阅       : https://{dom['edge_fqdn']}/sub/{sec['sub_token']}/clash.yaml")
     print(f"  Base64 节点订阅      : https://{dom['edge_fqdn']}/sub/{sec['sub_token']}/nodes.txt")
-    print(f"  客户端加速配置       : {out_dir / 'client/client-config.json'}")
+    print(f"  客户端加速配置       : {saved_client_cfg}")
     print("=" * 66)
     return 0
 

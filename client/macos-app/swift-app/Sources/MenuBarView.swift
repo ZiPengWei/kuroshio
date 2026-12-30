@@ -120,7 +120,15 @@ struct MenuBarView: View {
                     .foregroundStyle(.primary.opacity(0.82))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if ac.configuredCount > 1 {
+                if ac.isHub {
+                    Text("Hub 融合")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                        .fixedSize()
+                } else if ac.configuredCount > 1 {
                     Text("自动跟随 · \(ac.configuredCount) 集群")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(.blue)
@@ -584,7 +592,7 @@ struct MenuBarView: View {
                 store.triggerAction(.toggleTun)
             }
             actionButton(
-                title: "运维管制台",
+                title: ov.activeCluster?.isHub == true ? "Hub 总控台" : "运维管制台",
                 symbol: "safari",
                 loading: false,
                 disabled: !hasConsole

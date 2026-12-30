@@ -3,6 +3,7 @@ mod auth;
 mod cf_telemetry;
 mod config;
 mod fs_util;
+mod hub_agent;
 mod notify;
 mod redact;
 mod settings;
@@ -46,13 +47,13 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-struct AppState {
-    cfg: ConsoleRuntimeConfig,
-    auth: AuthManager,
-    ledger: TrafficLedger,
-    history: TelemetryHistory,
-    sampler: LiveSampler,
-    caches: MetricsCaches,
+pub(crate) struct AppState {
+    pub(crate) cfg: ConsoleRuntimeConfig,
+    pub(crate) auth: AuthManager,
+    pub(crate) ledger: TrafficLedger,
+    pub(crate) history: TelemetryHistory,
+    pub(crate) sampler: LiveSampler,
+    pub(crate) caches: MetricsCaches,
 }
 
 #[derive(Deserialize)]
@@ -445,7 +446,7 @@ fn no_store_json(status: StatusCode, body: Value) -> Response {
     resp
 }
 
-async fn run_subscription_rebuild(cfg: &ConsoleRuntimeConfig, fast: bool) -> (bool, String) {
+pub(crate) async fn run_subscription_rebuild(cfg: &ConsoleRuntimeConfig, fast: bool) -> (bool, String) {
     let script = cfg.update_sub_script.trim();
     if script.is_empty() || !std::path::Path::new(script).is_file() {
         return (false, "未找到订阅生成脚本".to_string());
@@ -902,7 +903,12 @@ async fn main() {
         .route("/console/api/ai-routes/{domain}", delete(api_ai_delete))
         .route("/console/rules/{token}/{route}", get(api_rule_provider))
         .route("/console/api/cf-telemetry", post(api_cf_telemetry))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
+
+    // Optionally start outbound Hub WebSocket Agent (pure Rust TLS + WSS)
+    if state.cfg.hub.enabled {
+        hub_agent::spawn_hub_agent(Arc::clone(&state));
+    }
 
     let listener = TcpListener::bind(&listen)
         .await

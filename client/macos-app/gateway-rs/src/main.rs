@@ -53,6 +53,12 @@ pub struct ClusterProfileConfig {
     pub api_bearer_token: String,
     #[serde(default)]
     pub cf_probe_seeds: Vec<String>,
+    #[serde(default)]
+    pub is_hub: bool,
+    #[serde(default)]
+    pub web_console_url: String,
+    #[serde(default)]
+    pub hub_cluster_id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,6 +75,9 @@ pub struct ClusterProfile {
     pub sub_url_direct: String,
     pub api_bearer_token: String,
     pub cf_probe_seeds: Vec<String>,
+    pub is_hub: bool,
+    pub web_console_url: String,
+    pub hub_cluster_id: String,
 }
 
 pub fn normalize_domain_bare(raw: &str) -> String {
@@ -96,6 +105,29 @@ fn collect_effective_console_urls(console_base_url: &str, console_urls: &[String
 impl ClusterProfile {
     pub fn effective_console_urls(&self) -> Vec<String> {
         collect_effective_console_urls(&self.console_base_url, &self.console_urls)
+    }
+
+    /// 返回给用户点击「打开控制台」的 Web URL（Hub 模式下直达根地址，而非 /client API 前缀）。
+    pub fn effective_web_console_url(&self) -> String {
+        let explicit = self.web_console_url.trim();
+        if explicit.starts_with("http://") || explicit.starts_with("https://") {
+            return format!("{}/", explicit.trim_end_matches('/'));
+        }
+        let first = self
+            .effective_console_urls()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if first.is_empty() {
+            return String::new();
+        }
+        let trimmed = first.trim_end_matches('/');
+        if self.is_hub {
+            if let Some(pos) = trimmed.rfind("/client") {
+                return format!("{}/", trimmed[..pos].trim_end_matches('/'));
+            }
+        }
+        format!("{}/", trimmed)
     }
 
     fn has_any_endpoint(&self) -> bool {
@@ -139,6 +171,12 @@ pub struct ClientConfigFile {
     pub sub_url_direct: String,
     #[serde(default)]
     pub api_bearer_token: String,
+    #[serde(default)]
+    pub is_hub: bool,
+    #[serde(default)]
+    pub web_console_url: String,
+    #[serde(default)]
+    pub hub_cluster_id: String,
     #[serde(default)]
     pub clusters: Vec<ClusterProfileConfig>,
     #[serde(default = "default_smart_port")]
@@ -202,6 +240,9 @@ impl Default for ClientConfigFile {
             sub_url_cf: String::new(),
             sub_url_direct: String::new(),
             api_bearer_token: String::new(),
+            is_hub: false,
+            web_console_url: String::new(),
+            hub_cluster_id: String::new(),
             clusters: Vec::new(),
             smart_proxy_port: default_smart_port(),
             ai_accel_port: default_accel_port(),
@@ -275,6 +316,9 @@ impl ClientConfigFile {
             sub_url_direct: raw.sub_url_direct.trim().to_string(),
             api_bearer_token: raw.api_bearer_token.trim().to_string(),
             cf_probe_seeds,
+            is_hub: raw.is_hub,
+            web_console_url: raw.web_console_url.trim().to_string(),
+            hub_cluster_id: raw.hub_cluster_id.trim().to_ascii_lowercase(),
         }
     }
 
@@ -295,6 +339,9 @@ impl ClientConfigFile {
             sub_url_direct: self.sub_url_direct.clone(),
             api_bearer_token: self.api_bearer_token.clone(),
             cf_probe_seeds: self.cf_probe_seeds.clone(),
+            is_hub: self.is_hub,
+            web_console_url: self.web_console_url.clone(),
+            hub_cluster_id: self.hub_cluster_id.clone(),
         };
         let top_prof = Self::normalize_cluster(&top_cfg, &self.brand_name, &self.cf_probe_seeds);
         if top_prof.has_any_endpoint() {
@@ -924,12 +971,7 @@ impl AppState {
                 } else {
                     cluster.brand_name.trim().to_string()
                 };
-                let cu = cluster
-                    .effective_console_urls()
-                    .into_iter()
-                    .next()
-                    .map(|u| format!("{}/", u.trim_end_matches('/')))
-                    .unwrap_or_default();
+                let cu = cluster.effective_web_console_url();
                 let ac = json!({
                     "mode": "matched",
                     "id": cluster.id,
@@ -937,6 +979,7 @@ impl AppState {
                     "base_domain": cluster.base_domain,
                     "profile_name": profile_name,
                     "configured_count": configured_count,
+                    "is_hub": cluster.is_hub,
                 });
                 (b, cu, ac)
             }
@@ -948,6 +991,7 @@ impl AppState {
                     "base_domain": "",
                     "profile_name": profile_name,
                     "configured_count": configured_count,
+                    "is_hub": false,
                 });
                 (default_brand_str.clone(), String::new(), ac)
             }
@@ -958,12 +1002,7 @@ impl AppState {
                     } else {
                         cluster.brand_name.trim().to_string()
                     };
-                    let cu = cluster
-                        .effective_console_urls()
-                        .into_iter()
-                        .next()
-                        .map(|u| format!("{}/", u.trim_end_matches('/')))
-                        .unwrap_or_default();
+                    let cu = cluster.effective_web_console_url();
                     let ac = json!({
                         "mode": "fallback",
                         "id": cluster.id,
@@ -971,6 +1010,7 @@ impl AppState {
                         "base_domain": cluster.base_domain,
                         "profile_name": "",
                         "configured_count": configured_count,
+                        "is_hub": cluster.is_hub,
                     });
                     (b, cu, ac)
                 } else {
@@ -981,6 +1021,7 @@ impl AppState {
                         "base_domain": "",
                         "profile_name": "",
                         "configured_count": configured_count,
+                        "is_hub": false,
                     });
                     (default_brand_str.clone(), String::new(), ac)
                 }

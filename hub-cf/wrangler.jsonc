@@ -1,0 +1,49 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "kuroshio-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/agent/*", "/sub/*", "/rules/*", "/client/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kuroshio-hub-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CLUSTER_ROOMS",
+        "class_name": "ClusterRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ClusterRoom"]
+    }
+  ],
+  "vars": {
+    "HUB_BRAND_NAME": "Kuroshio Hub",
+    "OFFLINE_GRACE_SEC": "120"
+  }
+}

@@ -34,6 +34,11 @@ const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 const BULK_LEARN_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 const BULK_LEARN_TTL_SEC: f64 = 7.0 * 86400.0;
 const BULK_POLL_INTERVAL_SEC: Duration = Duration::from_secs(5);
+const REGION_SYNC_POLL_INTERVAL_SEC: Duration = Duration::from_secs(2);
+const REGION_MAIN_GROUP: &str = "🚀 节点选择";
+const REGION_AI_GROUP: &str = "🤖 AI 服务";
+const REGION_HEDGE_GROUP: &str = "🛡️ AI 异构逃生专组";
+const REGION_MEDIA_GROUP: &str = "📺 视频与大流量分流";
 static LAST_SMART_PORT: AtomicU16 = AtomicU16::new(7898);
 static LAST_UPSTREAM_PORT: AtomicU16 = AtomicU16::new(0);
 
@@ -176,6 +181,203 @@ fn save_persisted_tun_mode(enabled: bool) {
     if let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) {
         bytes.push(b'\n');
         let _ = atomic_write_bytes(&tun_mode_state_path(), &bytes, 0o600);
+    }
+}
+
+fn region_sync_state_path() -> PathBuf {
+    state_dir().join("region-sync.json")
+}
+
+fn load_persisted_region_main_now() -> Option<String> {
+    let txt = fs::read_to_string(region_sync_state_path()).ok()?;
+    let v = serde_json::from_str::<Value>(&txt).ok()?;
+    v.get("last_main_now")
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_persisted_region_main_now(main_now: &str) {
+    let payload = json!({ "last_main_now": main_now });
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) {
+        bytes.push(b'\n');
+        let _ = atomic_write_bytes(&region_sync_state_path(), &bytes, 0o600);
+    }
+}
+
+fn extract_zone_tag_from_ai_group(name: &str) -> Option<&str> {
+    name.strip_prefix("🛡️ [")
+        .and_then(|s| s.strip_suffix("] AI 零丢包容灾"))
+        .filter(|tag| !tag.is_empty())
+}
+
+fn group_current_now<'a>(pmap: &'a serde_json::Map<String, Value>, group: &str) -> Option<&'a str> {
+    pmap.get(group)
+        .and_then(|v| v.get("now"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn group_contains_option(pmap: &serde_json::Map<String, Value>, group: &str, option: &str) -> bool {
+    pmap.get(group)
+        .and_then(|v| v.get("all"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some(option)))
+        .unwrap_or(false)
+}
+
+fn is_hub_strict_region_proxies(pmap: &serde_json::Map<String, Value>) -> bool {
+    let main_ok = pmap
+        .get(REGION_MAIN_GROUP)
+        .and_then(|v| v.get("type"))
+        .and_then(|v| v.as_str())
+        == Some("Selector");
+    if !main_ok {
+        return false;
+    }
+    let ai_ok = pmap
+        .get(REGION_AI_GROUP)
+        .and_then(|v| v.get("all"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|s| extract_zone_tag_from_ai_group(s).is_some())
+        })
+        .unwrap_or(false);
+    let media_ok = pmap
+        .get(REGION_MEDIA_GROUP)
+        .and_then(|v| v.get("all"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|s| s.starts_with("📺 [") && s.ends_with("] 视频与大流量"))
+        })
+        .unwrap_or(false);
+    ai_ok && media_ok
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegionSyncPlan {
+    next_last_main: Option<String>,
+    switches: Vec<(String, String)>,
+}
+
+fn plan_hub_region_sync(
+    pmap: &serde_json::Map<String, Value>,
+    last_main_now: Option<&str>,
+) -> Option<RegionSyncPlan> {
+    if !is_hub_strict_region_proxies(pmap) {
+        return None;
+    }
+    let main_now = group_current_now(pmap, REGION_MAIN_GROUP)?;
+    let mut switches: Vec<(String, String)> = Vec::new();
+    let mut next_last_main: Option<String> = None;
+
+    if last_main_now != Some(main_now) {
+        next_last_main = Some(main_now.to_string());
+        let zone_tag = pmap
+            .get(main_now)
+            .and_then(|v| v.get("all"))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .find_map(extract_zone_tag_from_ai_group)
+            });
+
+        if let Some(tag) = zone_tag {
+            let ai_target = format!("🛡️ [{}] AI 零丢包容灾", tag);
+            if group_contains_option(pmap, REGION_AI_GROUP, &ai_target)
+                && group_current_now(pmap, REGION_AI_GROUP) != Some(ai_target.as_str())
+            {
+                switches.push((REGION_AI_GROUP.to_string(), ai_target));
+            }
+            let media_target = format!("📺 [{}] 视频与大流量", tag);
+            if group_contains_option(pmap, REGION_MEDIA_GROUP, &media_target)
+                && group_current_now(pmap, REGION_MEDIA_GROUP) != Some(media_target.as_str())
+            {
+                switches.push((REGION_MEDIA_GROUP.to_string(), media_target));
+            }
+        }
+    }
+
+    // 隐藏 :7895 逃生组始终与有效 AI 服务区域对齐，防止手动单改 AI 分组后跨区泄漏
+    let eff_ai_now = switches
+        .iter()
+        .find(|(g, _)| g == REGION_AI_GROUP)
+        .map(|(_, t)| t.as_str())
+        .or_else(|| group_current_now(pmap, REGION_AI_GROUP));
+    if let Some(ai_tag) = eff_ai_now.and_then(extract_zone_tag_from_ai_group) {
+        let hedge_target = format!("🛡️ [{}] AI 异构逃生", ai_tag);
+        if group_contains_option(pmap, REGION_HEDGE_GROUP, &hedge_target)
+            && group_current_now(pmap, REGION_HEDGE_GROUP) != Some(hedge_target.as_str())
+        {
+            switches.push((REGION_HEDGE_GROUP.to_string(), hedge_target));
+        }
+    }
+
+    if next_last_main.is_none() && switches.is_empty() {
+        return None;
+    }
+    Some(RegionSyncPlan {
+        next_last_main,
+        switches,
+    })
+}
+
+async fn poll_and_sync_hub_region_groups(log: &Arc<LogHub>, last_main_now: &mut Option<String>) {
+    let (st, body) = mihomo_request("GET", "/proxies", None, 1.5).await;
+    if st != 200 || body.is_empty() {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return;
+    };
+    let Some(pmap) = val.get("proxies").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let Some(plan) = plan_hub_region_sync(pmap, last_main_now.as_deref()) else {
+        return;
+    };
+
+    let mut all_ok = true;
+    let mut applied: Vec<String> = Vec::new();
+    for (group, target) in &plan.switches {
+        let path = format!("/proxies/{}", urlencoding::encode(group));
+        let payload = json!({ "name": target });
+        let (pst, _) = mihomo_request("PUT", &path, Some(&payload), 2.5).await;
+        if (200..=299).contains(&pst) {
+            applied.push(format!("{} -> {}", group, target));
+        } else {
+            all_ok = false;
+            log.warn(
+                "net_guard",
+                format!(
+                    "Hub region sync failed: {} -> {} (status={})",
+                    group, target, pst
+                ),
+            );
+        }
+    }
+
+    if all_ok {
+        if let Some(ref next_main) = plan.next_last_main {
+            *last_main_now = Some(next_main.clone());
+            save_persisted_region_main_now(next_main);
+        }
+        if !applied.is_empty() {
+            let main_label = plan
+                .next_last_main
+                .as_deref()
+                .or_else(|| last_main_now.as_deref())
+                .unwrap_or("-");
+            log.info(
+                "net_guard",
+                format!("Hub region sync ({}): {}", main_label, applied.join(", ")),
+            );
+        }
     }
 }
 
@@ -644,6 +846,18 @@ fn strip_url_query(raw: &str) -> String {
 
 fn matches_local_profile_content(content: &str, c: &ClusterProfile) -> bool {
     let low = content.to_ascii_lowercase();
+    if low.contains("# kuroshio-hub-mode: merged") {
+        if !c.is_hub {
+            return false;
+        }
+        if !c.base_domain.is_empty() && low.contains(&format!("domain,{},direct", normalize_domain_bare(&c.base_domain))) {
+            return true;
+        }
+        return true;
+    }
+    if c.is_hub {
+        return false;
+    }
     if !c.base_domain.is_empty() {
         let pat = format!("domain-suffix,{},direct", normalize_domain_bare(&c.base_domain));
         if low.contains(&pat) {
@@ -707,16 +921,58 @@ pub fn resolve_active_cluster_from_yaml(
 
     if !active.url.trim().is_empty() {
         let clean_active = strip_url_query(&active.url);
-        for c in clusters {
-            let matched = url_matches_base_domain(&active.url, &c.base_domain)
-                || (!c.sub_url_cf.trim().is_empty()
-                    && clean_active == strip_url_query(&c.sub_url_cf))
+        let active_host = Url::parse(&active.url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+
+        // 1) 精确订阅 URL 匹配（最高优先级）
+        for c in &clusters {
+            let exact_sub = (!c.sub_url_cf.trim().is_empty()
+                && clean_active == strip_url_query(&c.sub_url_cf))
                 || (!c.sub_url_direct.trim().is_empty()
                     && clean_active == strip_url_query(&c.sub_url_direct));
-            if matched {
+            if exact_sub {
                 let profile_path = profiles_dir.and_then(resolve_profile_path);
                 return ActiveClusterResolution::Matched {
-                    cluster: c,
+                    cluster: c.clone(),
+                    profile_uid: active.uid,
+                    profile_name,
+                    profile_url: active.url,
+                    profile_path,
+                };
+            }
+        }
+
+        // 2) 精确主机名匹配（保证 hub.example.com 严格优先于父域 example.com）
+        if !active_host.is_empty() {
+            for c in &clusters {
+                let exact_host = (!c.edge_host.trim().is_empty()
+                    && active_host == c.edge_host.trim().to_ascii_lowercase())
+                    || (!c.landing_host.trim().is_empty()
+                        && active_host == c.landing_host.trim().to_ascii_lowercase())
+                    || (!c.base_domain.is_empty() && active_host == c.base_domain);
+                if exact_host {
+                    let profile_path = profiles_dir.and_then(resolve_profile_path);
+                    return ActiveClusterResolution::Matched {
+                        cluster: c.clone(),
+                        profile_uid: active.uid,
+                        profile_name,
+                        profile_url: active.url,
+                        profile_path,
+                    };
+                }
+            }
+        }
+
+        // 3) 最长 base_domain 后缀匹配（按域名长度降序）
+        let mut by_len: Vec<&ClusterProfile> = clusters.iter().collect();
+        by_len.sort_by(|a, b| b.base_domain.len().cmp(&a.base_domain.len()));
+        for c in by_len {
+            if url_matches_base_domain(&active.url, &c.base_domain) {
+                let profile_path = profiles_dir.and_then(resolve_profile_path);
+                return ActiveClusterResolution::Matched {
+                    cluster: c.clone(),
                     profile_uid: active.uid,
                     profile_name,
                     profile_url: active.url,
@@ -731,14 +987,16 @@ pub fn resolve_active_cluster_from_yaml(
         };
     }
 
-    // Local profile (empty URL): match by profile YAML content fingerprints.
+    // Local profile (empty URL): match Hub merged marker first, then cluster fingerprints.
     let profile_path = profiles_dir.and_then(resolve_profile_path);
     if let Some(ref pp) = profile_path {
         if let Ok(content) = fs::read_to_string(pp) {
-            for c in clusters {
-                if matches_local_profile_content(&content, &c) {
+            let mut ordered: Vec<&ClusterProfile> = clusters.iter().collect();
+            ordered.sort_by_key(|c| if c.is_hub { 0 } else { 1 });
+            for c in ordered {
+                if matches_local_profile_content(&content, c) {
                     return ActiveClusterResolution::Matched {
-                        cluster: c,
+                        cluster: c.clone(),
                         profile_uid: active.uid,
                         profile_name,
                         profile_url: String::new(),
@@ -1828,12 +2086,20 @@ pub async fn query_network_state() -> NetworkState {
 fn extract_relay_mode(yaml_txt: &str) -> String {
     static RE_MODE: OnceLock<Regex> = OnceLock::new();
     let re = RE_MODE.get_or_init(|| Regex::new(r"^\s*#\s*Kuroshio-Relay-Mode:\s*(\S+)").unwrap());
+    let mut is_hub_merged = false;
     for ln in yaml_txt.lines().take(12) {
         if let Some(c) = re.captures(ln) {
             return c[1].trim().to_ascii_lowercase();
         }
+        if ln.to_ascii_lowercase().contains("kuroshio-hub-mode: merged") {
+            is_hub_merged = true;
+        }
     }
-    "unknown".to_string()
+    if is_hub_merged {
+        "hub".to_string()
+    } else {
+        "unknown".to_string()
+    }
 }
 
 fn current_runtime_relay_mode() -> String {
@@ -1846,7 +2112,7 @@ fn current_runtime_relay_mode() -> String {
 
 fn group_probe_url(grp: &str, relay_mode: &str, landing_host: &str) -> String {
     let host = landing_host.trim();
-    if host.is_empty() || matches!(relay_mode, "throttled" | "down" | "solo") {
+    if host.is_empty() || matches!(relay_mode, "throttled" | "down" | "solo" | "hub") {
         return DEFAULT_PROBE_URL.to_string();
     }
     match grp {
@@ -2409,7 +2675,7 @@ fn extract_cf_slots(yaml_txt: &str) -> Vec<String> {
             if let Some(rest) = s.strip_prefix("server:") {
                 let ip = rest.trim().trim_matches(|c| c == '"' || c == '\'');
                 if ip.parse::<Ipv4Addr>().is_ok() {
-                    slots.insert(slot_id, ip.to_string());
+                    slots.entry(slot_id).or_insert_with(|| ip.to_string());
                     cur = None;
                 }
             }
@@ -2943,11 +3209,15 @@ async fn probe_and_report_cf_telemetry(
         return false;
     }
 
-    let probe_path = Url::parse(sub_url)
-        .ok()
-        .map(|u| u.path().to_string())
-        .filter(|p| p.starts_with('/'))
-        .unwrap_or_else(|| "/".to_string());
+    let probe_path = if cluster.is_hub {
+        "/api/auth/status".to_string()
+    } else {
+        Url::parse(sub_url)
+            .ok()
+            .map(|u| u.path().to_string())
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or_else(|| "/".to_string())
+    };
 
     let mut seen = HashSet::new();
     let mut seeds = Vec::new();
@@ -3784,6 +4054,26 @@ pub async fn run(state: Arc<AppState>) {
         });
     }
 
+    // 2s Kuroshio Hub strict region-zone联动（切日/美联动 AI 与零中转视频，切香港不断 AI）
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut rx = st.shutdown_rx.clone();
+            let mut last_main_now = load_persisted_region_main_now();
+            let mut ticker = tokio::time::interval(REGION_SYNC_POLL_INTERVAL_SEC);
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        poll_and_sync_hub_region_groups(&st.log, &mut last_main_now).await;
+                    }
+                }
+            }
+        });
+    }
+
     // Event-driven scutil watcher loop
     let mut rx = state.shutdown_rx.clone();
     while !*rx.borrow() {
@@ -4381,5 +4671,231 @@ items:
             Some("utun6"),
         );
         assert!(!cfg_unbound.contains("interface = "));
+    }
+
+    #[test]
+    fn hub_cluster_matches_before_parent_domain_and_resolves_web_url() {
+        let mut cfg = ClientConfigFile::default();
+        cfg.clusters = vec![
+            crate::ClusterProfileConfig {
+                id: "jp".to_string(),
+                label: "JP Cluster".to_string(),
+                base_domain: "example.invalid".to_string(),
+                edge_host: "edge.example.invalid".to_string(),
+                landing_host: "jp.example.invalid".to_string(),
+                console_base_url: "https://edge.example.invalid/console".to_string(),
+                sub_url_cf: "https://edge.example.invalid/sub/jp-tok/clash.yaml".to_string(),
+                is_hub: false,
+                ..Default::default()
+            },
+            crate::ClusterProfileConfig {
+                id: "hub".to_string(),
+                label: "Kuroshio Hub".to_string(),
+                base_domain: "hub.example.invalid".to_string(),
+                edge_host: "hub.example.invalid".to_string(),
+                console_base_url: "https://hub.example.invalid/client".to_string(),
+                web_console_url: "https://hub.example.invalid/".to_string(),
+                sub_url_cf: "https://hub.example.invalid/sub/hub-tok/clash.yaml".to_string(),
+                is_hub: true,
+                ..Default::default()
+            },
+        ];
+        let profiles_yaml = r#"
+current: hub1
+items:
+  - uid: hub1
+    name: Kuroshio Hub
+    file: hub1.yaml
+    url: https://hub.example.invalid/sub/other-tok/clash.yaml?isp=ct
+"#;
+        let res = super::resolve_active_cluster_from_yaml(&cfg, Some(profiles_yaml), None);
+        match res {
+            ActiveClusterResolution::Matched { cluster, .. } => {
+                assert!(cluster.is_hub);
+                assert_eq!(cluster.id, "hub");
+                assert_eq!(cluster.effective_web_console_url(), "https://hub.example.invalid/");
+            }
+            other => panic!("expected Matched hub, got {:?}", other),
+        }
+
+        // Hub 融合订阅头识别与空 landing_host 探测 URL 兜底
+        assert_eq!(
+            super::extract_relay_mode("# Kuroshio Hub\n# Kuroshio-Relay-Mode: hub\n"),
+            "hub"
+        );
+        assert_eq!(
+            super::extract_relay_mode("# Kuroshio Hub\n# Kuroshio-Hub-Mode: merged\n"),
+            "hub"
+        );
+        assert_eq!(
+            super::group_probe_url("⚡ 自动最优", "hub", ""),
+            super::DEFAULT_PROBE_URL
+        );
+
+        // 多集群 CF优选1 保留高优先级集群槽位（不覆盖）
+        let multi_yaml = r#"
+proxies:
+  - name: "[JP] CF优选1 (自动更新·WS)"
+    server: "172.64.229.50"
+  - name: "[LAX] CF优选1 (自动更新·WS)"
+    server: "104.18.12.99"
+"#;
+        assert_eq!(super::extract_cf_slots(multi_yaml)[0], "172.64.229.50");
+    }
+
+    #[test]
+    fn hub_region_sync_follows_landing_zones_preserves_hk_and_manual_overrides() {
+        use super::{
+            plan_hub_region_sync, REGION_AI_GROUP, REGION_HEDGE_GROUP, REGION_MAIN_GROUP,
+            REGION_MEDIA_GROUP,
+        };
+        let mk_hub_map = |main_now: &str, ai_now: &str, hedge_now: &str, media_now: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                REGION_MAIN_GROUP.to_string(),
+                json!({
+                    "type": "Selector",
+                    "now": main_now,
+                    "all": ["🇯🇵 日本专区", "🇭🇰 香港专区", "🇺🇸 美国专区", "DIRECT"]
+                }),
+            );
+            m.insert(
+                REGION_AI_GROUP.to_string(),
+                json!({
+                    "type": "Selector",
+                    "now": ai_now,
+                    "all": ["🛡️ [JP] AI 零丢包容灾", "🛡️ [LAX] AI 零丢包容灾"]
+                }),
+            );
+            m.insert(
+                REGION_HEDGE_GROUP.to_string(),
+                json!({
+                    "type": "Selector",
+                    "now": hedge_now,
+                    "all": ["🤖 AI 服务", "🛡️ [JP] AI 异构逃生", "🛡️ [LAX] AI 异构逃生"]
+                }),
+            );
+            m.insert(
+                REGION_MEDIA_GROUP.to_string(),
+                json!({
+                    "type": "Selector",
+                    "now": media_now,
+                    "all": ["📺 [JP] 视频与大流量", "📺 [LAX] 视频与大流量", "🇭🇰 香港专区", "DIRECT"]
+                }),
+            );
+            m.insert(
+                "🇯🇵 日本专区".to_string(),
+                json!({
+                    "type": "Selector",
+                    "all": ["[JP] 自动最优", "🛡️ [JP] AI 零丢包容灾", "📺 [JP] 视频与大流量"]
+                }),
+            );
+            m.insert(
+                "🇭🇰 香港专区".to_string(),
+                json!({
+                    "type": "Selector",
+                    "all": ["[HK] 自动最优", "[HK] HK-Reality"]
+                }),
+            );
+            m.insert(
+                "🇺🇸 美国专区".to_string(),
+                json!({
+                    "type": "Selector",
+                    "all": ["[LAX] 自动最优", "🛡️ [LAX] AI 零丢包容灾", "📺 [LAX] 视频与大流量"]
+                }),
+            );
+            m
+        };
+
+        // 1. 从日本切到美国 -> 同时切 AI、逃生、视频到 LAX
+        let map_lax = mk_hub_map(
+            "🇺🇸 美国专区",
+            "🛡️ [JP] AI 零丢包容灾",
+            "🤖 AI 服务",
+            "📺 [JP] 视频与大流量",
+        );
+        let plan_lax = plan_hub_region_sync(&map_lax, Some("🇯🇵 日本专区")).unwrap();
+        assert_eq!(plan_lax.next_last_main.as_deref(), Some("🇺🇸 美国专区"));
+        assert_eq!(
+            plan_lax.switches,
+            vec![
+                (REGION_AI_GROUP.to_string(), "🛡️ [LAX] AI 零丢包容灾".to_string()),
+                (REGION_MEDIA_GROUP.to_string(), "📺 [LAX] 视频与大流量".to_string()),
+                (REGION_HEDGE_GROUP.to_string(), "🛡️ [LAX] AI 异构逃生".to_string()),
+            ]
+        );
+
+        // 2. 切回日本 -> AI、逃生与零中转视频组全切回 JP
+        let map_jp = mk_hub_map(
+            "🇯🇵 日本专区",
+            "🛡️ [LAX] AI 零丢包容灾",
+            "🛡️ [LAX] AI 异构逃生",
+            "📺 [LAX] 视频与大流量",
+        );
+        let plan_jp = plan_hub_region_sync(&map_jp, Some("🇺🇸 美国专区")).unwrap();
+        assert_eq!(plan_jp.next_last_main.as_deref(), Some("🇯🇵 日本专区"));
+        assert_eq!(
+            plan_jp.switches,
+            vec![
+                (REGION_AI_GROUP.to_string(), "🛡️ [JP] AI 零丢包容灾".to_string()),
+                (REGION_MEDIA_GROUP.to_string(), "📺 [JP] 视频与大流量".to_string()),
+                (REGION_HEDGE_GROUP.to_string(), "🛡️ [JP] AI 异构逃生".to_string()),
+            ]
+        );
+
+        // 3. 切到香港或 DIRECT -> 不改动 AI 和视频，仅记录 last_main
+        let map_hk = mk_hub_map(
+            "🇭🇰 香港专区",
+            "🛡️ [LAX] AI 零丢包容灾",
+            "🛡️ [LAX] AI 异构逃生",
+            "📺 [LAX] 视频与大流量",
+        );
+        let plan_hk = plan_hub_region_sync(&map_hk, Some("🇺🇸 美国专区")).unwrap();
+        assert_eq!(plan_hk.next_last_main.as_deref(), Some("🇭🇰 香港专区"));
+        assert!(plan_hk.switches.is_empty());
+
+        let map_direct = mk_hub_map(
+            "DIRECT",
+            "🛡️ [JP] AI 零丢包容灾",
+            "🛡️ [JP] AI 异构逃生",
+            "📺 [JP] 视频与大流量",
+        );
+        let plan_direct = plan_hub_region_sync(&map_direct, Some("🇯🇵 日本专区")).unwrap();
+        assert_eq!(plan_direct.next_last_main.as_deref(), Some("DIRECT"));
+        assert!(plan_direct.switches.is_empty());
+
+        // 4. 手动单改 AI 服务（主专区未变）-> 不覆盖 AI/视频，但自动对齐隐藏 :7895 逃生组
+        let map_manual = mk_hub_map(
+            "🇯🇵 日本专区",
+            "🛡️ [LAX] AI 零丢包容灾",
+            "🛡️ [JP] AI 异构逃生",
+            "📺 [JP] 视频与大流量",
+        );
+        let plan_manual = plan_hub_region_sync(&map_manual, Some("🇯🇵 日本专区")).unwrap();
+        assert!(plan_manual.next_last_main.is_none());
+        assert_eq!(
+            plan_manual.switches,
+            vec![(REGION_HEDGE_GROUP.to_string(), "🛡️ [LAX] AI 异构逃生".to_string())]
+        );
+
+        // 5. 状态完全一致时返回 None
+        let map_synced = mk_hub_map(
+            "🇯🇵 日本专区",
+            "🛡️ [JP] AI 零丢包容灾",
+            "🛡️ [JP] AI 异构逃生",
+            "📺 [JP] 视频与大流量",
+        );
+        assert!(plan_hub_region_sync(&map_synced, Some("🇯🇵 日本专区")).is_none());
+
+        // 6. 外部第三方订阅与单集群旧订阅返回 None
+        let mut ext = serde_json::Map::new();
+        ext.insert("Proxy".to_string(), json!({ "type": "Selector", "now": "NodeA", "all": ["NodeA"] }));
+        assert!(plan_hub_region_sync(&ext, None).is_none());
+
+        let mut single = serde_json::Map::new();
+        single.insert(REGION_MAIN_GROUP.to_string(), json!({ "type": "Selector", "now": "⚡ 自动最优", "all": ["⚡ 自动最优"] }));
+        single.insert(REGION_AI_GROUP.to_string(), json!({ "type": "Selector", "now": "🛡️ AI 零丢包自动容灾", "all": ["🛡️ AI 零丢包自动容灾"] }));
+        single.insert(REGION_MEDIA_GROUP.to_string(), json!({ "type": "Selector", "now": "📺 视频大流量自动选快", "all": ["📺 视频大流量自动选快"] }));
+        assert!(plan_hub_region_sync(&single, None).is_none());
     }
 }

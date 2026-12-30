@@ -25,3 +25,16 @@ Kuroshio-Gateway-macOS-*
 .venv/
 venv/
 .pytest_cache/
+hub-cf/node_modules/
+hub-cf/.wrangler/
+hub-cf/wrangler.local.jsonc
+hub-cf/.dev.vars
+client/desktop/node_modules/
+client/desktop/dist/
+client/desktop/release/
+client/desktop/rust/target/
+client/desktop/rust/binaries/
+client/desktop/rust/resources/*.dat
+client/desktop/rust/resources/*.mmdb
+client/desktop/rust/resources/*.metadb
+client/desktop/rust/resources/*.dll

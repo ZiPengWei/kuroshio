@@ -1,0 +1,11 @@
+[package]
+name = "kuroshio-daemon"
+version = "1.3.13"
+edition = "2021"
+description = "Kuroshio Electron 桌面壳本地 RPC 守护进程（回环鉴权 + 生命周期托管）"
+
+[dependencies]
+kuroshio-core = { path = "../kuroshio-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }

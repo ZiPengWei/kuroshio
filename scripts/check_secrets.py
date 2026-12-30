@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKIP_DIRS = {".git", "target", "dist", "backups", "__pycache__", ".venv"}
-SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".icns", ".enc", ".gz", ".bin"}
+SKIP_DIRS = {".git", "target", "dist", "release", "backups", "__pycache__", ".venv", "node_modules", ".wrangler", "binaries"}
+SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".icns", ".enc", ".gz", ".bin", ".dat", ".mmdb", ".metadb", ".dll", ".exe"}
 
 # Well-known public infrastructure IPs legitimately referenced in docs/configs:
 # - RFC 5737 TEST-NET-1/2/3 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
@@ -111,7 +111,7 @@ def main() -> int:
             continue
         if not p.is_file() or p.suffix.lower() in SKIP_SUFFIXES:
             continue
-        if p.name == "Cargo.lock":
+        if p.name in ("Cargo.lock", "worker-configuration.d.ts", "package-lock.json"):
             continue
         all_findings.extend(scan_file(p))
 

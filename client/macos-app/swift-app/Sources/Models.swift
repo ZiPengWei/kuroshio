@@ -7,12 +7,25 @@ struct ActiveClusterInfo: Codable, Sendable {
     let baseDomain: String
     let profileName: String
     let configuredCount: Int
+    let isHub: Bool
 
     enum CodingKeys: String, CodingKey {
         case mode, id, label
         case baseDomain = "base_domain"
         case profileName = "profile_name"
         case configuredCount = "configured_count"
+        case isHub = "is_hub"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decode(String.self, forKey: .mode)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        baseDomain = try c.decode(String.self, forKey: .baseDomain)
+        profileName = try c.decode(String.self, forKey: .profileName)
+        configuredCount = try c.decode(Int.self, forKey: .configuredCount)
+        isHub = try c.decodeIfPresent(Bool.self, forKey: .isHub) ?? false
     }
 }
 
@@ -109,6 +122,7 @@ struct NetworkInfo: Codable, Sendable {
         case "throttled": return "中转限速"
         case "down": return "中转避让"
         case "solo": return "单机直连"
+        case "hub": return "Hub 融合"
         case "", "unknown": return ""
         default: return "中转 \(relayMode)"
         }
@@ -364,6 +378,8 @@ struct VpsTrafficInfo: Codable, Sendable {
 struct VpsTrafficNode: Codable, Sendable, Identifiable {
     let id: String
     let label: String
+    let clusterId: String
+    let clusterLabel: String
     let mode: String
     let quotaGb: Double
     let accounting: String
@@ -381,6 +397,8 @@ struct VpsTrafficNode: Codable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, label, mode, accounting, pct
+        case clusterId = "cluster_id"
+        case clusterLabel = "cluster_label"
         case quotaGb = "quota_gb"
         case usedGb = "used_gb"
         case dayUsedGb = "day_used_gb"
@@ -394,6 +412,8 @@ struct VpsTrafficNode: Codable, Sendable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        clusterId = try c.decodeIfPresent(String.self, forKey: .clusterId) ?? ""
+        clusterLabel = try c.decodeIfPresent(String.self, forKey: .clusterLabel) ?? ""
         mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "unlimited"
         quotaGb = try c.decodeIfPresent(Double.self, forKey: .quotaGb) ?? 0
         accounting = try c.decodeIfPresent(String.self, forKey: .accounting) ?? "both"

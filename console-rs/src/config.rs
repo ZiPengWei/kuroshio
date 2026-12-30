@@ -29,6 +29,54 @@ fn default_reset_day() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubAgentConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub cluster_id: String,
+    #[serde(default = "default_hub_token_file")]
+    pub token_file: String,
+    #[serde(default = "default_hub_client_profile_file")]
+    pub client_profile_file: String,
+    #[serde(default = "default_hub_sub_fallback_dir")]
+    pub sub_fallback_dir: String,
+    #[serde(default = "default_hub_heartbeat_sec")]
+    pub heartbeat_sec: u64,
+}
+
+fn default_hub_token_file() -> String {
+    "/var/lib/kuroshio/hub-agent-token".to_string()
+}
+
+fn default_hub_client_profile_file() -> String {
+    "/etc/kuroshio/hub-client-profile.json".to_string()
+}
+
+fn default_hub_sub_fallback_dir() -> String {
+    "/var/lib/kuroshio/hub-sub-fallback".to_string()
+}
+
+fn default_hub_heartbeat_sec() -> u64 {
+    30
+}
+
+impl Default for HubAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            cluster_id: String::new(),
+            token_file: default_hub_token_file(),
+            client_profile_file: default_hub_client_profile_file(),
+            sub_fallback_dir: default_hub_sub_fallback_dir(),
+            heartbeat_sec: default_hub_heartbeat_sec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleRuntimeConfig {
     #[serde(default = "default_console_version")]
     pub version: String,
@@ -92,6 +140,8 @@ pub struct ConsoleRuntimeConfig {
     pub ledger_nodes: Vec<LedgerNodeSeed>,
     #[serde(default)]
     pub default_settings: Option<serde_json::Value>,
+    #[serde(default)]
+    pub hub: HubAgentConfig,
 }
 
 fn default_console_version() -> String {
@@ -221,6 +271,7 @@ impl Default for ConsoleRuntimeConfig {
             monitored_services: default_monitored_services(),
             ledger_nodes: default_ledger_nodes(),
             default_settings: None,
+            hub: HubAgentConfig::default(),
         }
     }
 }

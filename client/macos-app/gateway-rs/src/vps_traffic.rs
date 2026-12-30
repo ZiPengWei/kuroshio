@@ -378,10 +378,20 @@ fn parse_summary_nodes(body: &str) -> Option<Vec<Value>> {
             .get("next_reset_cst")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let cluster_id = obj
+            .get("cluster_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cluster_label = obj
+            .get("cluster_label")
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
         out.push(json!({
             "id": id,
             "label": label,
+            "cluster_id": cluster_id,
+            "cluster_label": cluster_label,
             "mode": mode,
             "quota_gb": quota_gb,
             "accounting": accounting,
@@ -557,8 +567,9 @@ mod tests {
         assert_eq!(nodes.len(), 2);
 
         let n0 = nodes[0].as_object().expect("node 0 object");
-        assert_eq!(n0.len(), 12);
+        assert_eq!(n0.len(), 14);
         assert_eq!(n0["id"], "landing");
+        assert_eq!(n0["cluster_id"], "");
         assert_eq!(n0["mode"], "monthly");
         assert_eq!(n0["quota_gb"], 1000.0);
         assert_eq!(n0["pct"], 12.3);

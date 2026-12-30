@@ -248,6 +248,13 @@ def make_default_config(
             "loopback_port": 10090,
             "base_path": "/console",
         },
+        "hub": {
+            "enabled": False,
+            "url": "",
+            "cluster_id": "",
+            "agent_token": "",
+            "heartbeat_sec": 30,
+        },
         "notify": {
             "provider": "none",
             "webhook_url": "",
@@ -754,6 +761,34 @@ def normalize_and_validate(raw: Dict[str, Any]) -> Dict[str, Any]:
                 r["ai_exclusive"] = bool(r.get("ai_exclusive", False))
                 cfg["relays"].append(r)
             cfg["relays"].sort(key=lambda x: (int(x["priority"]), x["id"]))
+
+    # Validate optional Cloudflare Hub control-plane agent settings
+    hub = cfg.setdefault("hub", {})
+    hub_enabled = bool(hub.get("enabled", False))
+    hub["enabled"] = hub_enabled
+    hub["url"] = str(hub.get("url") or "").strip().rstrip("/")
+    hub["cluster_id"] = str(hub.get("cluster_id") or "").strip().lower()
+    hub["agent_token"] = str(hub.get("agent_token") or "").strip()
+    try:
+        hb_sec = int(hub.get("heartbeat_sec", 30))
+    except (TypeError, ValueError):
+        hb_sec = -1
+    if hub_enabled:
+        if not hub["url"].startswith(("https://", "wss://")):
+            errors.append("hub.url 必须以 https:// 或 wss:// 开头")
+        if not NODE_ID_RE.match(hub["cluster_id"]):
+            errors.append(f"hub.cluster_id 无效: {hub['cluster_id']!r}")
+        if len(hub["agent_token"]) < 16:
+            errors.append("hub.agent_token 长度至少 16 字符")
+        if not (10 <= hb_sec <= 300):
+            errors.append("hub.heartbeat_sec 必须在 10..300 秒范围内")
+        hub["expose_local_console"] = bool(hub.get("expose_local_console", False))
+        hub["allow_legacy_client_api"] = bool(hub.get("allow_legacy_client_api", True))
+    else:
+        # 纯单机模式始终保持完整本地公网控制台
+        hub["expose_local_console"] = True
+        hub["allow_legacy_client_api"] = True
+    hub["heartbeat_sec"] = hb_sec if 10 <= hb_sec <= 300 else 30
 
     if errors:
         raise ValueError("配置校验失败:\n- " + "\n- ".join(errors))

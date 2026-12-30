@@ -1922,6 +1922,45 @@ class TestSelfUpdater(unittest.TestCase):
         self.assertIn("kuroshio-self-update.path", deploy_src)
         self.assertIn('sub.add_parser("update"', deploy_src)
 
+    def test_hub_config_validation_and_token_redaction(self) -> None:
+        import copy
+
+        raw = make_default_config("example.com", relays_count=0, generate_secrets=True)
+        disabled_cfg = normalize_and_validate(raw)
+        self.assertFalse(disabled_cfg["hub"]["enabled"])
+
+        bad = copy.deepcopy(raw)
+        bad["hub"] = {
+            "enabled": True,
+            "url": "http://hub.example.invalid",
+            "cluster_id": "bad/id",
+            "agent_token": "short",
+            "heartbeat_sec": 3,
+        }
+        with self.assertRaises(ValueError):
+            normalize_and_validate(bad)
+
+        good = copy.deepcopy(raw)
+        good["hub"] = {
+            "enabled": True,
+            "url": "https://hub.example.invalid/",
+            "cluster_id": "jp-main",
+            "agent_token": "synthetic-agent-token-0123456789abcdef",
+            "heartbeat_sec": 30,
+        }
+        validated = normalize_and_validate(good)
+        self.assertTrue(validated["hub"]["enabled"])
+        self.assertEqual(validated["hub"]["url"], "https://hub.example.invalid")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            render_all(validated, out)
+            ccfg_raw = (out / "landing/etc/kuroshio/console-config.json").read_text(encoding="utf-8")
+            self.assertNotIn("synthetic-agent-token-0123456789abcdef", ccfg_raw)
+            ccfg = json.loads(ccfg_raw)
+            self.assertTrue(ccfg["hub"]["enabled"])
+            self.assertEqual(ccfg["hub"]["cluster_id"], "jp-main")
+            self.assertEqual(ccfg["hub"]["token_file"], "/var/lib/kuroshio/hub-agent-token")
+
     def test_solo_ai_primary_hysteria2_and_hy2_quic_windows(self) -> None:
         def group_block(yaml_txt: str, name: str) -> str:
             marker = f'  - name: "{name}"\n'
@@ -2420,6 +2459,141 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
                     [p.name for p in al_mod._expand_config_candidates()],
                     ["config.yaml", "mihomo.yaml", "config.yaml"],
                 )
+
+    def test_hub_phase2_client_profile_and_nginx_console_lockdown(self) -> None:
+        import copy
+        from kuroshio_lib.renderer import render_hub_client_profile, render_landing_nginx_conf
+
+        raw = make_default_config(domain="example.org", relays_count=1, generate_secrets=True)
+        raw["landing"]["public_ipv4"] = "198.51.100.10"
+        raw["anti_cn"]["warp_private_key"] = "synthetic-warp-private-key-must-not-leak"
+        raw["hub"] = {
+            "enabled": True,
+            "url": "https://hub.example.invalid",
+            "cluster_id": "jp",
+            "agent_token": "synthetic-hub-agent-token-0123456789",
+            "heartbeat_sec": 30,
+        }
+        cfg = normalize_and_validate(raw)
+        self.assertFalse(cfg["hub"]["expose_local_console"])
+
+        # 最小客户端凭据绝不包含任何服务端私钥、管理密码或内部运维 Token
+        profile = render_hub_client_profile(cfg)
+        profile_txt = json.dumps(profile, ensure_ascii=False)
+        for forbidden_key in (
+            "landing_reality_private_key",
+            "relay_reality_private_key",
+            "warp_private_key",
+            "probe_token",
+            "ai_learner_token",
+            "console_initial_password",
+            "agent_token",
+            "sub_token",
+        ):
+            self.assertNotIn(forbidden_key, profile_txt)
+        for forbidden_val in (
+            cfg["secrets"]["landing_reality_private_key"],
+            cfg["secrets"]["relay_reality_private_key"],
+            cfg["secrets"]["probe_token"],
+            cfg["secrets"]["ai_learner_token"],
+            cfg["secrets"]["console_initial_password"],
+            cfg["hub"]["agent_token"],
+            cfg["secrets"]["sub_token"],
+            "synthetic-warp-private-key-must-not-leak",
+        ):
+            self.assertNotIn(forbidden_val, profile_txt)
+        self.assertEqual(profile["client_credentials"]["vless_uuid"], cfg["secrets"]["vless_uuid"])
+        self.assertEqual(
+            profile["client_credentials"]["landing_reality_public_key"],
+            cfg["secrets"]["landing_reality_public_key"],
+        )
+
+        # Hub 纳管默认关闭公网 /console/，仅保留 5 条 Token/Bearer 机器与规则集接口
+        bp = cfg["console"]["base_path"]
+        ngx_locked = render_landing_nginx_conf(cfg)
+        for kept in (
+            f"location = {bp}/api/ai-routes/list",
+            f"location = {bp}/api/ai-routes/report",
+            f"location = {bp}/api/cf-telemetry",
+            f"location = {bp}/api/traffic-ledger/summary",
+            f"location ^~ {bp}/rules/",
+        ):
+            self.assertEqual(ngx_locked.count(kept), 2)
+        self.assertEqual(ngx_locked.count(f"location = {bp} {{\n        return 404;"), 2)
+        self.assertEqual(ngx_locked.count(f"location ^~ {bp}/ {{\n        return 404;"), 2)
+        self.assertNotIn(f"location = {bp}/api/login", ngx_locked)
+        self.assertNotIn(f"location = {bp}/api/auth/login", ngx_locked)
+
+        # 显式开启 expose_local_console 或单机模式时保留完整控制台，并修复限流路径为 /api/login
+        raw_open = copy.deepcopy(raw)
+        raw_open["hub"]["expose_local_console"] = True
+        cfg_open = normalize_and_validate(raw_open)
+        self.assertTrue(cfg_open["hub"]["expose_local_console"])
+        ngx_open = render_landing_nginx_conf(cfg_open)
+        self.assertEqual(ngx_open.count(f"location = {bp}/api/login"), 2)
+        self.assertNotIn(f"location = {bp}/api/auth/login", ngx_open)
+
+        raw_solo = make_default_config(domain="example.net", relays_count=0, generate_secrets=True)
+        raw_solo["landing"]["public_ipv4"] = "198.51.100.20"
+        cfg_solo = normalize_and_validate(raw_solo)
+        self.assertTrue(cfg_solo["hub"]["expose_local_console"])
+        ngx_solo = render_landing_nginx_conf(cfg_solo)
+        self.assertEqual(ngx_solo.count(f"location = {cfg_solo['console']['base_path']}/api/login"), 2)
+        self.assertNotIn("/api/auth/login", ngx_solo)
+
+        # 阶段 3：allow_legacy_client_api = False 时彻底封禁公网 /console/*（含全部 5 条旧接口）
+        raw_full_lock = copy.deepcopy(raw)
+        raw_full_lock["hub"]["allow_legacy_client_api"] = False
+        cfg_full_lock = normalize_and_validate(raw_full_lock)
+        self.assertFalse(cfg_full_lock["hub"]["allow_legacy_client_api"])
+        ngx_full_lock = render_landing_nginx_conf(cfg_full_lock)
+        self.assertEqual(ngx_full_lock.count(f"location = {bp} {{\n        return 404;"), 2)
+        self.assertEqual(ngx_full_lock.count(f"location ^~ {bp}/ {{\n        return 404;"), 2)
+        for removed in ("/api/ai-routes/", "/api/cf-telemetry", "/api/traffic-ledger/summary", f"{bp}/rules/"):
+            self.assertNotIn(removed, ngx_full_lock)
+        cli_cfg = render_client_config_json(cfg_full_lock)
+        self.assertEqual(cli_cfg["hub_url"], "https://hub.example.invalid")
+
+        # install_client.py 合并 Hub 集群保留 is_hub / web_console_url 且不破坏已有普通集群
+        ic_mod = self._load_mod("kuroshio_install_client_hub", "client/install_client.py")
+        existing = {
+            "brand_name": "Kuroshio",
+            "base_domain": "jp.example.invalid",
+            "edge_host": "edge.jp.example.invalid",
+            "landing_host": "node.jp.example.invalid",
+            "clusters": [
+                {
+                    "id": "jp.example.invalid",
+                    "label": "JP",
+                    "base_domain": "jp.example.invalid",
+                    "edge_host": "edge.jp.example.invalid",
+                    "landing_host": "node.jp.example.invalid",
+                    "console_base_url": "https://edge.jp.example.invalid/console",
+                    "console_urls": ["https://edge.jp.example.invalid/console"],
+                    "sub_url_cf": "https://edge.jp.example.invalid/sub/tok/clash.yaml",
+                    "api_bearer_token": "tok-jp",
+                }
+            ],
+        }
+        incoming_hub = {
+            "brand_name": "Kuroshio Hub",
+            "cluster_label": "Kuroshio Hub · 全集群融合",
+            "is_hub": True,
+            "base_domain": "hub.jp.example.invalid",
+            "edge_host": "hub.jp.example.invalid",
+            "landing_host": "",
+            "web_console_url": "https://hub.jp.example.invalid/",
+            "console_base_url": "https://hub.jp.example.invalid/client",
+            "console_urls": ["https://hub.jp.example.invalid/client"],
+            "sub_url_cf": "https://hub.jp.example.invalid/sub/hubtok/clash.yaml",
+            "api_bearer_token": "tok-hub",
+            "cf_probe_seeds": ["172.64.229.50"],
+        }
+        merged = ic_mod.merge_cluster_config(existing, incoming_hub)
+        self.assertEqual(len(merged["clusters"]), 2)
+        self.assertFalse(merged["clusters"][0].get("is_hub", False))
+        self.assertTrue(merged["clusters"][1]["is_hub"])
+        self.assertEqual(merged["clusters"][1]["web_console_url"], "https://hub.jp.example.invalid/")
 
 
 if __name__ == "__main__":

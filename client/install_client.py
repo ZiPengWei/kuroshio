@@ -137,6 +137,9 @@ def _normalize_cluster_entry(raw: Dict[str, Any], default_brand: str, label_over
     edge_host = str(raw.get("edge_host") or "").strip()
     landing_host = str(raw.get("landing_host") or "").strip()
     brand_name = str(raw.get("brand_name") or "").strip() or default_brand or "Kuroshio"
+    is_hub = bool(raw.get("is_hub", False))
+    web_console_url = str(raw.get("web_console_url") or "").strip()
+    hub_cluster_id = str(raw.get("hub_cluster_id") or "").strip().lower()
     cid = str(raw.get("id") or "").strip().lower() or base_domain or landing_host.lower() or edge_host.lower()
     label = (
         label_override.strip()
@@ -148,7 +151,7 @@ def _normalize_cluster_entry(raw: Dict[str, Any], default_brand: str, label_over
     )
     console_base_url = str(raw.get("console_base_url") or "").strip()
     console_urls = [str(u).strip() for u in (raw.get("console_urls") or []) if str(u).strip()]
-    return {
+    entry: Dict[str, Any] = {
         "id": cid,
         "label": label,
         "brand_name": brand_name,
@@ -162,6 +165,13 @@ def _normalize_cluster_entry(raw: Dict[str, Any], default_brand: str, label_over
         "api_bearer_token": str(raw.get("api_bearer_token") or "").strip(),
         "cf_probe_seeds": [str(s).strip() for s in (raw.get("cf_probe_seeds") or []) if str(s).strip()],
     }
+    if is_hub:
+        entry["is_hub"] = True
+    if web_console_url:
+        entry["web_console_url"] = web_console_url
+    if hub_cluster_id:
+        entry["hub_cluster_id"] = hub_cluster_id
+    return entry
 
 
 def _cluster_dedup_key(entry: Dict[str, Any]) -> str:
@@ -252,6 +262,12 @@ def merge_cluster_config(
         merged["sub_url_direct"] = incoming_norm["sub_url_direct"]
         merged["api_bearer_token"] = incoming_norm["api_bearer_token"]
         merged["cf_probe_seeds"] = incoming_norm["cf_probe_seeds"]
+        if incoming_norm.get("is_hub"):
+            merged["is_hub"] = True
+        if incoming_norm.get("web_console_url"):
+            merged["web_console_url"] = incoming_norm["web_console_url"]
+        if incoming_norm.get("hub_cluster_id"):
+            merged["hub_cluster_id"] = incoming_norm["hub_cluster_id"]
     elif not merged.get("cluster_label") and clusters:
         merged["cluster_label"] = clusters[0]["label"]
 

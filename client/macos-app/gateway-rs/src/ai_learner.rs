@@ -444,6 +444,9 @@ pub fn collect_cluster_infra_hosts(client: &ClientConfigFile) -> (HashSet<String
                 prefix_set.insert(h);
             }
         }
+        if let Some(h) = normalize_domain(&c.web_console_url) {
+            prefix_set.insert(h);
+        }
         for raw_url in [&c.sub_url_cf, &c.sub_url_direct] {
             if let Some(h) = normalize_domain(raw_url) {
                 prefix_set.insert(h);

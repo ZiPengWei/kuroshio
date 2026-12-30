@@ -1,0 +1,20 @@
+{
+  "name": "kuroshio-hub-cf",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Kuroshio Hub — Cloudflare Workers + D1 + Durable Objects unified control plane",
+  "scripts": {
+    "dev": "wrangler dev",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "deploy:dry": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.78.0"
+  }
+}

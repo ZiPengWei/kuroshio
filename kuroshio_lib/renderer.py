@@ -207,6 +207,97 @@ def render_console_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "monitored_services": services,
         "ledger_nodes": ledger_nodes,
         "default_settings": extract_personal_settings(cfg),
+        "hub": {
+            "enabled": bool((cfg.get("hub") or {}).get("enabled", False)),
+            "url": str((cfg.get("hub") or {}).get("url") or ""),
+            "cluster_id": str((cfg.get("hub") or {}).get("cluster_id") or ""),
+            "token_file": "/var/lib/kuroshio/hub-agent-token",
+            "client_profile_file": "/etc/kuroshio/hub-client-profile.json",
+            "sub_fallback_dir": "/var/lib/kuroshio/hub-sub-fallback",
+            "heartbeat_sec": int((cfg.get("hub") or {}).get("heartbeat_sec", 30)),
+        },
+    }
+
+
+def render_hub_client_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Minimal client connection credentials uploaded to Hub D1 (AES-256-GCM at rest).
+
+    Strictly excludes all server private keys, admin passwords, SSH keys, WARP private keys,
+    and internal operator tokens.
+    """
+    dom = cfg["domains"]
+    sec = cfg["secrets"]
+    land = cfg["landing"]
+    cli = cfg.get("client") or {}
+    anti = cfg.get("anti_cn") or {}
+    proj = cfg["project"]
+    hub = cfg.get("hub") or {}
+
+    relays_out: List[Dict[str, Any]] = []
+    for r in cfg.get("relays") or []:
+        relays_out.append({
+            "id": str(r["id"]),
+            "label": str(r.get("label") or r["id"]),
+            "flag_emoji": str(r.get("flag_emoji") or "auto"),
+            "region_code": str(r.get("region_code") or "AUTO"),
+            "priority": int(r.get("priority", 1)),
+            "fqdn": str(r.get("fqdn") or ""),
+            "v6_fqdn": str(r.get("v6_fqdn") or ""),
+            "public_ipv4": str(r.get("public_ipv4") or ""),
+            "public_ipv6": str(r.get("public_ipv6") or ""),
+            "network_mode": str(r.get("network_mode") or "auto"),
+            "direct_exit_port": int(r.get("direct_exit_port", 10443)),
+            "backup_v4_port": int(r.get("backup_v4_port", 11443)),
+            "hy2_up_mbps": int(r.get("hy2_up_mbps", 45)),
+            "hy2_down_mbps": int(r.get("hy2_down_mbps", 200)),
+            "ai_exclusive": bool(r.get("ai_exclusive", False)),
+        })
+
+    return {
+        "schema_version": 1,
+        "cluster_id": str(hub.get("cluster_id") or "").strip().lower(),
+        "brand_name": str(proj.get("brand_name") or "Kuroshio"),
+        "sub_profile_name": str(proj.get("sub_profile_name") or "Kuroshio-Edge"),
+        "region_badge": str(proj.get("region_badge") or "AUTO"),
+        "domains": {
+            "base_domain": str(dom["base_domain"]),
+            "landing_fqdn": str(dom["landing_fqdn"]),
+            "ipv6_fqdn": str(dom.get("ipv6_fqdn") or ""),
+            "edge_fqdn": str(dom["edge_fqdn"]),
+            "relay_floating_fqdn": str(dom.get("relay_floating_fqdn") or ""),
+            "relay_floating_v6_fqdn": str(dom.get("relay_floating_v6_fqdn") or ""),
+        },
+        "landing": {
+            "id": str(land.get("id") or "landing"),
+            "label": str(land.get("label") or "Landing"),
+            "flag_emoji": str(land.get("flag_emoji") or "auto"),
+            "region_code": str(land.get("region_code") or "AUTO"),
+            "public_ipv4": str(land.get("public_ipv4") or ""),
+            "public_ipv6": str(land.get("public_ipv6") or ""),
+            "hy2_port_hop_range": str(land.get("hy2_port_hop_range") or "20000-40000"),
+            "hy2_hop_interval_sec": int(land.get("hy2_hop_interval_sec", 30)),
+            "hy2_up_mbps": int(land.get("hy2_up_mbps", 40)),
+            "hy2_down_mbps": int(land.get("hy2_down_mbps", 110)),
+        },
+        "relays": relays_out,
+        "client_credentials": {
+            "vless_uuid": str(sec["vless_uuid"]),
+            "warp_uuid": str(sec.get("warp_uuid") or ""),
+            "hy2_password": str(sec["hy2_password"]),
+            "ws_path": str(sec["ws_path"]),
+            "landing_reality_public_key": str(sec["landing_reality_public_key"]),
+            "landing_reality_short_id": str(sec["landing_reality_short_id"]),
+            "relay_reality_public_key": str(sec.get("relay_reality_public_key") or ""),
+            "relay_reality_short_id": str(sec.get("relay_reality_short_id") or ""),
+        },
+        "client": {
+            "upstream_ports": list(cli.get("upstream_ports") or [7897]),
+            "hedged_escape_port": int(cli.get("hedged_escape_port", 7895)),
+            "tun_enable": bool(cli.get("tun_enable", False)),
+        },
+        "anti_cn": {
+            "enable_warp_outbound": bool(anti.get("enable_warp_outbound", False)),
+        },
     }
 
 
@@ -502,15 +593,104 @@ map $effective_sub_isp $sub_isp_suffix {
 """
 
 
+def _render_console_locations(
+    base_path: str,
+    trusted_ip_expr: str,
+    expose_console: bool,
+    allow_legacy_client_api: bool = True,
+) -> str:
+    if expose_console:
+        return f"""    location = {base_path} {{
+        return 301 {base_path}/;
+    }}
+
+    location = {base_path}/api/login {{
+        limit_req zone=kuroshio_login burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Trusted-Client-IP {trusted_ip_expr};
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+    }}
+
+    location ^~ {base_path}/ {{
+        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Trusted-Client-IP {trusted_ip_expr};
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+    }}"""
+
+    if not allow_legacy_client_api:
+        # 彻底关闭公网 /console/（含全部旧版客户端/规则集接口），仅留 127.0.0.1 回环应急
+        return f"""    location = {base_path} {{
+        return 404;
+    }}
+
+    location ^~ {base_path}/ {{
+        return 404;
+    }}"""
+
+    # Hub 纳管且关闭公网 /console/：仅放行供现有客户端/规则集使用的 5 条 Token/Bearer 接口
+    proxy_headers = f"""        proxy_pass http://kuroshio_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Trusted-Client-IP {trusted_ip_expr};
+        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
+        proxy_buffering off;
+        proxy_read_timeout 60s;"""
+
+    return f"""    location = {base_path}/api/ai-routes/list {{
+{proxy_headers}
+    }}
+
+    location = {base_path}/api/ai-routes/report {{
+{proxy_headers}
+    }}
+
+    location = {base_path}/api/cf-telemetry {{
+{proxy_headers}
+    }}
+
+    location = {base_path}/api/traffic-ledger/summary {{
+{proxy_headers}
+    }}
+
+    location ^~ {base_path}/rules/ {{
+{proxy_headers}
+    }}
+
+    location = {base_path} {{
+        return 404;
+    }}
+
+    location ^~ {base_path}/ {{
+        return 404;
+    }}"""
+
+
 def render_landing_nginx_conf(cfg: Dict[str, Any], modern_http2: bool = False) -> str:
     dom = cfg["domains"]
     sec = cfg["secrets"]
     con = cfg["console"]
     cf = cfg["cloudflare"]
+    hub_cfg = cfg.get("hub") or {}
+    expose_console = (not bool(hub_cfg.get("enabled", False))) or bool(hub_cfg.get("expose_local_console", False))
+    allow_legacy_api = bool(hub_cfg.get("allow_legacy_client_api", True))
     brand = cfg["project"]["sub_profile_name"]
     sub_tok = sec["sub_token"]
     ws_path = sec["ws_path"]
     https_port = int(con["https_port"])
+    direct_console_locations = _render_console_locations(con["base_path"], '""', expose_console, allow_legacy_api)
+    edge_console_locations = _render_console_locations(con["base_path"], "$trusted_sub_client_ip", expose_console, allow_legacy_api)
 
     h2_suffix = "" if modern_http2 else " http2"
     h2_directive = "    http2 on;\n" if modern_http2 else ""
@@ -663,33 +843,7 @@ server {{
 
 {sub_locations}
 
-    location = {con['base_path']} {{
-        return 301 {con['base_path']}/;
-    }}
-
-    location = {con['base_path']}/api/auth/login {{
-        limit_req zone=kuroshio_login burst=10 nodelay;
-        limit_req_status 429;
-        proxy_pass http://kuroshio_console;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Trusted-Client-IP "";
-        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
-        proxy_buffering off;
-        proxy_read_timeout 60s;
-    }}
-
-    location ^~ {con['base_path']}/ {{
-        proxy_pass http://kuroshio_console;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Trusted-Client-IP "";
-        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
-        proxy_buffering off;
-        proxy_read_timeout 60s;
-    }}
+{direct_console_locations}
 
     location = / {{ try_files /index.html =404; }}
     location = /robots.txt {{ try_files /robots.txt =404; }}
@@ -739,33 +893,7 @@ server {{
 
 {sub_locations}
 
-    location = {con['base_path']} {{
-        return 301 {con['base_path']}/;
-    }}
-
-    location = {con['base_path']}/api/auth/login {{
-        limit_req zone=kuroshio_login burst=10 nodelay;
-        limit_req_status 429;
-        proxy_pass http://kuroshio_console;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Trusted-Client-IP $trusted_sub_client_ip;
-        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
-        proxy_buffering off;
-        proxy_read_timeout 60s;
-    }}
-
-    location ^~ {con['base_path']}/ {{
-        proxy_pass http://kuroshio_console;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Trusted-Client-IP $trusted_sub_client_ip;
-        proxy_set_header X-Kuroshio-ISP $effective_sub_isp;
-        proxy_buffering off;
-        proxy_read_timeout 60s;
-    }}
+{edge_console_locations}
 
     location = / {{ try_files /index.html =404; }}
     location = /robots.txt {{ try_files /robots.txt =404; }}
@@ -2242,7 +2370,8 @@ def render_client_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
     sec = cfg["secrets"]
     cli = cfg["client"]
     con = cfg["console"]
-    return {
+    hub_cfg = cfg.get("hub") or {}
+    out: Dict[str, Any] = {
         "brand_name": cfg["project"]["brand_name"],
         "cluster_label": cfg["landing"]["label"],
         "base_domain": dom["base_domain"],
@@ -2273,6 +2402,9 @@ def render_client_config_json(cfg: Dict[str, Any]) -> Dict[str, Any]:
             + cfg["cloudflare"]["preferred_seeds_cu"]
         )),
     }
+    if hub_cfg.get("enabled") and hub_cfg.get("url"):
+        out["hub_url"] = str(hub_cfg["url"])
+    return out
 
 
 def render_all(cfg: Dict[str, Any], out_root: Path) -> Dict[str, Any]:
@@ -2283,6 +2415,8 @@ def render_all(cfg: Dict[str, Any], out_root: Path) -> Dict[str, Any]:
 
     _write_json(landing_dir / "etc/kuroshio/cluster-runtime.json", runtime_cfg)
     _write_json(landing_dir / "etc/kuroshio/console-config.json", console_cfg)
+    if (cfg.get("hub") or {}).get("enabled"):
+        _write_json(landing_dir / "etc/kuroshio/hub-client-profile.json", render_hub_client_profile(cfg))
     _write_json(landing_dir / "etc/sing-box/config.json", render_landing_singbox_config(cfg))
     _write_text(landing_dir / "etc/sing-box/clash-template.yaml", render_clash_template(cfg))
     _write_text(landing_dir / "etc/nginx/conf.d/kuroshio-landing.conf", render_landing_nginx_conf(cfg))

@@ -1,0 +1,97 @@
+/* Kuroshio 全项目共享「液态毛玻璃（Liquid Glass）」设计令牌
+ * 供 CF Hub 总控台、单机 Console 与 Tauri v2 桌面端 React UI 统一使用。
+ * 支持浅/深双主题（data-theme="light"|"dark"）与 6 档强调色（data-accent）。
+ */
+
+:root {
+  --bg: #DCE8F9;
+  --bg-canvas:
+    radial-gradient(circle at 14% 18%, rgba(79, 70, 229, 0.24), transparent 46%),
+    radial-gradient(circle at 84% 22%, rgba(56, 189, 248, 0.28), transparent 44%),
+    radial-gradient(circle at 50% 88%, rgba(52, 211, 153, 0.19), transparent 48%),
+    linear-gradient(135deg, #E8F0FC 0%, #DCE8F9 52%, #E2ECF8 100%);
+  --surface: rgba(255, 255, 255, 0.72);
+  --surface-2: rgba(255, 255, 255, 0.50);
+  --surface-3: rgba(15, 23, 42, 0.06);
+  --nav-glass: rgba(255, 255, 255, 0.62);
+  --glass-blur: 22px;
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --ink: #0F172A;
+  --ink-2: #334155;
+  --ink-3: #64748B;
+  --border: rgba(255, 255, 255, 0.68);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --accent: #4F46E5;
+  --accent-hover: #4338CA;
+  --accent-soft: rgba(79, 70, 229, 0.13);
+  --ok: #0D8A5F;
+  --ok-soft: rgba(13, 138, 95, 0.13);
+  --warn: #B86E08;
+  --warn-soft: rgba(184, 110, 8, 0.14);
+  --err: #C63647;
+  --err-soft: rgba(198, 54, 71, 0.13);
+  --violet: #6D28D9;
+  --violet-soft: rgba(109, 40, 217, 0.12);
+  --term-bg: rgba(12, 18, 30, 0.88);
+  --term-ink: #E2E8F0;
+  --radius-lg: 18px;
+  --radius-md: 13px;
+  --radius-sm: 10px;
+  --shadow: 0 8px 28px rgba(30, 58, 138, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --shadow-md: 0 20px 50px rgba(30, 58, 138, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.82);
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html[data-theme="dark"] {
+  --bg: #0B1120;
+  --bg-canvas:
+    radial-gradient(circle at 15% 20%, rgba(99, 102, 241, 0.34), transparent 45%),
+    radial-gradient(circle at 85% 28%, rgba(14, 165, 233, 0.26), transparent 45%),
+    radial-gradient(circle at 52% 90%, rgba(16, 185, 129, 0.20), transparent 50%),
+    linear-gradient(135deg, #090E1A 0%, #0B1120 55%, #0F172A 100%);
+  --surface: rgba(22, 31, 48, 0.66);
+  --surface-2: rgba(30, 41, 59, 0.54);
+  --surface-3: rgba(255, 255, 255, 0.09);
+  --nav-glass: rgba(15, 23, 42, 0.66);
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --ink: #F8FAFC;
+  --ink-2: #CBD5E1;
+  --ink-3: #94A3B8;
+  --border: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --accent: #818CF8;
+  --accent-hover: #6366F1;
+  --accent-soft: rgba(129, 140, 248, 0.20);
+  --ok: #34D399;
+  --ok-soft: rgba(52, 211, 153, 0.16);
+  --warn: #FBBF24;
+  --warn-soft: rgba(251, 191, 36, 0.16);
+  --err: #FB7185;
+  --err-soft: rgba(251, 113, 133, 0.16);
+  --violet: #C4B5FD;
+  --violet-soft: rgba(167, 139, 250, 0.18);
+  --term-bg: rgba(7, 11, 20, 0.84);
+  --term-ink: #E2E8F0;
+  --shadow: 0 10px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-md: 0 24px 58px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+}
+
+/* 6 档可切换强调色（浅/深双套配比） */
+html[data-accent="indigo"] { --accent: #4F46E5; --accent-hover: #4338CA; --accent-soft: rgba(79, 70, 229, 0.13); }
+html[data-theme="dark"][data-accent="indigo"] { --accent: #818CF8; --accent-hover: #6366F1; --accent-soft: rgba(129, 140, 248, 0.20); }
+
+html[data-accent="blue"] { --accent: #1D5BD6; --accent-hover: #174CB6; --accent-soft: rgba(29, 91, 214, 0.12); }
+html[data-theme="dark"][data-accent="blue"] { --accent: #528BFF; --accent-hover: #3B7BFF; --accent-soft: rgba(82, 139, 255, 0.20); }
+
+html[data-accent="cyan"] { --accent: #0284C7; --accent-hover: #0369A1; --accent-soft: rgba(2, 132, 199, 0.13); }
+html[data-theme="dark"][data-accent="cyan"] { --accent: #22D3EE; --accent-hover: #06B6D4; --accent-soft: rgba(34, 211, 238, 0.18); }
+
+html[data-accent="emerald"] { --accent: #0D8A5F; --accent-hover: #047857; --accent-soft: rgba(13, 138, 95, 0.13); }
+html[data-theme="dark"][data-accent="emerald"] { --accent: #34D399; --accent-hover: #10B981; --accent-soft: rgba(52, 211, 153, 0.18); }
+
+html[data-accent="amber"] { --accent: #C26D1F; --accent-hover: #B45309; --accent-soft: rgba(194, 109, 31, 0.13); }
+html[data-theme="dark"][data-accent="amber"] { --accent: #F59E0B; --accent-hover: #D97706; --accent-soft: rgba(245, 158, 11, 0.18); }
+
+html[data-accent="rose"] { --accent: #C63647; --accent-hover: #BE123C; --accent-soft: rgba(198, 54, 71, 0.13); }
+html[data-theme="dark"][data-accent="rose"] { --accent: #FB7185; --accent-hover: #F43F5E; --accent-soft: rgba(251, 113, 133, 0.18); }
