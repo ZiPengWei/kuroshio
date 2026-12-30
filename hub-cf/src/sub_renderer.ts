@@ -660,7 +660,13 @@ function resolveClusterNodeMeta(entry: ClusterSubInput): {
   const rState = (entry.overview.relay_state && typeof entry.overview.relay_state === "object"
     ? entry.overview.relay_state
     : {}) as Record<string, unknown>;
-  const activeId = typeof rState.active_relay_id === "string" ? rState.active_relay_id.trim().toLowerCase() : "";
+  const rawActive =
+    typeof rState.active_relay === "string" && rState.active_relay.trim()
+      ? rState.active_relay
+      : typeof rState.active_relay_id === "string"
+        ? rState.active_relay_id
+        : "";
+  const activeId = rawActive.trim().toLowerCase();
   const activeRelay = relays.find((r) => r.id === activeId) || relays[0];
 
   const rMap = (rState.relays && typeof rState.relays === "object"

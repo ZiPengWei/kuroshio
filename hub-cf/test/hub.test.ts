@@ -618,6 +618,38 @@ describe("hub-cf ISP detection & subscriptions", () => {
 
     const ruleEmpty = renderRuleProviderYaml([], "direct");
     expect(ruleEmpty).toContain("'+.invalid.kuroshio.local'");
+
+    // 验证 relay_state.active_relay 字段兼容（如 hk1 50/300 -> 切到 hk3 25/28）
+    const multiRelay = makeSyntheticCluster("jp", { online: true, withRelay: true });
+    multiRelay.profile.relays = [
+      {
+        ...multiRelay.profile.relays[0],
+        id: "hk1",
+        priority: 1,
+        hy2_up_mbps: 50,
+        hy2_down_mbps: 300,
+      },
+      {
+        ...multiRelay.profile.relays[0],
+        id: "hk3",
+        priority: 3,
+        hy2_up_mbps: 25,
+        hy2_down_mbps: 28,
+      },
+    ];
+    multiRelay.overview = {
+      ...multiRelay.overview,
+      relay_state: { active_relay: "hk3", relays: { hk3: { region: "HK", flag_emoji: "🇭🇰" } } },
+    };
+    const hk3Yaml = renderSingleClusterClashYaml({
+      cluster: multiRelay,
+      hubOrigin: "https://hub.example.invalid",
+      hubSubToken: "synthetictoken0123456789",
+      isp: "ct",
+    });
+    expect(hk3Yaml).toContain('up: "25 Mbps"');
+    expect(hk3Yaml).toContain('down: "28 Mbps"');
+    expect(hk3Yaml).not.toContain('down: "300 Mbps"');
     expect(renderRuleProviderYaml([], "unknown_route")).toBeNull();
   });
 

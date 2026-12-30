@@ -490,6 +490,33 @@ async fn main() {
         });
     }
 
+    let mut refresh_rx = shutdown_rx.clone();
+    let refresh_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        // 首次延迟 2 分钟，之后每 10 分钟检查一次激活订阅是否到期自动刷新
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(120)) => {}
+            _ = refresh_rx.changed() => {
+                if *refresh_rx.borrow() {
+                    return;
+                }
+            }
+        }
+        loop {
+            if let Some(Err(e)) = refresh_engine.refresh_active_profile_if_due().await {
+                eprintln!("[kuroshio-daemon] 自动刷新订阅失败: {}", e);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(600)) => {}
+                _ = refresh_rx.changed() => {
+                    if *refresh_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {

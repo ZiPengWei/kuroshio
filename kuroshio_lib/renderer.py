@@ -2087,17 +2087,11 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "tag": "landing-reality-out",
             "server": land["public_ipv4"],
             "server_port": 443,
-            "uuid": _derive_mux_uuid(sec["vless_uuid"]),
+            "uuid": sec["vless_uuid"],
+            "flow": "xtls-rprx-vision",
             "tcp_fast_open": True,
             "tcp_keep_alive": "15s",
             "tcp_keep_alive_interval": "10s",
-            "multiplex": {
-                "enabled": True,
-                "protocol": "h2mux",
-                "max_connections": 8,
-                "min_streams": 2,
-                "padding": True,
-            },
             "tls": {
                 "enabled": True,
                 "server_name": dom["landing_fqdn"],
@@ -2285,6 +2279,14 @@ port = {int(relay['hardened_ssh_port'])}
 backend = systemd
 journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
 """)
+    _write_text(out_dir / "etc/sysctl.d/99-zz-kuroshio-relay.conf", """net.ipv4.tcp_mtu_probing = 0
+net.ipv4.tcp_reordering = 40
+""")
+    if not relay.get("public_ipv6"):
+        _write_text(out_dir / "etc/systemd/system/systemd-networkd-wait-online.service.d/99-kuroshio-ipv4.conf", """[Service]
+ExecStart=
+ExecStart=/lib/systemd/systemd-networkd-wait-online --any --operational-state=routable
+""")
 
 
     # 5. systemd units for relay Realm, sing-box, and loopback probe agent
@@ -2335,7 +2337,7 @@ PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-LogFilterPatterns=~(REALITY: processed invalid connection|canceled by remote with error code 0|mux connection closed: read frame header: EOF|connection upload closed: (unexpected EOF|ws closed:))
+LogFilterPatterns=~(REALITY: processed invalid connection|canceled by remote with error code 0|mux connection closed: read frame header: EOF|connection upload closed: (unexpected EOF|ws closed:|stream error: stream ID [0-9]+; NO_ERROR))
 
 [Install]
 WantedBy=multi-user.target
@@ -2433,7 +2435,7 @@ OOMScoreAdjust=-800
 LimitNOFILE=1048576
 MemoryHigh=1024M
 MemoryMax=1400M
-LogFilterPatterns=~(REALITY: processed invalid connection|canceled by remote with error code 0|mux connection closed: read frame header: EOF|inbound/vless\\[vless-ws-in\\]: process connection from .*: (unexpected )?EOF$|connection upload closed: (unexpected EOF|ws closed:))
+LogFilterPatterns=~(REALITY: processed invalid connection|canceled by remote with error code 0|mux connection closed: read frame header: EOF|inbound/vless\\[vless-ws-in\\]: process connection from .*: (unexpected )?EOF$|connection upload closed: (unexpected EOF|ws closed:|stream error: stream ID [0-9]+; NO_ERROR))
 """)
     _write_text(landing_dir / "etc/systemd/system/unbound.service.d/oom.conf", """[Unit]
 OnFailure=vps-alert@%N.service
@@ -2492,7 +2494,7 @@ net.ipv4.tcp_wmem = 4096 131072 16777216
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_mtu_probing = 0
 net.ipv4.tcp_base_mss = 1360
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_thin_linear_timeouts = 1
@@ -2501,7 +2503,7 @@ net.ipv4.tcp_recovery = 1
 net.ipv4.tcp_sack = 1
 net.ipv4.tcp_dsack = 1
 net.ipv4.tcp_early_retrans = 3
-net.ipv4.tcp_reordering = 20
+net.ipv4.tcp_reordering = 40
 net.ipv4.tcp_retries2 = 15
 net.ipv4.tcp_syn_retries = 3
 net.ipv4.tcp_synack_retries = 2

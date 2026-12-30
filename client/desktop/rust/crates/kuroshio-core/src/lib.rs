@@ -832,6 +832,27 @@ impl DesktopEngine {
         Ok(updated)
     }
 
+    pub fn is_profile_refresh_due(p: &ProfileItem, now_ts: i64) -> bool {
+        !p.url.trim().is_empty()
+            && p.update_interval_hours > 0
+            && now_ts.saturating_sub(p.updated_at)
+                >= (p.update_interval_hours as i64).saturating_mul(3600)
+    }
+
+    pub async fn refresh_active_profile_if_due(&self) -> Option<Result<ProfileItem, String>> {
+        let due_id = {
+            let g = self.cfg.read();
+            let active_id = g.active_profile_id.as_deref()?;
+            let p = g.profiles.iter().find(|p| p.id == active_id)?;
+            if Self::is_profile_refresh_due(p, chrono::Utc::now().timestamp()) {
+                Some(p.id.clone())
+            } else {
+                None
+            }
+        }?;
+        Some(self.refresh_profile(&due_id).await)
+    }
+
     pub async fn import_hub_config_json(&self, raw_json: &str) -> Result<String, String> {
         let hub_cfg = parse_and_validate_hub_json(raw_json)?;
         let sub_url = hub_cfg.sub_url_cf.clone();
@@ -1109,5 +1130,33 @@ proxy-groups:
 
         let _ = fs::remove_file(&prof_path);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn profile_refresh_due_checks_url_interval_and_age() {
+        let base = ProfileItem {
+            id: "synthetic-p".to_string(),
+            name: "Test".to_string(),
+            kind: "remote".to_string(),
+            url: "https://sub.example.invalid/clash.yaml".to_string(),
+            file_name: "p.yaml".to_string(),
+            updated_at: 10_000,
+            update_interval_hours: 4,
+            is_hub: false,
+            subscription_kind: SubscriptionKind::External,
+            merge_yaml: String::new(),
+            script_js: String::new(),
+            node_count: 1,
+        };
+        assert!(!DesktopEngine::is_profile_refresh_due(&base, 10_000 + 4 * 3600 - 1));
+        assert!(DesktopEngine::is_profile_refresh_due(&base, 10_000 + 4 * 3600));
+
+        let mut no_url = base.clone();
+        no_url.url.clear();
+        assert!(!DesktopEngine::is_profile_refresh_due(&no_url, 10_000 + 100 * 3600));
+
+        let mut disabled = base.clone();
+        disabled.update_interval_hours = 0;
+        assert!(!DesktopEngine::is_profile_refresh_due(&disabled, 10_000 + 100 * 3600));
     }
 }

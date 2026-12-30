@@ -54,6 +54,9 @@ def _ssh_base_args(node: Dict[str, Any]) -> List[str]:
     proxy_cmd = str(os.environ.get("KUROSHIO_SSH_PROXY_CMD", "")).strip()
     if proxy_cmd:
         args.extend(["-o", f"ProxyCommand={proxy_cmd}"])
+    bind_addr = str(os.environ.get("KUROSHIO_SSH_BIND_ADDR", "")).strip()
+    if bind_addr:
+        args.extend(["-b", bind_addr])
     key = str(node.get("ssh_key", "")).strip()
     if key:
         args.extend(["-i", os.path.expanduser(key)])
@@ -62,13 +65,22 @@ def _ssh_base_args(node: Dict[str, Any]) -> List[str]:
 
 
 def _push_binary_atomic(node: Dict[str, Any], local_path: Path, remote_path: str) -> None:
-    """Push a binary over gzip-compressed SSH stdin with unique temp name + SHA-256 verification."""
+    """Push a binary over gzip-compressed SSH stdin with SHA-256 skip + unique temp name verification."""
     data = local_path.read_bytes()
     local_sha = hashlib.sha256(data).hexdigest()
+    q_dst = shlex.quote(remote_path)
+    probe = subprocess.run(
+        _ssh_base_args(node) + [f"sha256sum {q_dst} 2>/dev/null | awk '{{print $1}}' || true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode == 0 and probe.stdout.strip() == local_sha:
+        print(f"  [SKIP] 远端 {remote_path} SHA-256 已一致，跳过重复上传")
+        return
     gz_data = gzip.compress(data, compresslevel=6)
     tmp_remote = f"{remote_path}.new.{os.getpid()}.{int(time.time())}"
     q_tmp = shlex.quote(tmp_remote)
-    q_dst = shlex.quote(remote_path)
     cmd = (
         f"set -e; "
         f"trap 'rm -f {q_tmp}' EXIT; "
@@ -188,7 +200,11 @@ def _push_tar_bundle(
         return
     payload = _build_tar_bundle_bytes(files, text_overrides=text_overrides)
     subprocess.run(
-        _ssh_base_args(node) + ["tar --no-same-owner -xzf - -C /"],
+        _ssh_base_args(node) + [
+            "tar --no-same-owner -xzf - -C / && "
+            "(if [ -f /etc/sing-box/config.json ] && getent group sing-box >/dev/null 2>&1; then "
+            "chown root:sing-box /etc/sing-box/config.json && chmod 0640 /etc/sing-box/config.json; fi)"
+        ],
         input=payload,
         check=True,
     )
@@ -562,8 +578,9 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
             "(test -f /etc/tmpfiles.d/kuroshio.conf && systemd-tmpfiles --create /etc/tmpfiles.d/kuroshio.conf || true) && "
             "systemctl daemon-reload && "
+            "(if [ -f /etc/sing-box/config.json ] && id -u sing-box >/dev/null 2>&1; then su -s /bin/sh sing-box -c 'test -r /etc/sing-box/config.json'; fi) && "
             "(systemctl list-unit-files unbound.service --no-legend 2>/dev/null | grep -q . && systemctl restart unbound || true) && "
-            "(systemctl list-unit-files sing-box.service --no-legend 2>/dev/null | grep -q . && systemctl restart sing-box || true) && "
+            "(if systemctl list-unit-files sing-box.service --no-legend 2>/dev/null | grep -q .; then systemctl restart sing-box && sleep 1 && systemctl is-active --quiet sing-box; fi) && "
             "(systemctl list-unit-files nginx.service --no-legend 2>/dev/null | grep -q . && systemctl reload-or-restart nginx || true) && "
             "(systemctl is-active --quiet fail2ban && systemctl restart fail2ban || true) && "
             "systemctl enable --now update-cf-sub.timer && "
@@ -648,6 +665,8 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
         "etc/systemd/system/ssh.service.d/oom.conf",
         "etc/systemd/system/nftables.service.d/override.conf",
         "etc/fail2ban/jail.d/99-kuroshio-sshd.conf",
+        "etc/sysctl.d/99-zz-kuroshio-relay.conf",
+        "etc/systemd/system/systemd-networkd-wait-online.service.d/99-kuroshio-ipv4.conf",
     ]:
         fp = rroot / rel
         if fp.exists():
@@ -660,11 +679,13 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
             "systemctl disable --now kuroshio-relay.service 2>/dev/null || true; "
             "systemctl enable kuroshio-singbox.service kuroshio-relay-probe.service && "
             "systemctl restart kuroshio-singbox.service kuroshio-relay-probe.service && "
+            "sleep 1 && systemctl is-active --quiet kuroshio-singbox.service && "
         )
     else:
         svc_cmd = (
             "systemctl enable kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
             "systemctl restart kuroshio-relay.service kuroshio-singbox.service kuroshio-relay-probe.service && "
+            "sleep 1 && systemctl is-active --quiet kuroshio-singbox.service && "
         )
     subprocess.run(
         _ssh_base_args(relay) + [
@@ -677,12 +698,14 @@ def _deploy_relay(cfg: Dict[str, Any], relay: Dict[str, Any], rendered: Path, dr
             "mkdir -p /etc/sing-box/cert && "
             "chown root:sing-box /etc/sing-box /etc/sing-box/config.json && "
             "chmod 0750 /etc/sing-box && chmod 0640 /etc/sing-box/config.json && "
+            "su -s /bin/sh sing-box -c 'test -r /etc/sing-box/config.json' && "
             "chown -R root:sing-box /etc/sing-box/cert && chmod 0750 /etc/sing-box/cert && "
             "find /etc/sing-box/cert -maxdepth 1 -type f -name '*privkey*' -exec chmod 0640 {} + && "
             "(! command -v sing-box >/dev/null 2>&1 || sing-box check -c /etc/sing-box/config.json) && "
             "(! command -v nft >/dev/null 2>&1 || nft -c -f /etc/nftables.conf) && "
             "nginx -t && "
             "(! command -v nft >/dev/null 2>&1 || nft -f /etc/nftables.conf) && "
+            "(sysctl --system >/dev/null 2>&1 || true) && "
             "systemctl daemon-reload && "
             + svc_cmd
             + "systemctl reload-or-restart nginx && "

@@ -736,11 +736,14 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertIn("relay-vless-backup-bridge-in", r3_tags)
             self.assertEqual(r3_tags["relay-vless-backup-bridge-in"]["listen_port"], 11443)
             r3_out = next(ob for ob in r3_sb["outbounds"] if ob["tag"] == "landing-reality-out")
-            self.assertEqual(r3_out["uuid"], mux_user["uuid"])
-            self.assertNotIn("flow", r3_out)
-            self.assertEqual(r3_out["multiplex"]["protocol"], "h2mux")
-            self.assertTrue(r3_out["multiplex"]["enabled"])
-            self.assertTrue(r3_out["multiplex"]["padding"])
+            self.assertEqual(r3_out["uuid"], reparsed["secrets"]["vless_uuid"])
+            self.assertEqual(r3_out["flow"], "xtls-rprx-vision")
+            self.assertNotIn("multiplex", r3_out)
+            r3_sysctl = (out / "relays/relay3/etc/sysctl.d/99-zz-kuroshio-relay.conf").read_text(encoding="utf-8")
+            self.assertIn("net.ipv4.tcp_mtu_probing = 0", r3_sysctl)
+            self.assertIn("net.ipv4.tcp_reordering = 40", r3_sysctl)
+            r3_wait = (out / "relays/relay3/etc/systemd/system/systemd-networkd-wait-online.service.d/99-kuroshio-ipv4.conf").read_text(encoding="utf-8")
+            self.assertIn("--any --operational-state=routable", r3_wait)
 
             # Verify high-loss circuit breaker in relay-watchdog
             self.assertTrue(mod._relay_kind_blocked({}, {"ok": True, "throttled": False, "high_loss": True, "effective_loss_pct": 30.0}, "relay"))
@@ -1524,6 +1527,35 @@ class TestStage1Optimizations(unittest.TestCase):
         self.assertIn("etc/systemd/system/*-fq.service", cmd)
         self.assertIn("etc/systemd/system/*.service.d", cmd)
         self.assertIn('[ -e "$p" ]', cmd)
+
+        # Verify KUROSHIO_SSH_BIND_ADDR injects -b, _push_tar_bundle fixes sing-box perms atomically,
+        # and _push_binary_atomic skips upload when remote SHA-256 already matches.
+        import hashlib
+        from unittest import mock
+
+        node = {"ssh_host": "203.0.113.10", "ssh_port": 45483, "ssh_user": "root"}
+        with mock.patch.dict(os.environ, {"KUROSHIO_SSH_BIND_ADDR": "192.0.2.5"}, clear=False):
+            args = mod._ssh_base_args(node)
+        self.assertIn("-b", args)
+        self.assertEqual(args[args.index("-b") + 1], "192.0.2.5")
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_fp = Path(td) / "synthetic-bin"
+            bin_data = b"synthetic-binary-content"
+            bin_fp.write_bytes(bin_data)
+            sha = hashlib.sha256(bin_data).hexdigest()
+
+            fake_probe = mock.Mock(returncode=0, stdout=sha + "\n")
+            with mock.patch.object(mod.subprocess, "run", return_value=fake_probe) as m_run:
+                mod._push_binary_atomic(node, bin_fp, "/usr/local/bin/synthetic-bin")
+            self.assertEqual(m_run.call_count, 1)
+            self.assertIn("sha256sum", m_run.call_args[0][0][-1])
+
+            with mock.patch.object(mod.subprocess, "run") as m_tar:
+                mod._push_tar_bundle(node, [(bin_fp, "/etc/sing-box/config.json")])
+            self.assertEqual(m_tar.call_count, 1)
+            tar_cmd = m_tar.call_args[0][0][-1]
+            self.assertIn("chown root:sing-box /etc/sing-box/config.json && chmod 0640 /etc/sing-box/config.json", tar_cmd)
 
 
 class TestSelfUpdater(unittest.TestCase):
