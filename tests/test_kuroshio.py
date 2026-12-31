@@ -2627,6 +2627,19 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
         self.assertTrue(merged["clusters"][1]["is_hub"])
         self.assertEqual(merged["clusters"][1]["web_console_url"], "https://hub.jp.example.invalid/")
 
+    def test_deploy_landing_removes_legacy_sysctl_overrides(self) -> None:
+        deploy_src = (REPO_ROOT / "deploy.py").read_text(encoding="utf-8")
+        landing_block = deploy_src.split("def _deploy_landing", 1)[1].split("def _deploy_relay", 1)[0]
+        cleanup_cmd = (
+            "rm -f /etc/sysctl.d/99-proxy-turbo.conf "
+            "/etc/sysctl.d/99-sec-hardening.conf "
+            "/etc/sysctl.d/99-zz-vps-optimizer.conf && "
+        )
+        self.assertIn(cleanup_cmd, landing_block)
+        self.assertLess(landing_block.index(cleanup_cmd), landing_block.index("sysctl --system"))
+        self.assertNotIn("99-idc-", landing_block)
+        self.assertNotIn("99-zz-idc-managed-ipv6.conf", landing_block)
+
 
 if __name__ == "__main__":
     unittest.main()

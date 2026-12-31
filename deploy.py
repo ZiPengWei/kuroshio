@@ -571,6 +571,7 @@ def _deploy_landing(cfg: Dict[str, Any], rendered: Path, dry_run: bool) -> None:
             f"mkdir -p /var/www/kuroshio-site/sub/{shlex.quote(sub_tok)}; "
             "test -f /var/www/kuroshio-site/index.html || printf '<!doctype html><title>OK</title>\\n' > /var/www/kuroshio-site/index.html; "
             "test -f /var/www/kuroshio-site/robots.txt || printf 'User-agent: *\\nDisallow: /\\n' > /var/www/kuroshio-site/robots.txt; "
+            "rm -f /etc/sysctl.d/99-proxy-turbo.conf /etc/sysctl.d/99-sec-hardening.conf /etc/sysctl.d/99-zz-vps-optimizer.conf && "
             "sysctl --system >/dev/null && "
             "(! command -v sing-box >/dev/null 2>&1 || sing-box check -c /etc/sing-box/config.json) && "
             "(! command -v nft >/dev/null 2>&1 || nft -c -f /etc/nftables.conf) && "
