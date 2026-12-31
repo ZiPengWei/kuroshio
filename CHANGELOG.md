@@ -5,6 +5,76 @@ Each version section is automatically published as the GitHub Release Notes by `
 
 ---
 
+## [v1.4.0] - 2026-12-31
+
+### 简体中文
+
+#### ✨ 核心更新
+- **Cloudflare Hub 统一总控台（`hub-cf`）**：
+  - **多集群统一纳管**：基于 Workers + D1 + Durable Objects（出站 WebSocket 代理通道）统一纳管多地域 VPS 集群，服务端敏感凭据与客户端最小配置通过 AES-256-GCM 密文仓隔离托管。
+  - **严格区域隔离融合订阅**：支持日本 / 香港 / 美国专区互不自动容灾漂移（日本专区视频零中转，香港专区不断 AI），兼容 `relay_state.active_relay` 与 `active_relay_id` 活跃中转字段解析。
+  - **全集群聚合账本与远程校准**：实时汇总跨重启周期 VPS 流量与配额，支持远程 `calibrate_used_gb` RPC 配额校准。
+  - **液态毛玻璃重绘与快速切换零闪烁**：完成单内联 `<script>` 液态毛玻璃控制台重构，路由改用 `history.pushState`/`replaceState` 消除双倍请求，全量接入 `AbortController` + 单调序号守卫与 SWR 内存缓存（`detailCache`/`histCache`/`settingsCache`），快速切换菜单与集群零旧数据闪烁、零竞态串台。
+- **Electron 跨平台液态毛玻璃一体桌面客户端（`client/desktop`）**：
+  - **一体化内置内核与四端口网关**：内置 Mihomo sidecar 与 Rust `kuroshio-daemon`，支持 `off` / `system_proxy` / `mixed_tun` / `global_tun` 四态接管模式（与 `Rule`/`Global`/`Direct` 正交）、三态订阅自动识别与外部订阅隔离、原生托盘级联菜单与 Clash Verge / Clash Party 一键无损迁移。
+  - **全集群分组账本与去重接入**：总览页默认展示全部集群账本并按当前专区置顶高亮（支持「全部 / 当前专区」切换与 5 分钟后台刷新），检测融合订阅误连单集群时显式提醒并支持按 URL 去重一键接入 Hub。
+  - **节点测速准确度升级**：`generate_204` 测速默认启用 `expected=204` 校验，策略组卡片递归追踪并展示当前生效叶子节点的真实延迟，单节点首测 `≥260ms` 自动二次热测去尖刺，支持「系统设置」自定义测速目标 URL（Google 204 / Cloudflare 204 / Google HTTP）与节点页 10s 自动同步。
+  - **选区重启记忆与首帧同步修复**：`profile_pipeline.rs` 强制注入 `profile.store-selected: true`（默认补齐 `store-fake-ip: true`），重启后完整保留已选专区与联动组；前端自动补拉未就绪的 `/proxies` 并监听内核 PID 变化与窗口聚焦，消除首帧无选中态与状态误报。
+- **网关对冲、跨海链路与防断线部署加固**：
+  - `:7898` 本地网关改为原始字节流式解析（完整透传 `leftover` 防 `tls: bad record MAC`）并启用 `1.35s` 真 TLS `ClientHello` 并发对冲，`kuroshio-daemon` 增加订阅到期自动刷新。
+  - 纯 IPv4 桥接中转移除 `h2mux` 改用独立 `xtls-rprx-vision`；落地与中转统一配置 `net.ipv4.tcp_mtu_probing = 0`、`net.ipv4.tcp_reordering = 40` 防 MSS 塌缩，并在落地部署自动清理反盖 `99-kuroshio-*.conf` 的遗留 sysctl 文件（完整保留 `99-idc-*`）。
+  - `deploy.py` 加固防断线机制：解压同命令内原子恢复 `/etc/sing-box/config.json` `root:sing-box 0640`、二进制远端 SHA-256 一致跳过上传、重启前可读性检查与重启后 `is-active --quiet` 门禁，支持 `KUROSHIO_SSH_BIND_ADDR` 绑定物理网卡直连运维。
+
+#### 📦 安装包与预编译资产说明
+| 资产文件名 | 适用平台 | 说明 |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **原生菜单栏网关 App 拖拽安装包（推荐）**，打开后拖入 `Applications` |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | 原生菜单栏网关 App 免镜像压缩包（含 `Kuroshio Gateway.app`） |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (静态 musl) | 落地机纯 Rust 超轻量运维管制台二进制（约 `1.9 MB`） |
+| `kuroshio-server-bundle.tar.gz` | Linux 全架构 | 服务端脚本、渲染器与控制台前端升级包（供在线自更新使用） |
+| `*.sha256` | 全平台 | 上述全部安装包、二进制与升级包的 SHA-256 校验文件 |
+
+> **macOS 首次打开提示**：由于开源 Release 使用 ad-hoc 代码签名（未经过 Apple 付费公证），若首次双击提示“已损坏”或“无法验证开发者”，请在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/Kuroshio Gateway.app"
+> open -a "Kuroshio Gateway"
+> ```
+
+---
+
+### English
+
+#### ✨ Highlights
+- **Cloudflare Hub Unified Control Plane (`hub-cf`)**:
+  - **Multi-Cluster Fleet Management**: Manages multi-region VPS clusters via Workers + D1 + Durable Objects (outbound WebSocket agent channel), keeping credentials and minimal client profiles encrypted at rest with AES-256-GCM.
+  - **Strict Region-Isolated Merged Subscriptions**: Isolates JP / HK / US zones without unintended cross-region failover (zero relay for JP media, uninterrupted AI on HK), supporting both `relay_state.active_relay` and `active_relay_id`.
+  - **Aggregated Traffic Ledger & Calibration**: Aggregates cross-reboot traffic/quotas across clusters with remote `calibrate_used_gb` RPC calibration.
+  - **Liquid Glass Redesign & Zero-Flicker Switching**: Rebuilt the single-script console in Liquid Glass style, replaced `location.hash` writes with `history.pushState`/`replaceState` to eliminate duplicate requests, and added `AbortController` + monotonic request guards with SWR caches (`detailCache`/`histCache`/`settingsCache`) so fast tab/cluster switches never flash stale data.
+- **Electron Cross-Platform Liquid Glass Desktop Client (`client/desktop`)**:
+  - **All-in-One Built-in Mihomo & 4-Port Gateway**: Bundles Mihomo sidecar and Rust `kuroshio-daemon` with orthogonal 4-state takeover (`off` / `system_proxy` / `mixed_tun` / `global_tun`), 3-state subscription detection & external isolation, cascaded native tray menus, and lossless migration from Clash Verge / Clash Party.
+  - **Multi-Cluster Grouped Ledger & Deduplicated Hub Import**: Displays all clusters by default with the active zone pinned and badged (plus `All` / `Active Zone` toggle and 5-minute background refresh), warns when a Hub profile still points to a single-cluster console, and deduplicates Hub imports by URL.
+  - **Accurate Delay Probing**: Adds `expected=204` verification for `generate_204` endpoints, recursively resolves proxy group cards to their active leaf node latency, retries cold spikes `>=260ms` to smooth QUIC/handshake jitter, adds customizable delay URL presets in Settings, and refreshes `/proxies` every 10s while on the Proxies page.
+  - **Zone Persistence & Initial Sync Fix**: Enforces `profile.store-selected: true` (defaulting `store-fake-ip: true`) in `profile_pipeline.rs` so selected zones survive restarts, automatically retries empty `/proxies` on boot, and re-syncs on Mihomo PID change or window focus.
+- **Gateway Hedging, Cross-Sea Link & Disconnect-Safe Deploy Hardening**:
+  - Refactored `:7898` CONNECT parsing to preserve raw `leftover` bytes (preventing `tls: bad record MAC`) with `1.35s` real TLS `ClientHello` parallel hedged racing, plus periodic subscription auto-refresh in `kuroshio-daemon`.
+  - Switched `ipv4_nat_bridge` relays from `h2mux` to standalone `xtls-rprx-vision`, set `net.ipv4.tcp_mtu_probing = 0` and `net.ipv4.tcp_reordering = 40` symmetrically to prevent MSS collapse, and automatically removed legacy sysctl override files during landing deploy (preserving `99-idc-*`).
+  - Hardened `deploy.py` with atomic `root:sing-box 0640` config permission restoration inside `_push_tar_bundle`, SHA-256 skip for unchanged binaries, pre-restart readability and post-restart `is-active --quiet` checks, and `KUROSHIO_SSH_BIND_ADDR` physical-NIC binding support.
+
+#### 📦 Prebuilt Packages & Assets
+| Asset | Platform | Description |
+|---|---|---|
+| `Kuroshio-Gateway-macOS-arm64.dmg` | macOS 14+ (Apple Silicon) | **Native menu bar gateway drag-and-drop installer (recommended)** |
+| `Kuroshio-Gateway-macOS-arm64.zip` | macOS 14+ (Apple Silicon) | Zipped `Kuroshio Gateway.app` bundle |
+| `kuroshio-console-linux-x86_64` | Linux x86_64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-console-linux-aarch64` | Linux ARM64 (static musl) | Pure-Rust Ops Console binary (~`1.9 MB`) |
+| `kuroshio-server-bundle.tar.gz` | Linux (all arches) | Server scripts, renderer & Console frontend bundle for online self-update |
+| `*.sha256` | All | SHA-256 checksums for every asset above |
+
+> **First launch on macOS**: Because open-source builds are ad-hoc signed (not notarized), run `xattr -cr "/Applications/Kuroshio Gateway.app"` once if Gatekeeper warns about an unverified developer.
+
+---
+
 ## [v1.3.13] - 2026-12-29
 
 ### 简体中文

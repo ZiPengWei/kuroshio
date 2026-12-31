@@ -1,7 +1,7 @@
 {
   "name": "kuroshio-desktop",
   "private": true,
-  "version": "1.3.13",
+  "version": "1.4.0",
   "description": "Kuroshio 跨平台液态毛玻璃一体客户端（Electron + 内置 Mihomo）",
   "main": "electron/main.cjs",
   "type": "module",

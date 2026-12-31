@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "kuroshio-core"
-version = "1.3.13"
+version = "1.4.0"
 dependencies = [
  "boa_engine",
  "chrono",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "kuroshio-daemon"
-version = "1.3.13"
+version = "1.4.0"
 dependencies = [
  "kuroshio-core",
  "serde",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "kuroshio-service"
-version = "1.3.13"
+version = "1.4.0"
 dependencies = [
  "serde",
  "serde_json",
