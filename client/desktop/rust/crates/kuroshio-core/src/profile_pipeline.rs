@@ -255,6 +255,20 @@ rules:
 }
 
 /// 将原始订阅 YAML 编译为可直接通过 `mihomo -t` 校验并运行的 `runtime.yaml`。
+fn ensure_profile_persistence(root: &mut Mapping) {
+    let pk = key("profile");
+    let mut prof = root
+        .get(&pk)
+        .and_then(|v| v.as_mapping())
+        .cloned()
+        .unwrap_or_default();
+    prof.insert(key("store-selected"), Value::Bool(true));
+    if !prof.contains_key(&key("store-fake-ip")) {
+        prof.insert(key("store-fake-ip"), Value::Bool(true));
+    }
+    root.insert(pk, Value::Mapping(prof));
+}
+
 pub fn build_runtime_yaml(
     raw_yaml: &str,
     cfg: &DesktopConfig,
@@ -304,6 +318,7 @@ pub fn build_runtime_yaml(
     if !root.contains_key(&key("tcp-concurrent")) {
         root.insert(key("tcp-concurrent"), Value::Bool(true));
     }
+    ensure_profile_persistence(&mut root);
 
     // 3. 同步 DNS 覆盖
     if let Some(dns_map) = root.get_mut(&key("dns")).and_then(|v| v.as_mapping_mut()) {
@@ -477,5 +492,44 @@ rules:
         let off_yaml =
             build_runtime_yaml(&raw_with_tun, &cfg, None, 19090, "synthetic-secret").unwrap();
         assert!(off_yaml.contains("enable: false"));
+    }
+
+    #[test]
+    fn enforces_profile_store_selected_persistence() {
+        let raw_plain = r#"
+proxies:
+  - name: "synthetic-us"
+    type: vless
+    server: 198.51.100.20
+    port: 443
+rules:
+  - MATCH,DIRECT
+"#;
+        let cfg = DesktopConfig::default();
+        let out_plain =
+            build_runtime_yaml(raw_plain, &cfg, None, 19090, "synthetic-secret").unwrap();
+        let parsed_plain: Value = serde_yaml::from_str(&out_plain).unwrap();
+        assert_eq!(parsed_plain["profile"]["store-selected"], Value::Bool(true));
+        assert_eq!(parsed_plain["profile"]["store-fake-ip"], Value::Bool(true));
+
+        let raw_disabled = r#"
+profile:
+  store-selected: false
+  store-fake-ip: false
+  tracing: true
+proxies:
+  - name: "synthetic-us"
+    type: vless
+    server: 198.51.100.20
+    port: 443
+rules:
+  - MATCH,DIRECT
+"#;
+        let out_disabled =
+            build_runtime_yaml(raw_disabled, &cfg, None, 19090, "synthetic-secret").unwrap();
+        let parsed_disabled: Value = serde_yaml::from_str(&out_disabled).unwrap();
+        assert_eq!(parsed_disabled["profile"]["store-selected"], Value::Bool(true));
+        assert_eq!(parsed_disabled["profile"]["store-fake-ip"], Value::Bool(false));
+        assert_eq!(parsed_disabled["profile"]["tracing"], Value::Bool(true));
     }
 }

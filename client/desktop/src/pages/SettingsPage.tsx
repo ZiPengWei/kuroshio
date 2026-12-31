@@ -97,6 +97,13 @@ export function SettingsPage({
   const [svc, setSvc] = useState<ServiceStatus | null>(null);
   const [kernel, setKernel] = useState<KernelGeoStatus | null>(null);
   const [working, setWorking] = useState<string>("");
+  const [delayUrlInput, setDelayUrlInput] = useState<string>(
+    config?.delay_test_url || "https://www.gstatic.com/generate_204",
+  );
+
+  useEffect(() => {
+    setDelayUrlInput(config?.delay_test_url || "https://www.gstatic.com/generate_204");
+  }, [config?.delay_test_url]);
 
   async function refreshStatus() {
     const [s, k] = await Promise.all([
@@ -466,6 +473,71 @@ export function SettingsPage({
             <span className="font-mono font-semibold">{val}</span>
           </div>
         ))}
+        <div className="glass-sub p-3 space-y-2 mt-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold">测速目标 URL</span>
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  ["Google 204", "https://www.gstatic.com/generate_204"],
+                  ["Cloudflare 204", "http://cp.cloudflare.com/generate_204"],
+                  ["Google HTTP", "http://www.gstatic.com/generate_204"],
+                ] as const
+              ).map(([label, presetUrl]) => {
+                const active = delayUrlInput.trim() === presetUrl;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    data-delay-preset={label}
+                    data-active={active ? "true" : "false"}
+                    disabled={working !== ""}
+                    onClick={() =>
+                      runAction("delayUrl", async () => {
+                        const saved = await desktopApi.updateDelayTestUrl(presetUrl);
+                        setDelayUrlInput(saved);
+                        return `测速源已切换：${label}`;
+                      })
+                    }
+                    className="ks-seg-btn px-2 py-0.5 rounded-lg text-[10.5px] font-semibold cursor-pointer"
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="flex gap-1.5">
+            <input
+              id="delayTestUrlInput"
+              value={delayUrlInput}
+              onChange={(e) => setDelayUrlInput(e.target.value)}
+              placeholder="https://www.gstatic.com/generate_204"
+              className="flex-1 min-w-0 px-2.5 py-1 rounded-lg text-[11px] font-mono outline-none"
+              style={{ background: "var(--surface)", border: "1px solid var(--border-strong)", color: "var(--ink)" }}
+            />
+            <button
+              type="button"
+              id="saveDelayUrlBtn"
+              disabled={working !== ""}
+              onClick={() =>
+                runAction("delayUrl", async () => {
+                  const saved = await desktopApi.updateDelayTestUrl(delayUrlInput);
+                  setDelayUrlInput(saved);
+                  return "测速目标 URL 已保存";
+                })
+              }
+              className="px-3 py-1 rounded-lg text-[11px] font-semibold cursor-pointer shrink-0"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              {working === "delayUrl" ? "保存中..." : "保存"}
+            </button>
+          </div>
+          <div className="text-[10.5px] leading-relaxed" style={{ color: "var(--ink-3)" }}>
+            已启用 unified-delay + 204 校验；首测 ≥260ms 自动二次热测去尖刺（反映 HTTP RTT，非下载带宽）。
+          </div>
+        </div>
+
         <div className="flex items-center justify-between gap-2 pt-2">
           <span className="text-[11px]" style={{ color: "var(--ink-3)" }}>
             当前接管：<strong style={{ color: "var(--ink)" }}>{TAKEOVER_LABELS[takeoverMode]}</strong>

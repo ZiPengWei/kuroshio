@@ -226,6 +226,13 @@ async fn dispatch_rpc(engine: &Arc<DesktopEngine>, cmd: &str, args: &Value) -> V
             };
             res_val(engine.update_appearance(&theme, &accent))
         }
+        "update_delay_test_url" => {
+            let url = match arg_str(args, &["url", "delayTestUrl", "delay_test_url"]) {
+                Ok(v) => v,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            res_val(engine.update_delay_test_url(&url))
+        }
         "get_recent_logs" => ok_val(engine.recent_logs()),
         "clear_logs" => {
             engine.clear_logs();

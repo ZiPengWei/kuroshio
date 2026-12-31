@@ -91,6 +91,7 @@ export interface DesktopConfig {
   dns_override: DnsOverrideConfig;
   sniffer_override: SnifferOverrideConfig;
   migration_prompted: boolean;
+  delay_test_url?: string;
 }
 
 export interface MihomoStatus {
@@ -423,6 +424,7 @@ const mockState: BootstrapState = {
       extra_skip_domains: [],
     },
     migration_prompted: false,
+    delay_test_url: "https://www.gstatic.com/generate_204",
   },
   mihomo: {
     running: true,
@@ -542,6 +544,33 @@ const mockProxies: ProxiesResponse = {
         "🇭🇰 香港专区",
         "🇺🇸 美国专区",
         "DIRECT",
+      ],
+    },
+    "[JP] 自动最优": {
+      type: "Fallback",
+      hidden: true,
+      now: "[JP] 🇯🇵 落地原生 · 中转GIA主力 (TCP:443)",
+      all: [
+        "[JP] 🇯🇵 落地原生 · 中转GIA主力 (TCP:443)",
+        "[JP] 🚅 落地原生 · 中转GIA高速 (Hysteria2)",
+      ],
+    },
+    "[HK] 自动最优": {
+      type: "Fallback",
+      hidden: true,
+      now: "[HK] 🇭🇰 香港精品 · Reality 极稳直出",
+      all: [
+        "[HK] 🇭🇰 香港精品 · Reality 极稳直出",
+        "[HK] 🇭🇰 香港精品 · Hysteria2 极速直出",
+      ],
+    },
+    "[LAX] 自动最优": {
+      type: "Fallback",
+      hidden: true,
+      now: "[LAX] 🇺🇸 落地原生 · Hysteria2 极速 (UDP直连)",
+      all: [
+        "[LAX] 🇺🇸 落地原生 · Hysteria2 极速 (UDP直连)",
+        "[LAX] 🇺🇸 落地原生 · Reality 极稳 (TCP直连)",
       ],
     },
     "[JP] 🇯🇵 落地原生 · 中转GIA主力 (TCP:443)": { type: "Vless", history: [{ delay: 42 }] },
@@ -1273,6 +1302,16 @@ export const desktopApi = {
       throw new Error("当前为外部订阅，不拉取黑潮 VPS 流量账本");
     }
     return structuredClone(mockLedger);
+  },
+  async updateDelayTestUrl(url: string): Promise<string> {
+    if (isTauri) return tauriInvoke<string>("update_delay_test_url", { url });
+    const trimmed = url.trim() || "https://www.gstatic.com/generate_204";
+    if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+      throw new Error("测速 URL 仅支持 http:// 或 https:// 协议");
+    }
+    mockState.config.delay_test_url = trimmed;
+    mockLogs.push({ ts: new Date().toTimeString().slice(0, 8), level: "info", scope: "delay", message: `测速目标 URL 已更新: ${trimmed}` });
+    return trimmed;
   },
   async runCfOptimize(): Promise<CfOptimizeResult> {
     if (isTauri) return tauriInvoke<CfOptimizeResult>("run_cf_optimize");

@@ -28,14 +28,17 @@ use std::time::Instant;
 use config::{
     classify_subscription_yaml, count_yaml_proxies, extract_hub_zones_from_yaml, is_valid_accent,
     is_valid_theme, load_config, normalize_tun_mode, reconcile_profile_classifications, save_config,
-    DesktopConfig, DnsOverrideConfig, ProfileItem, SnifferOverrideConfig, SubscriptionKind,
+    validate_delay_test_url, DesktopConfig, DnsOverrideConfig, ProfileItem, SnifferOverrideConfig,
+    SubscriptionKind, DEFAULT_DELAY_TEST_URL,
 };
 use gateway_engine::{GatewayEngine, GatewayStatsSnapshot};
 use hub_client::{
     fetch_vps_traffic_ledger, parse_and_validate_hub_json, probe_and_report_cf_telemetry,
     CfOptimizeResult, VpsTrafficNode,
 };
-use mihomo_api::{MihomoApiClient, ZoneSwitchResult};
+use mihomo_api::{
+    expected_status_for_delay_url, resolve_leaf_proxy_name, MihomoApiClient, ZoneSwitchResult,
+};
 use mihomo_manager::{MihomoManager, MihomoStatus};
 use migration::{detect_local_migrations, import_detected_migrations, MigrationDetection};
 use platform::atomic_write_bytes;
@@ -748,24 +751,77 @@ impl DesktopEngine {
         Ok(res)
     }
 
+    pub fn current_delay_test_url(&self) -> String {
+        let g = self.cfg.read();
+        let raw = g.delay_test_url.trim();
+        if raw.is_empty() {
+            DEFAULT_DELAY_TEST_URL.to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    pub fn update_delay_test_url(&self, raw_url: &str) -> Result<String, String> {
+        let valid = validate_delay_test_url(raw_url)?;
+        {
+            let mut g = self.cfg.write();
+            g.delay_test_url = valid.clone();
+            save_config(&g)?;
+        }
+        self.push_log("info", "delay", format!("测速目标 URL 已更新: {}", valid));
+        Ok(valid)
+    }
+
     pub async fn test_group_delay(&self, group: &str) -> Result<Value, String> {
         let (port, secret) = self.mihomo.credentials();
+        let url = self.current_delay_test_url();
+        let expected = expected_status_for_delay_url(&url);
         self.api
-            .test_group_delay(port, &secret, group, "https://www.gstatic.com/generate_204", 4000)
+            .test_group_delay(port, &secret, group, &url, 4000, expected)
             .await
     }
 
     pub async fn test_single_proxy_delay(&self, proxy_name: &str) -> Result<Value, String> {
         let (port, secret) = self.mihomo.credentials();
-        self.api
-            .test_proxy_delay(
-                port,
-                &secret,
-                proxy_name,
-                "https://www.gstatic.com/generate_204",
-                4000,
-            )
+        let url = self.current_delay_test_url();
+        let expected = expected_status_for_delay_url(&url);
+        let resolved_leaf = self
+            .api
+            .get_proxies(port, &secret)
             .await
+            .ok()
+            .and_then(|val| {
+                val.get("proxies")
+                    .and_then(|v| v.as_object())
+                    .and_then(|pmap| resolve_leaf_proxy_name(pmap, proxy_name))
+            });
+        let target_name = resolved_leaf.as_deref().unwrap_or(proxy_name);
+        let mut first = self
+            .api
+            .test_proxy_delay(port, &secret, target_name, &url, 4000, expected)
+            .await?;
+
+        let first_delay = first.get("delay").and_then(|v| v.as_u64()).unwrap_or(0);
+        let is_builtin = matches!(
+            target_name,
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS"
+        );
+        if first_delay >= 260 && !is_builtin {
+            if let Ok(second) = self
+                .api
+                .test_proxy_delay(port, &secret, target_name, &url, 4000, expected)
+                .await
+            {
+                let second_delay = second.get("delay").and_then(|v| v.as_u64()).unwrap_or(0);
+                if second_delay > 0 && second_delay < first_delay {
+                    first = second;
+                }
+            }
+        }
+        if let (Some(leaf), Some(obj)) = (resolved_leaf, first.as_object_mut()) {
+            obj.insert("resolved_node".to_string(), json!(leaf));
+        }
+        Ok(first)
     }
 
     pub async fn set_proxy_mode(&self, mode: &str) -> Result<(), String> {

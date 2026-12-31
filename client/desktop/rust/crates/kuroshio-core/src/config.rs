@@ -133,6 +133,48 @@ fn default_mode() -> String {
     "rule".to_string()
 }
 
+pub const DEFAULT_DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+fn default_delay_test_url() -> String {
+    DEFAULT_DELAY_TEST_URL.to_string()
+}
+
+pub fn validate_delay_test_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_DELAY_TEST_URL.to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("测速 URL 包含非法控制字符".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("测速 URL 格式非法: {}", e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("测速 URL 仅支持 http:// 或 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("测速 URL 禁止包含 userinfo".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "测速 URL 缺少主机名".to_string())?
+        .trim_matches(|c| c == '[' || c == ']');
+    let host_lc = host.to_ascii_lowercase();
+    if host_lc == "localhost" || host_lc.ends_with(".localhost") {
+        return Err("测速 URL 禁止指向 localhost".to_string());
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() {
+            return Err("测速 URL 禁止指向回环、私网或链路本地地址".to_string());
+        }
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        if v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local() || v6.is_unique_local() {
+            return Err("测速 URL 禁止指向回环、私网或链路本地 IPv6 地址".to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 fn default_tun_mode() -> String {
     "mixed".to_string()
 }
@@ -264,6 +306,8 @@ pub struct DesktopConfig {
     pub global_script_js: String,
     #[serde(default)]
     pub migration_prompted: bool,
+    #[serde(default = "default_delay_test_url")]
+    pub delay_test_url: String,
 }
 
 impl Default for DesktopConfig {
@@ -288,6 +332,7 @@ impl Default for DesktopConfig {
             global_merge_yaml: String::new(),
             global_script_js: String::new(),
             migration_prompted: false,
+            delay_test_url: default_delay_test_url(),
         }
     }
 }
@@ -498,5 +543,27 @@ proxy-groups:
             SubscriptionKind::External
         );
         assert!(extract_hub_zones_from_yaml(external_yaml).is_empty());
+    }
+
+    #[test]
+    fn validates_delay_test_url_and_blocks_private_targets() {
+        assert_eq!(
+            validate_delay_test_url("").unwrap(),
+            DEFAULT_DELAY_TEST_URL
+        );
+        assert_eq!(
+            validate_delay_test_url("https://www.gstatic.com/generate_204").unwrap(),
+            "https://www.gstatic.com/generate_204"
+        );
+        assert_eq!(
+            validate_delay_test_url("http://cp.cloudflare.com/generate_204").unwrap(),
+            "http://cp.cloudflare.com/generate_204"
+        );
+        assert!(validate_delay_test_url("ftp://example.invalid/204").is_err());
+        assert!(validate_delay_test_url("http://127.0.0.1:8080/204").is_err());
+        assert!(validate_delay_test_url("http://localhost/generate_204").is_err());
+        assert!(validate_delay_test_url("http://192.168.1.1/generate_204").is_err());
+        assert!(validate_delay_test_url("https://169.254.169.254/latest").is_err());
+        assert!(validate_delay_test_url("https://user:pass@cp.cloudflare.com/generate_204").is_err());
     }
 }

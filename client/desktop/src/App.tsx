@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   FileCode2,
@@ -75,6 +75,19 @@ export function App() {
   const [showMigration, setShowMigration] = useState(false);
   const [focusProxyGroup, setFocusProxyGroup] = useState<string>("");
   const [profilesInitialTab, setProfilesInitialTab] = useState<"url" | "hub">("url");
+  const lastProxiesPidRef = useRef<number | null>(null);
+  const currentPidRef = useRef<number | null>(null);
+
+  const syncProxies = useCallback(async (knownPid?: number | null) => {
+    const p = await desktopApi.getProxies().catch(() => null);
+    if (p && p.proxies && Object.keys(p.proxies).length > 0) {
+      setProxies(p);
+      const pid = knownPid !== undefined ? knownPid : currentPidRef.current;
+      if (pid) lastProxiesPidRef.current = pid;
+      return true;
+    }
+    return false;
+  }, []);
 
   function notify(msg: string) {
     const id = Date.now() + Math.random();
@@ -100,7 +113,12 @@ export function App() {
       desktopApi.getDashboardSnapshot().catch(() => null),
       desktopApi.getRecentLogs().catch(() => []),
     ]);
-    if (p) setProxies(p);
+    const pid = s?.mihomo.pid ?? b.mihomo.pid ?? null;
+    currentPidRef.current = pid;
+    if (p && p.proxies && Object.keys(p.proxies).length > 0) {
+      setProxies(p);
+      if (pid) lastProxiesPidRef.current = pid;
+    }
     if (s) setSnapshot(s);
     setLogs(l);
   }
@@ -162,6 +180,68 @@ export function App() {
     return () => clearInterval(timer);
   }, [page]);
 
+  useEffect(() => {
+    if (page !== "proxies") return;
+    const timer = setInterval(() => {
+      if (busy) return;
+      desktopApi
+        .getProxies()
+        .then((p) => setProxies(p))
+        .catch(() => {});
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [page, busy]);
+
+  // 首帧抢在 Mihomo 启动前拉取失败时自动每 800ms 补拉，消除「一键专区」无选中态竞态
+  const hasProxies = Boolean(proxies?.proxies && Object.keys(proxies.proxies).length > 0);
+  useEffect(() => {
+    if (hasProxies) return;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      syncProxies().catch(() => {});
+    };
+    tick();
+    const timer = setInterval(tick, 800);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [hasProxies, syncProxies]);
+
+  // 内核重启或 pid 变更时自动同步最新选区
+  const mihomoRunning = Boolean(snapshot?.mihomo.running);
+  const mihomoPid = snapshot?.mihomo.pid ?? null;
+  useEffect(() => {
+    currentPidRef.current = mihomoPid;
+    if (mihomoRunning && mihomoPid && mihomoPid !== lastProxiesPidRef.current) {
+      syncProxies(mihomoPid).catch(() => {});
+    }
+  }, [mihomoRunning, mihomoPid, syncProxies]);
+
+  // 从托盘/Dock 重新唤起主窗口时自动刷新快照与当前专区
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      desktopApi
+        .getDashboardSnapshot()
+        .then((s) => {
+          currentPidRef.current = s.mihomo.pid ?? null;
+          setSnapshot(s);
+          return syncProxies(s.mihomo.pid ?? null);
+        })
+        .catch(() => {
+          syncProxies().catch(() => {});
+        });
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [syncProxies]);
+
   const subscription = snapshot?.subscription ?? boot?.subscription ?? null;
   const subKind = subscription?.subscription_kind ?? "external";
   const isKuroshio = Boolean(subscription?.is_kuroshio);
@@ -183,13 +263,22 @@ export function App() {
     if (zoneOptions.length === 0) {
       return "";
     }
+    if (!mainNow) {
+      return "正在同步当前专区...";
+    }
     if (mainNow.includes("香港")) {
       return `香港直出 · AI 保持 ${aiNow.includes("LAX") ? "美国" : "日本"} 不断连`;
     }
     if (mainNow.includes("美国")) {
       return "常规 / AI / 视频全量联动美国 LAX";
     }
-    return "常规 + AI 联动日本 · 视频零中转";
+    if (mainNow.includes("日本")) {
+      return "常规 + AI 联动日本 · 视频零中转";
+    }
+    if (mainNow === "DIRECT") {
+      return "当前直连模式 (DIRECT)";
+    }
+    return `当前出口：${mainNow}`;
   }, [zoneOptions.length, mainNow, aiNow]);
 
   function openProxyGroup(groupName?: string) {

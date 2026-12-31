@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { RefreshCw, Search, X } from "lucide-react";
+import { resolveProxyDelay } from "../lib/proxyDelay";
 import { buildSortedProxyGroups, type ProxyGroupEntry } from "../lib/proxyGroups";
 import type { ProxiesResponse } from "../lib/tauri";
 
@@ -163,17 +164,16 @@ export function ProxiesPage({
         const info = proxies.proxies[name];
         const type = info?.type || (BUILTIN_TARGETS.has(name) ? "Direct" : "Group");
         const isGroup = isGroupLike(name, info);
-        const hist = info?.history;
-        const delay = hist?.[hist.length - 1]?.delay ?? 0;
-        const isTimedOut =
-          delay <= 0 &&
-          ((Array.isArray(hist) && hist.length > 0) || timedOutSet.has(name));
+        const resolved = resolveProxyDelay(name, proxies.proxies, timedOutSet);
+        const delay = resolved.delay;
+        const isTimedOut = resolved.isTimedOut;
         return {
           name,
           type,
           isGroup,
           delay,
           isTimedOut,
+          resolvedLeaf: resolved.resolvedLeaf,
           origIndex,
           selected: activeGroup.now === name,
         };
@@ -261,10 +261,19 @@ export function ProxiesPage({
     if (!result) return;
     setTimedOutSet((prev) => {
       const next = new Set(prev);
+      for (const [nodeName, ms] of Object.entries(result)) {
+        const info = proxies.proxies[nodeName];
+        if (isGroupLike(nodeName, info)) continue;
+        if (Number(ms) > 0) {
+          next.delete(nodeName);
+        } else {
+          next.add(nodeName);
+        }
+      }
       for (const nodeName of activeGroup.all) {
         const info = proxies.proxies[nodeName];
         if (isGroupLike(nodeName, info)) continue;
-        const ms = result[nodeName] ?? 0;
+        const ms = Number(result[nodeName] ?? 0);
         if (ms > 0) {
           next.delete(nodeName);
         } else {
@@ -483,12 +492,20 @@ export function ProxiesPage({
                 className="ks-btn-plain text-left min-w-0 flex-1 cursor-pointer rounded-lg py-0.5"
               >
                 <div className="text-xs font-semibold truncate">{n.name}</div>
-                <div className="flex items-center gap-1.5 mt-1 text-[11px] font-mono" style={{ color: "var(--ink-3)" }}>
-                  <span>{n.type}</span>
+                <div className="flex items-center gap-1.5 mt-1 text-[11px] font-mono min-w-0" style={{ color: "var(--ink-3)" }}>
+                  <span className="shrink-0">{n.name === "DIRECT" ? "直连" : n.type}</span>
+                  {n.isGroup && n.resolvedLeaf && (
+                    <span
+                      className="truncate max-w-[140px]"
+                      title={`当前生效节点：${n.resolvedLeaf}`}
+                    >
+                      · → {n.resolvedLeaf}
+                    </span>
+                  )}
                   {selectingNode === n.name ? (
-                    <span style={{ color: "var(--accent)" }}>· 切换中...</span>
+                    <span className="shrink-0" style={{ color: "var(--accent)" }}>· 切换中...</span>
                   ) : n.selected ? (
-                    <span style={{ color: "var(--accent)" }}>· 当前使用</span>
+                    <span className="shrink-0" style={{ color: "var(--accent)" }}>· 当前使用</span>
                   ) : null}
                 </div>
               </button>
@@ -498,12 +515,15 @@ export function ProxiesPage({
                 disabled={testingNode === n.name}
                 onClick={async () => {
                   setTestingNode(n.name);
+                  const targetKey = n.isGroup && n.resolvedLeaf && n.resolvedLeaf !== "DIRECT"
+                    ? n.resolvedLeaf
+                    : n.name;
                   try {
                     const ms = await onTestSingle(n.name);
                     setTimedOutSet((prev) => {
                       const next = new Set(prev);
-                      if (ms > 0) next.delete(n.name);
-                      else next.add(n.name);
+                      if (ms > 0) next.delete(targetKey);
+                      else next.add(targetKey);
                       return next;
                     });
                   } finally {

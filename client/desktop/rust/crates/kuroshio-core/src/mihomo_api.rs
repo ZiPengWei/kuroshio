@@ -1,5 +1,6 @@
 //! 跨平台 Mihomo RESTful 控制客户端 + `<10ms` 原子 Hub 专区联动切换。
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,55 @@ pub const MAIN_GROUP: &str = "🚀 节点选择";
 pub const AI_GROUP: &str = "🤖 AI 服务";
 pub const HEDGE_GROUP: &str = "🛡️ AI 异构逃生专组";
 pub const MEDIA_GROUP: &str = "📺 视频与大流量分流";
+
+fn is_builtin_pseudo_node(name: &str) -> bool {
+    matches!(
+        name,
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS"
+    )
+}
+
+pub fn expected_status_for_delay_url(url: &str) -> Option<&'static str> {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("generate_204") || lower.contains("/204") {
+        Some("204")
+    } else {
+        None
+    }
+}
+
+/// 沿着策略组 `now` 字段递归追踪到最底层真实叶子节点（防环、上限 10 跳）。
+/// 若起始节点不是策略组，或最终解析为 DIRECT/REJECT 等内置伪节点，返回 `None`。
+pub fn resolve_leaf_proxy_name(
+    pmap: &serde_json::Map<String, Value>,
+    start: &str,
+) -> Option<String> {
+    let start_entry = pmap.get(start)?;
+    if start_entry.get("all").and_then(|v| v.as_array()).is_none() {
+        return None;
+    }
+    let mut visited = HashSet::new();
+    visited.insert(start.to_string());
+    let mut cur = start_entry.get("now").and_then(|v| v.as_str())?.to_string();
+    for _ in 0..10 {
+        if is_builtin_pseudo_node(&cur) {
+            return None;
+        }
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        let Some(entry) = pmap.get(&cur) else {
+            return Some(cur);
+        };
+        if entry.get("all").and_then(|v| v.as_array()).is_some() {
+            let next = entry.get("now").and_then(|v| v.as_str())?;
+            cur = next.to_string();
+        } else {
+            return Some(cur);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZoneSwitchResult {
@@ -177,13 +227,18 @@ impl MihomoApiClient {
         group: &str,
         url: &str,
         timeout_ms: u32,
+        expected: Option<&str>,
     ) -> Result<Value, String> {
-        let path = format!(
+        let mut path = format!(
             "/group/{}/delay?url={}&timeout={}",
             urlencoding::encode(group),
             urlencoding::encode(url),
             timeout_ms
         );
+        if let Some(exp) = expected.filter(|s| !s.trim().is_empty()) {
+            path.push_str("&expected=");
+            path.push_str(&urlencoding::encode(exp.trim()));
+        }
         let resp = self
             .http
             .get(Self::base_url(port, &path))
@@ -205,13 +260,18 @@ impl MihomoApiClient {
         proxy_name: &str,
         url: &str,
         timeout_ms: u32,
+        expected: Option<&str>,
     ) -> Result<Value, String> {
-        let path = format!(
+        let mut path = format!(
             "/proxies/{}/delay?url={}&timeout={}",
             urlencoding::encode(proxy_name),
             urlencoding::encode(url),
             timeout_ms
         );
+        if let Some(exp) = expected.filter(|s| !s.trim().is_empty()) {
+            path.push_str("&expected=");
+            path.push_str(&urlencoding::encode(exp.trim()));
+        }
         let resp = self
             .http
             .get(Self::base_url(port, &path))
@@ -354,5 +414,49 @@ mod tests {
         let hk = plan_atomic_zone_switch(&pmap, "🇭🇰 香港专区").unwrap();
         assert_eq!(hk.linked_tag, None);
         assert_eq!(hk.applied, vec![(MAIN_GROUP.to_string(), "🇭🇰 香港专区".to_string())]);
+    }
+
+    #[test]
+    fn resolves_nested_leaf_proxy_and_expected_status() {
+        assert_eq!(
+            expected_status_for_delay_url("https://www.gstatic.com/generate_204"),
+            Some("204")
+        );
+        assert_eq!(
+            expected_status_for_delay_url("http://cp.cloudflare.com/generate_204"),
+            Some("204")
+        );
+        assert_eq!(expected_status_for_delay_url("https://example.invalid/ping"), None);
+
+        let mut pmap = serde_json::Map::new();
+        pmap.insert(
+            "🇯🇵 日本专区".to_string(),
+            json!({ "type": "Selector", "now": "[JP] 自动最优", "all": ["[JP] 自动最优"] }),
+        );
+        pmap.insert(
+            "[JP] 自动最优".to_string(),
+            json!({ "type": "Fallback", "now": "leaf-jp-1", "all": ["leaf-jp-1"] }),
+        );
+        pmap.insert("leaf-jp-1".to_string(), json!({ "type": "Vless" }));
+        pmap.insert(
+            "direct-grp".to_string(),
+            json!({ "type": "Selector", "now": "DIRECT", "all": ["DIRECT"] }),
+        );
+        pmap.insert(
+            "loop-a".to_string(),
+            json!({ "type": "Selector", "now": "loop-b", "all": ["loop-b"] }),
+        );
+        pmap.insert(
+            "loop-b".to_string(),
+            json!({ "type": "Selector", "now": "loop-a", "all": ["loop-a"] }),
+        );
+
+        assert_eq!(
+            resolve_leaf_proxy_name(&pmap, "🇯🇵 日本专区").as_deref(),
+            Some("leaf-jp-1")
+        );
+        assert_eq!(resolve_leaf_proxy_name(&pmap, "leaf-jp-1"), None);
+        assert_eq!(resolve_leaf_proxy_name(&pmap, "direct-grp"), None);
+        assert_eq!(resolve_leaf_proxy_name(&pmap, "loop-a"), None);
     }
 }
