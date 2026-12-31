@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 本机一键全量构建与发布 GitHub Release（macOS App + Linux 静态 musl + 确定性服务端升级包）。
+# 本机一键全量构建与发布 GitHub Release（Kuroshio-Desktop 双端 + Linux 静态 musl + 确定性服务端升级包）。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -11,8 +11,9 @@ usage() {
   bash scripts/release_local.sh [vX.Y.Z] [选项]
 
 说明:
-  在 macOS 本机并行构建全部 10 份 Kuroshio 发布资产并直接上传至 GitHub Release：
-    - Kuroshio-Gateway-macOS-<arch>.{dmg,zip} 及 .sha256
+  在 macOS 本机并行构建全部 12 份 Kuroshio 发布资产并直接上传至 GitHub Release：
+    - Kuroshio-Desktop-macOS-<arch>.{dmg,zip} 及 .sha256
+    - Kuroshio-Desktop-Windows-x64-setup.exe 及 .sha256
     - kuroshio-console-linux-{x86_64,aarch64} 及 .sha256
     - kuroshio-server-bundle.tar.gz 及 .sha256
 
@@ -76,12 +77,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  die "本脚本仅支持在 macOS 本机执行（构建 Kuroshio Gateway.app 需要 xcrun/codesign/hdiutil）"
+  die "本脚本仅支持在 macOS 本机执行（构建 Kuroshio.app 需要 codesign/hdiutil 及交叉编译环境）"
 fi
 
 ARCH="$(uname -m)"
-if [ "$ARCH" != "arm64" ] && [ "$ARCH" != "x86_64" ]; then
-  die "不支持的 macOS 架构: ${ARCH}"
+if [ "$ARCH" != "arm64" ]; then
+  die "当前 Kuroshio-Desktop macOS 打包目标仅支持 Apple Silicon (arm64)，当前架构: ${ARCH}"
 fi
 
 cd "$REPO_ROOT"
@@ -119,6 +120,7 @@ log "目标版本: ${TAG}（输出目录: ${OUT_DIR}）"
 # 1. 版本一致性与 CHANGELOG 预检
 log "校验各处版本号与 CHANGELOG.md 一致性..."
 python3 - "$BARE_VER" <<'PY'
+import json
 import re
 import sys
 from pathlib import Path
@@ -165,12 +167,17 @@ def check_cargo_package_version(path_str: str) -> None:
 
 check_regex("kuroshio_lib/__init__.py", r'^__version__\s*=\s*"([^"]+)"', "__version__")
 check_cargo_package_version("console-rs/Cargo.toml")
-check_cargo_package_version("client/macos-app/gateway-rs/Cargo.toml")
-check_regex(
-    "client/macos-app/build-app.sh",
-    r'<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>',
-    "CFBundleShortVersionString",
-)
+check_cargo_package_version("client/desktop/rust/crates/kuroshio-core/Cargo.toml")
+check_cargo_package_version("client/desktop/rust/crates/kuroshio-daemon/Cargo.toml")
+check_cargo_package_version("client/desktop/rust/crates/kuroshio-service/Cargo.toml")
+
+pkg_json_path = Path("client/desktop/package.json")
+if not pkg_json_path.is_file():
+    errors.append("缺少文件: client/desktop/package.json")
+else:
+    pkg_ver = json.loads(pkg_json_path.read_text(encoding="utf-8")).get("version")
+    if pkg_ver != target:
+        errors.append(f"client/desktop/package.json version 为 {pkg_ver}，预期 {target}")
 html_path = Path("console-rs/index.html")
 if html_path.is_file():
     html_text = html_path.read_text(encoding="utf-8")
@@ -212,7 +219,21 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     console.log(`index.html JS syntax OK (${scripts.length} script block(s))`);
   '
   cargo test --manifest-path console-rs/Cargo.toml
-  cargo test --manifest-path client/macos-app/gateway-rs/Cargo.toml
+  bash -n client/desktop/scripts/build-desktop.sh
+  (
+    cd client/desktop
+    node --test tests/*.test.cjs
+    node --check electron/main.cjs
+    node --check electron/trayMenu.cjs
+    node --check electron/preload.cjs
+    pnpm exec tsc --noEmit
+  )
+  cargo test --manifest-path client/desktop/rust/Cargo.toml --workspace
+  (
+    cd hub-cf
+    npm run typecheck
+    npm test
+  )
 else
   log "已按 --skip-tests 跳过测试门禁"
 fi
@@ -221,19 +242,20 @@ fi
 rm -rf "$OUT_DIR"
 mkdir -p "$ASSETS_DIR" "$LOGS_DIR"
 
-# 4. 三路并行构建全部 10 份发布资产
-log "并行构建 macOS App、Linux 静态 musl 二进制与服务端升级包..."
+# 4. 三路并行构建全部 12 份发布资产
+log "并行构建 Kuroshio-Desktop（macOS arm64 + Windows x64）、Linux 静态 musl 二进制与服务端升级包..."
 
 (
   set -euo pipefail
-  bash client/macos-app/build-app.sh --no-install --package
-  codesign --verify --deep --strict "dist/macos-app/Kuroshio Gateway.app"
-  cp "dist/macos-app/Kuroshio-Gateway-macOS-${ARCH}.dmg" "${ASSETS_DIR}/"
-  cp "dist/macos-app/Kuroshio-Gateway-macOS-${ARCH}.dmg.sha256" "${ASSETS_DIR}/"
-  cp "dist/macos-app/Kuroshio-Gateway-macOS-${ARCH}.zip" "${ASSETS_DIR}/"
-  cp "dist/macos-app/Kuroshio-Gateway-macOS-${ARCH}.zip.sha256" "${ASSETS_DIR}/"
-) >"${LOGS_DIR}/macos.log" 2>&1 &
-PID_MACOS=$!
+  bash client/desktop/scripts/build-desktop.sh --all
+  cp "dist/desktop/Kuroshio-Desktop-macOS-${ARCH}.dmg" "${ASSETS_DIR}/"
+  cp "dist/desktop/Kuroshio-Desktop-macOS-${ARCH}.dmg.sha256" "${ASSETS_DIR}/"
+  cp "dist/desktop/Kuroshio-Desktop-macOS-${ARCH}.zip" "${ASSETS_DIR}/"
+  cp "dist/desktop/Kuroshio-Desktop-macOS-${ARCH}.zip.sha256" "${ASSETS_DIR}/"
+  cp "dist/desktop/Kuroshio-Desktop-Windows-x64-setup.exe" "${ASSETS_DIR}/"
+  cp "dist/desktop/Kuroshio-Desktop-Windows-x64-setup.exe.sha256" "${ASSETS_DIR}/"
+) >"${LOGS_DIR}/desktop.log" 2>&1 &
+PID_DESKTOP=$!
 
 (
   set -euo pipefail
@@ -369,7 +391,7 @@ wait_job() {
   fi
 }
 
-wait_job "macOS App (${ARCH})" "$PID_MACOS" "${LOGS_DIR}/macos.log"
+wait_job "Kuroshio-Desktop (macOS ${ARCH} + Windows x64)" "$PID_DESKTOP" "${LOGS_DIR}/desktop.log"
 wait_job "Linux static musl (x86_64/aarch64)" "$PID_MUSL" "${LOGS_DIR}/musl.log"
 wait_job "Server bundle (tar.gz)" "$PID_BUNDLE" "${LOGS_DIR}/bundle.log"
 
@@ -379,10 +401,12 @@ fi
 
 # 5. 本地资产数量、校验和与服务端包内容自检
 EXPECTED_FILES=(
-  "Kuroshio-Gateway-macOS-${ARCH}.dmg"
-  "Kuroshio-Gateway-macOS-${ARCH}.dmg.sha256"
-  "Kuroshio-Gateway-macOS-${ARCH}.zip"
-  "Kuroshio-Gateway-macOS-${ARCH}.zip.sha256"
+  "Kuroshio-Desktop-macOS-${ARCH}.dmg"
+  "Kuroshio-Desktop-macOS-${ARCH}.dmg.sha256"
+  "Kuroshio-Desktop-macOS-${ARCH}.zip"
+  "Kuroshio-Desktop-macOS-${ARCH}.zip.sha256"
+  "Kuroshio-Desktop-Windows-x64-setup.exe"
+  "Kuroshio-Desktop-Windows-x64-setup.exe.sha256"
   "kuroshio-console-linux-x86_64"
   "kuroshio-console-linux-x86_64.sha256"
   "kuroshio-console-linux-aarch64"
@@ -392,9 +416,9 @@ EXPECTED_FILES=(
 )
 
 ACTUAL_COUNT="$(find "$ASSETS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-if [ "$ACTUAL_COUNT" != "10" ]; then
+if [ "$ACTUAL_COUNT" != "12" ]; then
   ls -la "$ASSETS_DIR" >&2
-  die "资产数量异常: 预期 10 份，实际 ${ACTUAL_COUNT} 份"
+  die "资产数量异常: 预期 12 份，实际 ${ACTUAL_COUNT} 份"
 fi
 
 for f in "${EXPECTED_FILES[@]}"; do
@@ -462,6 +486,25 @@ if gh release view "$TAG" >/dev/null 2>&1; then
   log "Release ${TAG} 已存在，覆盖上传资产并同步正文..."
   gh release upload "$TAG" "${ASSETS_DIR}"/* --clobber
   gh release edit "$TAG" --title "Kuroshio ${TAG}" --notes-file "$NOTES_FILE"
+
+  # 上传成功后自动清理不在 EXPECTED_FILES 中的过期资产（例如已淘汰的旧版客户端包）
+  EXISTING_JSON="$(gh release view "$TAG" --json assets)"
+  STALE_ASSETS="$(python3 -c '
+import json, sys
+expected = set(sys.argv[2:])
+data = json.loads(sys.argv[1])
+for asset in data.get("assets") or []:
+    name = asset.get("name") or ""
+    if name and name not in expected:
+        print(name)
+' "$EXISTING_JSON" "${EXPECTED_FILES[@]}")"
+  if [ -n "$STALE_ASSETS" ]; then
+    while IFS= read -r old_name; do
+      [ -z "$old_name" ] && continue
+      log "清理过期资产: ${old_name}"
+      gh release delete-asset "$TAG" "$old_name" --yes
+    done <<< "$STALE_ASSETS"
+  fi
 else
   log "创建并发布 GitHub Release ${TAG}..."
   CREATE_ARGS=("$TAG" "${ASSETS_DIR}"/* --title "Kuroshio ${TAG}" --notes-file "$NOTES_FILE")
@@ -477,13 +520,17 @@ RELEASE_JSON="$(gh release view "$TAG" --json name,tagName,isDraft,isPrerelease,
 python3 -c '
 import json, sys
 data = json.loads(sys.argv[1])
+expected = set(sys.argv[2:])
 assets = data.get("assets") or []
+actual = {a.get("name") or "" for a in assets}
 name = data.get("name")
 url = data.get("url")
 print(f"[release-local] Release: {name} ({url}), 资产数={len(assets)}")
-if len(assets) != 10:
-    raise SystemExit(f"线上资产数量异常: 预期 10，实际 {len(assets)}")
-' "$RELEASE_JSON"
+if len(assets) != 12 or actual != expected:
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    raise SystemExit(f"线上资产集合异常: 预期 {len(expected)} 份，实际 {len(assets)} 份; 缺少={missing}, 多余={extra}")
+' "$RELEASE_JSON" "${EXPECTED_FILES[@]}"
 
 gh release list --limit 3
 

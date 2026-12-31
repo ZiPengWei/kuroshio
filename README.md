@@ -212,10 +212,10 @@ python3 client/install_client.py status
 # 如需卸载：python3 client/install_client.py uninstall
 ```
 
-也可以直接打包 macOS 原生菜单栏应用（或从 [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases) 直接下载 `Kuroshio-Gateway-macOS-arm64.dmg` 拖拽安装 / `Kuroshio-Gateway-macOS-arm64.zip`）：
+也可以直接打包跨平台 Electron 一体桌面客户端（或从 [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases) 直接下载 `Kuroshio-Desktop-macOS-arm64.dmg` / `Kuroshio-Desktop-macOS-arm64.zip` 或 Windows `Kuroshio-Desktop-Windows-x64-setup.exe`；旧版 `client/macos-app/` 仅保留作源码参考，不再随 Release 发版）：
 
 ```bash
-./client/macos-app/build-app.sh --no-install --package   # 产出 .app / .dmg / .zip 及 .sha256 至 dist/macos-app/
+bash client/desktop/scripts/build-desktop.sh --all   # 产出 macOS .dmg/.zip、Windows .exe 及 .sha256 至 dist/desktop/
 ```
 
 套件核心能力：

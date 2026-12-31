@@ -212,10 +212,10 @@ python3 client/install_client.py status
 # To uninstall: python3 client/install_client.py uninstall
 ```
 
-You can also build and package the macOS app bundle directly (or download the drag-and-drop `Kuroshio-Gateway-macOS-arm64.dmg` / `Kuroshio-Gateway-macOS-arm64.zip` from [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases)):
+You can also build and package the cross-platform Electron desktop client directly (or download `Kuroshio-Desktop-macOS-arm64.dmg`, `Kuroshio-Desktop-macOS-arm64.zip`, or `Kuroshio-Desktop-Windows-x64-setup.exe` from [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases); legacy `client/macos-app/` is kept for reference only and is no longer published in releases):
 
 ```bash
-./client/macos-app/build-app.sh --no-install --package   # Outputs .app, .dmg, .zip & .sha256 to dist/macos-app/
+bash client/desktop/scripts/build-desktop.sh --all   # Outputs macOS .dmg/.zip, Windows .exe & .sha256 to dist/desktop/
 ```
 
 Key components:

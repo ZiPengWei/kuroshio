@@ -656,7 +656,12 @@ class TestGeoAutoDetectAndReleaseNotes(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("简体中文", res.stdout, f"{tag} missing Chinese section")
             self.assertIn("English", res.stdout, f"{tag} missing English section")
-            if tag in ("v1.4.0", "v1.3.13", "v1.3.12", "v1.3.11", "v1.3.10", "v1.3.9", "v1.3.8", "v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
+            if tag == "v1.4.0":
+                self.assertIn("Kuroshio-Desktop-macOS-arm64.dmg", res.stdout, f"{tag} missing Desktop DMG link")
+                self.assertIn("Kuroshio-Desktop-macOS-arm64.zip", res.stdout, f"{tag} missing Desktop ZIP link")
+                self.assertIn("Kuroshio-Desktop-Windows-x64-setup.exe", res.stdout, f"{tag} missing Windows setup link")
+                self.assertNotIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} should not list legacy Gateway DMG")
+            elif tag in ("v1.3.13", "v1.3.12", "v1.3.11", "v1.3.10", "v1.3.9", "v1.3.8", "v1.3.7", "v1.3.6", "v1.3.5", "v1.3.4", "v1.3.3", "v1.3.2", "v1.3.1", "v1.3.0", "v1.2.0", "v1.1.0"):
                 self.assertIn("Kuroshio-Gateway-macOS-arm64.dmg", res.stdout, f"{tag} missing DMG link")
 
     def test_relay_watchdog_list_targets_and_nginx_relay_units(self) -> None:
@@ -2308,13 +2313,19 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
 
     def test_release_local_script_syntax_and_help(self) -> None:
         script_path = REPO_ROOT / "scripts" / "release_local.sh"
+        desktop_build_path = REPO_ROOT / "client" / "desktop" / "scripts" / "build-desktop.sh"
         self.assertTrue(script_path.is_file())
         self.assertTrue(os.access(script_path, os.X_OK))
         res_syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
         self.assertEqual(res_syntax.returncode, 0, res_syntax.stderr)
+        res_desktop_syntax = subprocess.run(["bash", "-n", str(desktop_build_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(res_desktop_syntax.returncode, 0, res_desktop_syntax.stderr)
         res_help = subprocess.run(["bash", str(script_path), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(res_help.returncode, 0, res_help.stderr)
         self.assertIn("--build-only", res_help.stdout)
+        self.assertIn("Kuroshio-Desktop-macOS", res_help.stdout)
+        self.assertIn("Kuroshio-Desktop-Windows-x64-setup.exe", res_help.stdout)
+        self.assertNotIn("Kuroshio-Gateway", script_path.read_text(encoding="utf-8"))
 
     def test_upstream_ports_schema_and_renderer_mixed_port(self) -> None:
         raw_default = load_config_file(REPO_ROOT / "examples/single-node.toml")

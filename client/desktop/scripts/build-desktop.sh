@@ -24,6 +24,11 @@ sha_file() {
 }
 
 build_macos() {
+  if [ ! -f "${BIN_DIR}/mihomo-aarch64-apple-darwin" ]; then
+    echo "错误: 缺少 macOS arm64 侧车 mihomo-aarch64-apple-darwin，请先运行 bash scripts/fetch-sidecars.sh --target macos-arm64" >&2
+    exit 1
+  fi
+
   log "开始构建 macOS arm64 Rust 引擎（kuroshio-daemon + kuroshio-service）..."
   (cd "$RUST_DIR" && cargo build --release -p kuroshio-daemon -p kuroshio-service --target aarch64-apple-darwin)
   cp -f "${RUST_DIR}/target/aarch64-apple-darwin/release/kuroshio-daemon" \
@@ -46,6 +51,10 @@ build_macos() {
     exit 1
   fi
 
+  local app_ver
+  app_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${app_path}/Contents/Info.plist" 2>/dev/null || echo 'unknown')"
+  log "Kuroshio.app CFBundleShortVersionString=${app_ver}"
+
   chmod 755 "${app_path}/Contents/Resources/bin/"* 2>/dev/null || true
 
   log "执行 ad-hoc 签名与严格校验..."
@@ -56,13 +65,13 @@ build_macos() {
   local zip_out="${OUT_DIR}/Kuroshio-Desktop-macOS-arm64.zip"
   local stage_dir
   stage_dir="$(mktemp -d /tmp/kuroshio-dmg-XXXXXX)"
-  trap 'rm -rf "$stage_dir"' RETURN
-  cp -R "$app_path" "${stage_dir}/Kuroshio.app"
+  /usr/bin/ditto "$app_path" "${stage_dir}/Kuroshio.app"
   ln -s /Applications "${stage_dir}/Applications"
 
   rm -f "$dmg_out" "$zip_out"
   /usr/bin/hdiutil create -volname "Kuroshio" -srcfolder "$stage_dir" -ov -format UDZO "$dmg_out" >/dev/null
   /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app_path" "$zip_out"
+  rm -rf "$stage_dir"
 
   sha_file "$dmg_out"
   sha_file "$zip_out"
@@ -97,10 +106,11 @@ build_windows() {
   }
 
   log "开始构建 Electron Windows x64 NSIS 安装包..."
+  rm -f "${DESKTOP_DIR}/release/"*Setup*.exe "${DESKTOP_DIR}/release/"*Setup*.exe.blockmap "${DESKTOP_DIR}/release/"*setup*.exe
   (cd "$DESKTOP_DIR" && pnpm run build && pnpm exec electron-builder --win nsis --x64)
 
   local setup_exe
-  setup_exe="$(find "${DESKTOP_DIR}/release" -maxdepth 1 -type f -name '*Setup*.exe' -o -name '*setup*.exe' | head -n 1)"
+  setup_exe="$(find "${DESKTOP_DIR}/release" -maxdepth 1 -type f \( -name '*Setup*.exe' -o -name '*setup*.exe' \) | head -n 1)"
   if [ -z "$setup_exe" ]; then
     echo "错误: 未找到 NSIS 安装包于 ${DESKTOP_DIR}/release" >&2
     exit 1
