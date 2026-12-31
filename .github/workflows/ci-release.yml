@@ -55,7 +55,7 @@ jobs:
 
       - name: Python syntax & unit tests
         run: |
-          python3 -m py_compile deploy.py kuroshio_lib/*.py server/landing/*.py server/relay/*.py client/*.py scripts/*.py tests/*.py
+          python3 -m py_compile deploy.py kuroshio_lib/*.py server/landing/*.py server/relay/*.py scripts/*.py tests/*.py
           python3 -m unittest discover -s tests -v
 
       - name: Validate & render example topologies

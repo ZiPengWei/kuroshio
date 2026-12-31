@@ -42,7 +42,8 @@
   - **6-Provider Notifier with Built-In SSRF Guard**: Supports WeCom, Telegram Bot, Bark, DingTalk, Feishu/Lark, and custom public HTTPS Webhooks with masked secrets and live test dispatch.
 - **Built for AI Coding Agents & Long-Context Streams**:
   - Server-side local Unbound `serve-expired` 0ms optimistic DoT cache, BBR + FQ + thin-stream TCP tuning, AI API TLS 1.3 pre-warming, and pre-positioned **bulk binary, AI model-weight CDN, object-storage & downloader-process offload** (`cdn.hf.co`, `xethub.hf.co`, `r2.cloudflarestorage.com`, `s3.amazonaws.com`, `storage.googleapis.com`, `download.pytorch.org`, `aria2c`, `yt-dlp`, etc.) with `UDP:443 REJECT` rules before AI domain matching. `📺 视频与大流量分流` defaults to **`🧭 落地直连极速容灾` (Hy2 → Reality → CF Preferred)** instead of Cloudflare WS.
-  - Optional zero-dependency client suite and **native macOS menu bar app (`Kuroshio Gateway.app`)**: embeds the single-process pure-Rust `kuroshio-gatewayd` (`:7898` smart hedged proxy, `:7899` warm TLS AI acceleration gateway, `net_guard` switch healer, and `ai_learner` out-of-band prober) with automatic **`Gemini.app` zero-TUN** self-healing.
+  - **Cloudflare Hub Unified Control Plane (`hub-cf/`)**: Manages multi-region VPS clusters via Workers + D1 + Durable Objects with aggregated traffic ledgers and strict region-isolated merged subscriptions.
+  - **Cross-Platform Liquid Glass Desktop Client `Kuroshio-Desktop` (`client/desktop/`)**: Electron + React + built-in Mihomo + Rust `kuroshio-daemon` / `kuroshio-service`, integrating the `:7898` smart hedged proxy, `:7899` warm TLS AI acceleration pool, 4-state takeover modes, 3-state subscription isolation, and multi-cluster grouped ledgers (macOS arm64 & Windows x64).
 - **Zero-Dependency Python 3.9+ CLI**: `deploy.py` uses strictly the Python standard library — shipping a pure-Python RFC 7748 X25519 Reality keypair generator and a stdlib TOML fallback parser.
 
 ---
@@ -98,11 +99,14 @@ kuroshio/
 │   ├── landing/                 # Landing daemons (watchdog/cf-sub/anti-cn/notify/geo/warmer)
 │   └── relay/                   # Relay loopback probe & NIC counter agent (:9449)
 ├── console-rs/                  # Config-driven pure-Rust Ops Console + single-file index.html
-├── client/                      # Client AI acceleration suite (smart_proxy/ai_accel/net_guard/ai_learner/img_slim)
-│   └── macos-app/               # Native macOS menu bar app (pure-Rust kuroshio-gatewayd + SwiftUI)
+├── hub-cf/                      # Cloudflare Workers + D1 + DO unified control plane & subscription merger
+├── client/
+│   └── desktop/                 # Cross-platform Electron desktop client (React + built-in Mihomo + Rust daemon/service)
 ├── scripts/
 │   ├── build_musl.sh            # Portable static musl builder (macOS & Linux, x86_64 & aarch64)
-│   └── check_secrets.py         # Generic secret, PEM key & non-RFC5737 hardcoded IP scanner
+│   ├── check_secrets.py         # Generic secret, PEM key & non-RFC5737 hardcoded IP scanner
+│   ├── extract_release_notes.py # Bilingual Release Notes extractor from CHANGELOG.md
+│   └── release_local.sh         # Local parallel 12-asset builder & GitHub Release uploader
 └── tests/                       # Automated unittest suite
 ```
 
@@ -201,29 +205,23 @@ After deployment, visit `https://<edge_fqdn>/console/` (Cloudflare-accelerated) 
 
 ---
 
-## Optional Client AI Acceleration Suite
+## Cross-Platform All-in-One Desktop Client (`Kuroshio-Desktop`)
 
-Install locally using the rendered `dist/rendered/client/client-config.json` (on macOS, `--mode auto` builds and installs the native **`Kuroshio Gateway.app`** menu bar app when Rust and Xcode CLI are present, or falls back to Python `LaunchAgents`; on Linux, installs 3 `systemd --user` units):
+Download prebuilt installers from [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases):
+- macOS 14+ (Apple Silicon): `Kuroshio-Desktop-macOS-arm64.dmg` (drag-and-drop) or `Kuroshio-Desktop-macOS-arm64.zip`
+- Windows 10/11 (x64): `Kuroshio-Desktop-Windows-x64-setup.exe` (NSIS installer)
 
-```bash
-python3 client/install_client.py install -c dist/rendered/client/client-config.json
-# On macOS, optionally pass: --mode app or --mode launchd
-python3 client/install_client.py status
-# To uninstall: python3 client/install_client.py uninstall
-```
-
-You can also build and package the cross-platform Electron desktop client directly (or download `Kuroshio-Desktop-macOS-arm64.dmg`, `Kuroshio-Desktop-macOS-arm64.zip`, or `Kuroshio-Desktop-Windows-x64-setup.exe` from [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases); legacy `client/macos-app/` is kept for reference only and is no longer published in releases):
+You can also build both platforms locally on macOS (outputs `.dmg`, `.zip`, `.exe` & `.sha256` to `dist/desktop/`):
 
 ```bash
-bash client/desktop/scripts/build-desktop.sh --all   # Outputs macOS .dmg/.zip, Windows .exe & .sha256 to dist/desktop/
+bash client/desktop/scripts/fetch-sidecars.sh --target macos-arm64   # Fetch Mihomo sidecar & Geo assets once
+bash client/desktop/scripts/build-desktop.sh --all                   # Build macOS & Windows installers + checksums
 ```
 
-Key components:
-- **`client/macos-app/` (`Kuroshio Gateway.app`)**: Native SwiftUI menu bar app (rendered with the repository's `assets/logo.png` wave emblem; quitting cleanly stops the engine and restores GUI proxy env; login item uses `KeepAlive=false`) bundling the single-process pure-Rust `kuroshio-gatewayd`. 100% config-driven via `~/.config/kuroshio-client/config.json` with one-click flush, ISP sync, zero-TUN repair, redacted logs, dynamic Ops Console shortcut, and **non-destructive `>= 20 MB` dynamic bulk-host auto-learning** (polls Mihomo every 5s; hosts downloading `>= 20 MB` via a relay without being AI or core interactive sites are saved into `learned-bulk` and hot-reloaded via `127.0.0.1:<port>/__kuroshio_gateway/rules/learned-bulk.yaml` without dropping the in-flight socket, steering parallel chunks and subsequent downloads to `📺 视频与大流量分流`).
-- **`client/smart_proxy.py` (`:7898`)**: Local mixed proxy with graceful direct fallback when Clash is stopped (AI domains stay protected by `NEVER_DIRECT`); buffers full TLS `ClientHello` on HTTPS CONNECT tunnels and races the `:7895` heterogeneous escape port after `1.35s`.
-- **`client/ai_accel.py` (`:7899`)**: Warm TLS `http/1.1` ALPN connection-pool AI gateway supporting `route_aliases` (`/anthropic`, `/openai`) and `/https/<host>/...`, prompt-cache `tools` key normalization, macOS `sips` multimodal image slimming, `>=32KB` request gzip (with automatic fallback on `400/415/422`), and 15s SSE `: kuroshio-keepalive` heartbeats.
-- **`client/net_guard.py`**: Watches OS network changes, purges stale Mihomo connections over Unix socket / REST API, exports macOS GUI session proxy env with automatic **`Gemini.app` zero-TUN** prefs (`EnableProxyResolver=true, DirectConnection=false`), and reports real client-side Cloudflare edge latency telemetry.
-- **`client/ai_learner.py` & `client/ai_img_slim.py`**: Out-of-band third-party AI API domain prober (`python3 client/ai_learner.py api.example.org`) and standalone multimodal screenshot downscaler.
+Key capabilities:
+- **Built-in Mihomo & 4-State Takeover**: Supports orthogonal `off` / `system_proxy` / `mixed_tun` / `global_tun` takeover alongside `Rule` / `Global` / `Direct` routing, with install/uninstall support for the privileged `kuroshio-service` TUN helper.
+- **Local Gateway & AI Acceleration**: Embedded Rust `kuroshio-daemon` provides the `:7898` smart hedged proxy (raw-byte framing + `1.35s` real TLS `ClientHello` parallel racing), `:7899` warm TLS AI connection pool, and periodic subscription auto-refresh.
+- **3-State Subscription Isolation & Multi-Cluster Ledger**: Distinguishes Hub / single-cluster / external subscriptions (hiding Kuroshio-only UI on external profiles), pins the active zone in the grouped VPS traffic ledger, supports `expected=204` accurate delay probing, persists selected zones across restarts, and imports Clash Verge Rev / Clash Party / legacy configs losslessly.
 
 ---
 

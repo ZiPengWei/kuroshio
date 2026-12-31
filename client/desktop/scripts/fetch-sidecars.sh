@@ -28,7 +28,7 @@ if [ "$MODE" = "--from-local-verge" ]; then
       cp -f "${VERGE_APP}/Contents/Resources/resources/${f}" "${RES_DIR}/${f}"
     fi
   done
-  echo "[fetch-sidecars] 已从本地提取 mihomo-${TRIPLE} 与 Geo 资源至 ${TAURI_DIR}"
+  echo "[fetch-sidecars] 已从本地提取 mihomo-${TRIPLE} 与 Geo 资源至 ${RUST_DIR}"
   exit 0
 fi
 

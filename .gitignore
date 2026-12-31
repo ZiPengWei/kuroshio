@@ -15,9 +15,7 @@ nodes*.txt
 
 # Build & runtime artifacts
 console-rs/target/
-client/macos-app/gateway-rs/target/
 kuroshio-console-linux-*
-Kuroshio-Gateway-macOS-*
 **/__pycache__/
 *.pyc
 *.pyo

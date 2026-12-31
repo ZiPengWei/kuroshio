@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Kuroshio 液态毛玻璃（Liquid Glass）共享设计令牌（与 assets/theme/liquid-glass.css 1:1 保持一致） */
+/* Kuroshio 液态毛玻璃（Liquid Glass）设计令牌 */
 :root {
   --bg: #DCE8F9;
   --bg-canvas:

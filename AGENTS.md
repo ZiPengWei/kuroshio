@@ -1,14 +1,13 @@
 # Kuroshio 项目工程与安全约束
 
-本项目为跨平台代理集群声明式编排与客户端网关套件（Python `deploy.py`/`kuroshio_lib` + 服务端 Rust `console-rs` + Cloudflare 总控台 `hub-cf` + 桌面客户端 Electron/React/Rust `client/desktop` + macOS 原生 `gateway-rs` / SwiftUI `swift-app`）。改动代码与交付时须遵守以下约定：
+本项目为跨平台代理集群声明式编排与客户端网关套件（Python `deploy.py`/`kuroshio_lib` + 服务端 Rust `console-rs` + Cloudflare 总控台 `hub-cf` + 桌面客户端 Electron/React/Rust `client/desktop`）。改动代码与交付时须遵守以下约定：
 
 ## 1. 交付边界与测试门禁
 - 本仓为个人 GitHub 仓库（非 CNB 托管），**严禁擅自执行 `git push` 或创建 Git tag**；严禁改动无关部署集群或用户本机 Clash Verge 当前选中订阅。
 - 每次改动后按影响范围跑通对应验证并确认零失败：
   - `console-rs`：`cd console-rs && cargo test`；若改动 `console-rs/index.html`，须用 `node -e` 校验所有内联 `<script>` 语法。
-  - `gateway-rs`：`cd client/macos-app/gateway-rs && cargo test`。
   - `hub-cf`：`cd hub-cf && npm run typecheck && npm test`（覆盖单内联 `<script>` 语法、区域隔离与账本校准 RPC 契约）。
-  - `client/desktop`：`cd client/desktop && node --test tests/trayMenu.test.cjs && node --check electron/main.cjs && node --check electron/trayMenu.cjs && node --check electron/preload.cjs && pnpm exec tsc --noEmit && pnpm run build && (cd rust && cargo test --workspace)`。
+  - `client/desktop`：`cd client/desktop && node --test tests/*.test.cjs && node --check electron/main.cjs && node --check electron/trayMenu.cjs && node --check electron/preload.cjs && pnpm exec tsc --noEmit && pnpm run build && (cd rust && cargo test --workspace)`。
   - Python 编排与服务端脚本：`python3 -m unittest discover -s tests -p 'test_*.py'`。
   - 敏感信息扫描（必跑）：`python3 scripts/check_secrets.py` 必须 `0 findings`；单测占位数据一律使用 `synthetic-*`、`/tmp/...`、`example.invalid` 等明确非敏感值。
 - **本地全量构建并上传 GitHub Release（默认发版路径，禁用慢速云端打包，仅发布 `Kuroshio-Desktop` 双端与服务端）**：仅在用户明确要求发版/发布时执行。因 GitHub Actions macOS/musl 发版流水线排队与构包过慢，`.github/workflows/ci-release.yml` 已关闭 `v*` 标签及日常 `push`/`pull_request` 的自动云端打包（仅保留手动 `workflow_dispatch` 应急入口），后续发版**不再构建或上传旧版 `Kuroshio-Gateway`**，一律在本机完成全部 **12 份资产**构建与校验，再通过 `gh release create` / `upload` 直接上传至 GitHub Release（推荐直接运行 `bash scripts/release_local.sh v<ver>`，支持 `--build-only` 干跑）：
@@ -30,19 +29,14 @@
 - **部署归档规范**：`deploy.py` 流式 tar 打包须显式写入真实 `ti.mtime` 并使用 `tar --no-same-owner`；`/etc/sing-box/config.json` 保持 `root:sing-box 0640`。
 - **部署断线防呆与原子权限门禁**：`_push_tar_bundle` 须在解压同一条远端命令内原子恢复 `/etc/sing-box/config.json` 为 `root:sing-box 0640`（防后续步骤断线残留 `0600`）；`_push_binary_atomic` 上传前先校验远端 SHA-256，一致则跳过避免重复跨海传大文件；重启 `sing-box` / `kuroshio-singbox` 前强制 `su -s /bin/sh sing-box -c 'test -r /etc/sing-box/config.json'`，重启后强制 `sleep 1 && systemctl is-active --quiet`（绝不将 `activating` 视作成功）；`_ssh_base_args` 支持 `KUROSHIO_SSH_BIND_ADDR` 绑定物理出口 IP 绕过应急 TUN。
 
-## 4. macOS App 多集群隔离与重装规范
-- **多集群自动跟随与防竞态**：`~/.config/kuroshio-client/config.json` 支持 `clusters[]` 跟随 Clash Verge 活跃配置；命中外部订阅时必须零优选同步、零 AI 上报、零 VPS 账本请求；异步任务（`isp-state.json`、`ai_learner`、`vps_traffic`）回写缓存或状态前须二次校验 `cluster_id` / `profile_uid`（或代际编号）防止切集群串数据。
-- **Rust / Swift 契约兼容**：`gateway-rs` `/overview` 与 `swift-app/Sources/Models.swift` 新增字段均使用 `decodeIfPresent` 保持向后兼容，保留既有 `GatewayFormatters.bytes(_ count: Int)` 重载；修改后建议用 `xcrun swiftc` 针对真实 `/overview` JSON 做一次 `JSONDecoder` 实测。
-- **防自断代理重装**：编译期间保持旧版 `/Applications/Kuroshio Gateway.app` 运行（先执行 `bash client/macos-app/build-app.sh --no-install`），再于单条短 shell 命令中原子完成退出旧 App → `ditto` 覆盖安装 → `codesign --verify --deep --strict` → `open -g -a` 拉起并等待 `:7898` 恢复。
+## 4. 跨架构服务端构建与 TUN 防回环规范
 - **服务端跨架构构建**：修改 `console-rs` 后使用 `bash scripts/build_musl.sh x86_64-unknown-linux-musl` 编译静态 musl 二进制，再经 `deploy.py apply --only landing` 部署并执行 `deploy.py backup` 刷新 `0600` 加密灾备。
-- **TUN 防回环与物理网卡直连探测**：Cloudflare 代理域 `edge.<base_domain>` 须保留在 `dns.fake-ip-filter`（确保直连解析真实 IP），但**严禁写入 `sniffer.skip-domain`**（仅直连节点服务器域如 `landing`/`ipv6`/`hk*` 写入 `skip-domain`），否则 TUN 下普通进程因跳过 SNI 嗅探会绕落地机回环并导致 ISP 识别退化为 `default`。`gateway-rs` 调用外部 `/usr/bin/curl` 执行的直连订阅与遥测请求（`curl_direct_http`）**必须**绑定物理出口网卡（`-K -` 写入 `interface = "<iface>"`，过滤 `utun*`/`lo*`/`bridge*` 与非法字符，绑定异常时自动回退）；首次 `isp_hint == "default"` 时须先拉订阅识真 ISP 再上报 CF 遥测，避免污染 `default` 桶。
+- **TUN 防回环**：Cloudflare 代理域 `edge.<base_domain>` 须保留在 `dns.fake-ip-filter`（确保直连解析真实 IP），但**严禁写入 `sniffer.skip-domain`**（仅直连节点服务器域如 `landing`/`ipv6`/`hk*` 写入 `skip-domain`），否则 TUN 下普通进程因跳过 SNI 嗅探会绕落地机回环并导致 ISP 识别退化为 `default`。
 
 ## 5. AI 路由防误劫持、预热与可观测性
-- **基础设施域 vs 同主域独立 AI 子域**：`console-rs`（`validate_target_domain`）与 `gateway-rs`（`ai_learner`）禁止按整棵 `base_domain` 后缀一刀切拦截——仅拒绝裸 `base_domain` 及明确基础设施主机（`edge`/`landing`/`ipv6`/`relay` 及其子域），放行同主域下独立托管的 AI 子域名。
-- **本地 AI 种子与元数据闭环**：`ai_learner` 扫描本地 AI 客户端配置时须同时支持直连 URL 与本地加速网关格式（`http://127.0.0.1:<port>/https/<host>`）；上报 `POST /console/api/ai-routes/report` 时必须完整携带 `process`、`evidence`、`winner_reason` 与 `bench` 字段对齐 `AiRouteReportReq`。
-- **`learned-bulk` 防误劫持自愈**：`load_learned_bulk` 启动加载与 `render_learned_bulk_yaml` 渲染时**必须**传入真实 `base_domains` 并过滤 `known_domains_snapshot()`、主流 AI 域及 `challenges.cloudflare.com`（严禁传 `&[]`），有剔除时立即回写 `learned-bulk.json`，防止大流量学习把 AI 接口或 CF 验证码拖进 `CF优选 WS` 形成双重 CF。
-- **GFE 粘性锁、Unbound TTL 与精准日志去噪**：`anti-cn-guard.py` `_refresh_sticky_hosts` 须合并默认粘性域（含 `aicode.googleapis.com` 共 7 域）与既有 `predef` 键确保新增默认域自动回填；`Unbound` `cache-min-ttl` 设为略大于 `ai-egress-warmer` 周期（`180s > 150s`）；`sing-box.service.d/oom.conf` 仅精准过滤预期噪音，**严禁宽泛过滤 `i/o timeout` 或 `connection reset by peer`** 以免掩盖上游 AI 出站故障，并注意清理旧 `override.conf`；`smart_proxy` 失败计数须配套脱敏限频摘要日志（仅记录 `stage` 与纯 `host`）。
-- **AI 容灾组纯净化、预热活跃排序与防误学**：所有 AI 容灾组（含 `🛡️ AI 中转直出容灾`）**100% 禁用 CF WS**；`🧭 落地直连极速容灾` 维持纯叶子 `type: fallback`（`CF优选 → Reality → Hysteria2`）。`ai-egress-warmer.py` 必须保留全部 `CORE_AI_HOSTS`、跳过 `route == "direct"` 域、按 `updated_at` 倒序保留活跃 AI 域（上限 `>= 64`，严禁字母表硬截断 `[:32]`）并对非核心死域连续失败做冷却退避。`ai_learner` 自动跳过 `extra_no_proxy` 匹配域及国内常见娱乐/音乐域名（切勿误屏蔽可能托管 AI API 的 `aliyuncs.com`/`volces.com`）。
+- **基础设施域 vs 同主域独立 AI 子域**：`console-rs`（`validate_target_domain`）禁止按整棵 `base_domain` 后缀一刀切拦截——仅拒绝裸 `base_domain` 及明确基础设施主机（`edge`/`landing`/`ipv6`/`relay` 及其子域），放行同主域下独立托管的 AI 子域名。
+- **GFE 粘性锁、Unbound TTL 与精准日志去噪**：`anti-cn-guard.py` `_refresh_sticky_hosts` 须合并默认粘性域（含 `aicode.googleapis.com` 共 7 域）与既有 `predef` 键确保新增默认域自动回填；`Unbound` `cache-min-ttl` 设为略大于 `ai-egress-warmer` 周期（`180s > 150s`）；`sing-box.service.d/oom.conf` 仅精准过滤预期噪音，**严禁宽泛过滤 `i/o timeout` 或 `connection reset by peer`** 以免掩盖上游 AI 出站故障，并注意清理旧 `override.conf`。
+- **AI 容灾组纯净化与预热活跃排序**：所有 AI 容灾组（含 `🛡️ AI 中转直出容灾`）**100% 禁用 CF WS**；`🧭 落地直连极速容灾` 维持纯叶子 `type: fallback`（`CF优选 → Reality → Hysteria2`）。`ai-egress-warmer.py` 必须保留全部 `CORE_AI_HOSTS`、跳过 `route == "direct"` 域、按 `updated_at` 倒序保留活跃 AI 域（上限 `>= 64`，严禁字母表硬截断 `[:32]`）并对非核心死域连续失败做冷却退避。
 - **落地/中转内核与守护契约**：`table inet` 下 `nftables` `chain mss_clamp` 须显式写 `meta nfproto ipv4` / `meta nfproto ipv6`（禁止 `ip protocol tcp` / `ip6 nexthdr tcp` 防协议族被剥离导致 IPv4 `:443` 误压为 `1340`）；落地机 `fail2ban` 通过 `etc/fail2ban/jail.d/99-kuroshio-sshd.conf` 显式匹配 `_SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session`；中转 `kuroshio-singbox.service` 配 `LogFilterPatterns` 并由 `deploy.py` 按远端 `systemd >= 253` 自动兼容；清理 `/etc/sysctl.d/` 下字母序靠后的旧 `99-proxy-turbo.conf` / `99-sec-hardening.conf` 防反盖 `99-kuroshio-*.conf`。
 - **跨海纯 IPv4 桥接与防 MSS 塌缩契约**：`ipv4_nat_bridge` 的 `landing-reality-out` 禁用 `h2mux`、改用独立 `flow: "xtls-rprx-vision"`（防高重传乱序下 H2-over-H2 队头阻塞与僵尸连接）；已由 `nftables` 对称钳制 MSS（`1360/1340`）的落地与中转统一设 `net.ipv4.tcp_mtu_probing = 0`（防误压至 `mss: 337`）与 `net.ipv4.tcp_reordering = 40`，中转通过 `etc/sysctl.d/99-zz-kuroshio-relay.conf` 覆盖旧 `99-proxy-turbo.conf`；纯 IPv4 中转下发 `systemd-networkd-wait-online.service.d/99-kuroshio-ipv4.conf`（`--any --operational-state=routable`）而不碰 `/etc/netplan`；精准过滤预期 `stream error: stream ID [0-9]+; NO_ERROR`（仍严禁过滤 `i/o timeout`、`connection reset by peer` 或 `tls:`）。
 

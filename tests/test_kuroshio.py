@@ -883,74 +883,6 @@ class TestMultiClusterClientConfig(unittest.TestCase):
         cli = render_client_config_json(cfg)
         self.assertEqual(cli.get("cluster_label"), cfg["landing"]["label"])
 
-    def test_add_cluster_merges_idempotently_and_preserves_user_prefs(self) -> None:
-        import argparse
-        import stat
-
-        mod_path = REPO_ROOT / "client/install_client.py"
-        spec = importlib.util.spec_from_file_location("kuroshio_install_client", mod_path)
-        mod = importlib.util.module_from_spec(spec)
-        assert spec is not None and spec.loader is not None
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
-
-        with tempfile.TemporaryDirectory() as td:
-            target = Path(td) / "config.json"
-            src_us = Path(td) / "us-client.json"
-            legacy_jp = {
-                "brand_name": "Kuroshio",
-                "base_domain": "example.com",
-                "edge_host": "edge.example.com",
-                "landing_host": "jp.example.com",
-                "console_base_url": "https://edge.example.com/ops",
-                "console_urls": ["https://edge.example.com/ops"],
-                "sub_url_cf": "https://edge.example.com/sub/jp-demo/clash.yaml",
-                "sub_url_direct": "https://jp.example.com/sub/jp-demo/clash.yaml",
-                "api_bearer_token": "tok-jp-demo",
-                "smart_proxy_port": 7898,
-                "ai_accel_port": 7899,
-                "hedged_escape_port": 7895,
-                "tun_enable": True,
-                "upstream_ports": [7897, 7890],
-                "extra_no_proxy": [".corp.example.net"],
-                "route_aliases": {"anthropic": "api.anthropic.com:443"},
-                "cf_probe_seeds": ["198.51.100.1"],
-            }
-            target.write_text(json.dumps(legacy_jp, indent=2), encoding="utf-8")
-
-            us_cfg = {
-                "brand_name": "Kuroshio",
-                "base_domain": ".Example.ORG.",
-                "edge_host": "edge.example.org",
-                "landing_host": "us.example.org",
-                "console_base_url": "https://edge.example.org/ops",
-                "console_urls": ["https://edge.example.org/ops"],
-                "sub_url_cf": "https://edge.example.org/sub/us-demo/clash.yaml",
-                "sub_url_direct": "https://us.example.org/sub/us-demo/clash.yaml",
-                "api_bearer_token": "tok-us-demo",
-                "tun_enable": False,
-                "extra_no_proxy": [],
-                "cf_probe_seeds": ["203.0.113.1"],
-            }
-            src_us.write_text(json.dumps(us_cfg, indent=2), encoding="utf-8")
-
-            # First label the legacy JP cluster, then add US twice to verify idempotency.
-            mod.cmd_add_cluster(argparse.Namespace(config=str(target), label="JP Test", target=str(target)))
-            mod.cmd_add_cluster(argparse.Namespace(config=str(src_us), label="US Test", target=str(target)))
-            mod.cmd_add_cluster(argparse.Namespace(config=str(src_us), label="", target=str(target)))
-
-            mode = stat.S_IMODE(target.stat().st_mode)
-            self.assertEqual(mode, 0o600)
-            merged = json.loads(target.read_text(encoding="utf-8"))
-            self.assertTrue(merged["tun_enable"])
-            self.assertEqual(merged["extra_no_proxy"], [".corp.example.net"])
-            self.assertEqual(merged["smart_proxy_port"], 7898)
-            self.assertEqual(merged["route_aliases"], {"anthropic": "api.anthropic.com:443"})
-            self.assertEqual(len(merged["clusters"]), 2)
-            self.assertEqual(merged["clusters"][0]["base_domain"], "example.com")
-            self.assertEqual(merged["clusters"][0]["label"], "JP Test")
-            self.assertEqual(merged["clusters"][1]["base_domain"], "example.org")
-            self.assertEqual(merged["clusters"][1]["label"], "US Test")
-
 
 class TestStage1Optimizations(unittest.TestCase):
     @staticmethod
@@ -2314,12 +2246,15 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
     def test_release_local_script_syntax_and_help(self) -> None:
         script_path = REPO_ROOT / "scripts" / "release_local.sh"
         desktop_build_path = REPO_ROOT / "client" / "desktop" / "scripts" / "build-desktop.sh"
+        fetch_sidecars_path = REPO_ROOT / "client" / "desktop" / "scripts" / "fetch-sidecars.sh"
         self.assertTrue(script_path.is_file())
         self.assertTrue(os.access(script_path, os.X_OK))
         res_syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
         self.assertEqual(res_syntax.returncode, 0, res_syntax.stderr)
         res_desktop_syntax = subprocess.run(["bash", "-n", str(desktop_build_path)], capture_output=True, text=True, check=False)
         self.assertEqual(res_desktop_syntax.returncode, 0, res_desktop_syntax.stderr)
+        res_fetch_syntax = subprocess.run(["bash", "-n", str(fetch_sidecars_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(res_fetch_syntax.returncode, 0, res_fetch_syntax.stderr)
         res_help = subprocess.run(["bash", str(script_path), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(res_help.returncode, 0, res_help.stderr)
         self.assertIn("--build-only", res_help.stdout)
@@ -2352,156 +2287,6 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
             raw_bad.setdefault("client", {})["upstream_ports"] = bad_val
             with self.assertRaises(ValueError):
                 normalize_and_validate(raw_bad)
-
-    def test_python_clients_auto_detect_non_7897_proxy_port(self) -> None:
-        import asyncio
-        import socket
-        from unittest import mock
-
-        def load_mod(name: str, rel_path: str):
-            spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-
-        sp_mod = load_mod("kuroshio_smart_proxy_test", "client/smart_proxy.py")
-        al_mod = load_mod("kuroshio_ai_learner_test", "client/ai_learner.py")
-
-        sample_yaml = (
-            "# mixed-port: 9999\n"
-            "mixed-port: '17897' # custom\n"
-            "socks-port: 17891\n"
-            "proxies:\n"
-            "  - name: synthetic\n"
-            "    port: 443\n"
-            "verge_mixed_port: 17898\n"
-            "port: 17899\n"
-        )
-        self.assertEqual(sp_mod.parse_yaml_proxy_ports(sample_yaml), [17897, 17898, 17899])
-        self.assertEqual(al_mod._parse_yaml_proxy_ports(sample_yaml), [17897, 17898, 17899])
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(4)
-            custom_port = srv.getsockname()[1]
-
-            with tempfile.TemporaryDirectory() as td:
-                fake_yaml = Path(td) / "clash-verge.yaml"
-                fake_yaml.write_text(f"mixed-port: {custom_port}\nsocks-port: 10808\n", encoding="utf-8")
-
-                cfg = {
-                    "smart_proxy_port": 7898,
-                    "hedged_escape_port": 7895,
-                    "upstream_ports": [7897, 7890],
-                }
-                st = sp_mod.ProxyState(cfg)
-                with (
-                    mock.patch.object(sp_mod, "CLASH_CONFIG_CANDIDATES", (str(fake_yaml),)),
-                    mock.patch.object(sp_mod, "read_scutil_proxy_endpoint", return_value=("127.0.0.1", 7898)),
-                    mock.patch.object(sp_mod, "query_live_mihomo_port", return_value=None),
-                ):
-                    picked = asyncio.run(st.pick_active_upstream())
-                    self.assertEqual(picked, ("127.0.0.1", custom_port))
-                    self.assertEqual(st.remembered_upstream, ("127.0.0.1", custom_port))
-                    self.assertEqual(st.upstream_state, "healthy")
-
-                with (
-                    mock.patch.object(al_mod, "CLASH_CONFIG_CANDIDATES", (str(fake_yaml),)),
-                    mock.patch.object(al_mod, "_query_live_mihomo_port", return_value=None),
-                    mock.patch.object(al_mod, "_read_scutil_loopback_port", return_value=None),
-                ):
-                    self.assertEqual(al_mod.resolve_proxy_port(cfg), custom_port)
-                    self.assertEqual(al_mod.resolve_proxy_port(cfg, explicit_port=18888), 18888)
-
-    def test_python_clients_support_clash_party_sockets_and_configs(self) -> None:
-        import socket
-        from unittest import mock
-
-        def load_mod(name: str, rel_path: str):
-            spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-
-        sp_mod = load_mod("kuroshio_smart_proxy_party_test", "client/smart_proxy.py")
-        al_mod = load_mod("kuroshio_ai_learner_party_test", "client/ai_learner.py")
-        ng_mod = load_mod("kuroshio_net_guard_party_test", "client/net_guard.py")
-
-        for mod in (sp_mod, al_mod, ng_mod):
-            self.assertTrue(mod._is_party_sock_name("mihomo-party-501-12345.sock"))
-            self.assertTrue(mod._is_party_sock_name("clash-party.sock"))
-            self.assertFalse(mod._is_party_sock_name("mihomo-party-helper.sock"))
-            self.assertFalse(mod._is_party_sock_name("clash-party-helper.sock"))
-            self.assertFalse(mod._is_party_sock_name("helper.sock"))
-
-        with tempfile.TemporaryDirectory(prefix="kp-") as td:
-            base = Path(td)
-            dead_sock = base / "mihomo-party-501-dead.sock"
-            helper_sock = base / "mihomo-party-helper.sock"
-            live_sock = base / "mihomo-party-501-live.sock"
-
-            s_dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s_dead.bind(str(dead_sock))
-            s_dead.close()
-            # 人为将 dead_sock mtime 调得比 live_sock 更新，确认仍会跳过死 socket
-            s_live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s_live.bind(str(live_sock))
-            s_live.listen(16)
-            s_helper = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s_helper.bind(str(helper_sock))
-            s_helper.listen(16)
-            now = 2_000_000_000.0
-            os.utime(live_sock, (now, now))
-            os.utime(helper_sock, (now + 10, now + 10))
-            os.utime(dead_sock, (now + 20, now + 20))
-            real_listdir = os.listdir
-            base_str = str(base)
-            try:
-                self.assertEqual(
-                    sp_mod._pick_live_unix_socket([str(dead_sock), str(live_sock)]),
-                    str(live_sock),
-                )
-                with (
-                    mock.patch.object(sp_mod.tempfile, "gettempdir", return_value=base_str),
-                    mock.patch.object(sp_mod.glob, "glob", return_value=[]),
-                    mock.patch.object(al_mod.tempfile, "gettempdir", return_value=base_str),
-                    mock.patch.object(al_mod.glob, "glob", return_value=[]),
-                    mock.patch.object(ng_mod.tempfile, "gettempdir", return_value=base_str),
-                    mock.patch.object(ng_mod.glob, "glob", return_value=[]),
-                    mock.patch.object(
-                        os,
-                        "listdir",
-                        side_effect=lambda d: real_listdir(base_str) if d == base_str else [],
-                    ),
-                ):
-                    self.assertEqual(sp_mod._find_mihomo_socket(), str(live_sock))
-                    self.assertEqual(al_mod._find_mihomo_socket(), str(live_sock))
-                    self.assertEqual(ng_mod.find_mihomo_socket(), str(live_sock))
-            finally:
-                s_live.close()
-                s_helper.close()
-
-            # Clash Party work/config.yaml + mihomo.yaml 非 7897 端口读取
-            party_dir = base / "mihomo-party"
-            (party_dir / "work" / "prof1").mkdir(parents=True)
-            work_cfg = party_dir / "work" / "config.yaml"
-            mihomo_cfg = party_dir / "mihomo.yaml"
-            prof_cfg = party_dir / "work" / "prof1" / "config.yaml"
-            work_cfg.write_text("mixed-port: 18890\nsocks-port: 10808\n", encoding="utf-8")
-            mihomo_cfg.write_text("mixed-port: 18891\n", encoding="utf-8")
-            prof_cfg.write_text("mixed-port: 18892\n", encoding="utf-8")
-
-            with (
-                mock.patch.object(sp_mod, "CLASH_CONFIG_CANDIDATES", (str(work_cfg), str(mihomo_cfg))),
-                mock.patch.object(sp_mod, "CLASH_PARTY_WORK_GLOBS", (str(party_dir / "work" / "*" / "config.yaml"),)),
-                mock.patch.object(al_mod, "CLASH_CONFIG_CANDIDATES", (str(work_cfg), str(mihomo_cfg))),
-                mock.patch.object(al_mod, "CLASH_PARTY_WORK_GLOBS", (str(party_dir / "work" / "*" / "config.yaml"),)),
-            ):
-                self.assertEqual(sp_mod.read_clash_configured_ports(), [18890, 18891, 18892])
-                self.assertEqual(
-                    [p.name for p in al_mod._expand_config_candidates()],
-                    ["config.yaml", "mihomo.yaml", "config.yaml"],
-                )
 
     def test_hub_phase2_client_profile_and_nginx_console_lockdown(self) -> None:
         import copy
@@ -2596,47 +2381,6 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
             self.assertNotIn(removed, ngx_full_lock)
         cli_cfg = render_client_config_json(cfg_full_lock)
         self.assertEqual(cli_cfg["hub_url"], "https://hub.example.invalid")
-
-        # install_client.py 合并 Hub 集群保留 is_hub / web_console_url 且不破坏已有普通集群
-        ic_mod = self._load_mod("kuroshio_install_client_hub", "client/install_client.py")
-        existing = {
-            "brand_name": "Kuroshio",
-            "base_domain": "jp.example.invalid",
-            "edge_host": "edge.jp.example.invalid",
-            "landing_host": "node.jp.example.invalid",
-            "clusters": [
-                {
-                    "id": "jp.example.invalid",
-                    "label": "JP",
-                    "base_domain": "jp.example.invalid",
-                    "edge_host": "edge.jp.example.invalid",
-                    "landing_host": "node.jp.example.invalid",
-                    "console_base_url": "https://edge.jp.example.invalid/console",
-                    "console_urls": ["https://edge.jp.example.invalid/console"],
-                    "sub_url_cf": "https://edge.jp.example.invalid/sub/tok/clash.yaml",
-                    "api_bearer_token": "tok-jp",
-                }
-            ],
-        }
-        incoming_hub = {
-            "brand_name": "Kuroshio Hub",
-            "cluster_label": "Kuroshio Hub · 全集群融合",
-            "is_hub": True,
-            "base_domain": "hub.jp.example.invalid",
-            "edge_host": "hub.jp.example.invalid",
-            "landing_host": "",
-            "web_console_url": "https://hub.jp.example.invalid/",
-            "console_base_url": "https://hub.jp.example.invalid/client",
-            "console_urls": ["https://hub.jp.example.invalid/client"],
-            "sub_url_cf": "https://hub.jp.example.invalid/sub/hubtok/clash.yaml",
-            "api_bearer_token": "tok-hub",
-            "cf_probe_seeds": ["172.64.229.50"],
-        }
-        merged = ic_mod.merge_cluster_config(existing, incoming_hub)
-        self.assertEqual(len(merged["clusters"]), 2)
-        self.assertFalse(merged["clusters"][0].get("is_hub", False))
-        self.assertTrue(merged["clusters"][1]["is_hub"])
-        self.assertEqual(merged["clusters"][1]["web_console_url"], "https://hub.jp.example.invalid/")
 
     def test_deploy_landing_removes_legacy_sysctl_overrides(self) -> None:
         deploy_src = (REPO_ROOT / "deploy.py").read_text(encoding="utf-8")

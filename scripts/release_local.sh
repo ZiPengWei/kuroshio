@@ -208,7 +208,7 @@ PY
 if [ "$SKIP_TESTS" -eq 0 ]; then
   log "执行发布前全量校验与测试门禁..."
   python3 scripts/check_secrets.py
-  python3 -m py_compile deploy.py kuroshio_lib/*.py server/landing/*.py server/relay/*.py client/*.py scripts/*.py tests/*.py
+  python3 -m py_compile deploy.py kuroshio_lib/*.py server/landing/*.py server/relay/*.py scripts/*.py tests/*.py
   python3 -m unittest discover -s tests -p 'test_*.py'
   node -e '
     const fs = require("fs");

@@ -42,7 +42,8 @@
   - **6 渠道告警推送（内建 SSRF 拦截）**：原生支持企业微信、Telegram Bot、Bark、钉钉、飞书/Lark 与自定义公网 HTTPS Webhook，网页端配置密钥自动脱敏与一键测试。
 - **专为 AI / Coding Agent 优化的传输与客户端套件**：
   - 服务端启用本地 Unbound `serve-expired` 0ms 乐观 DoT 缓存、TCP BBR + FQ + 薄流优化、AI API TLS 1.3 会话预热，以及前置大体积二进制、**AI 模型权重 CDN、云对象存储与下载器进程分流**（`cdn.hf.co` / `xethub.hf.co` / `r2.cloudflarestorage.com` / `s3.amazonaws.com` / `storage.googleapis.com` / `download.pytorch.org` / `aria2c` / `yt-dlp` 等）+ `UDP:443 REJECT` 规则；`📺 视频与大流量分流` 默认指向 **`🧭 落地直连极速容灾`（Hy2 → Reality → CF优选）**，避免大下载挤占中转配额或受 CF 抖动影响。
-  - 可选客户端零依赖套件与 **原生 macOS 菜单栏网关 App（`Kuroshio Gateway.app`）**：内置单进程纯 Rust `kuroshio-gatewayd`（`:7898` 智能对冲代理 + `:7899` AI 热连接池加速网关 + `net_guard` 切网自愈 + `ai_learner` 旁路测速学习），并支持 `Gemini.app` 免 TUN 自动修复。
+  - **Cloudflare Hub 统一总控台（`hub-cf/`）**：基于 Workers + D1 + Durable Objects 统一纳管多地域集群、聚合流量账本并生成严格区域隔离的融合订阅。
+  - **跨平台液态毛玻璃一体桌面客户端 `Kuroshio-Desktop`（`client/desktop/`）**：Electron + React + 内置 Mihomo + Rust `kuroshio-daemon` / `kuroshio-service`，集成 `:7898` 智能对冲代理、`:7899` AI 热连接池、四态接管模式、三态订阅隔离与多集群分组账本（支持 macOS arm64 与 Windows x64）。
 - **零外部依赖 CLI**：`deploy.py` 仅使用 Python 3.9+ 标准库，内置纯 Python RFC 7748 X25519 Reality 公私钥派生与 TOML 回退解析器，开箱即可运行。
 
 ---
@@ -98,11 +99,14 @@ kuroshio/
 │   ├── landing/                 # 落地守护矩阵 (watchdog/cf-sub/anti-cn/notify/geo/warmer)
 │   └── relay/                   # 中转回环探针与网卡流量计数器 (:9449)
 ├── console-rs/                  # 配置驱动纯 Rust 管制台 + 纯原生单页前端 index.html
-├── client/                      # 客户端 AI 加速套件 (smart_proxy/ai_accel/net_guard/ai_learner/img_slim)
-│   └── macos-app/               # 原生 macOS 菜单栏 App (纯 Rust kuroshio-gatewayd + SwiftUI)
+├── hub-cf/                      # Cloudflare Workers + D1 + DO 统一总控台与融合订阅网关
+├── client/
+│   └── desktop/                 # 跨平台 Electron 一体桌面客户端 (React + 内置 Mihomo + Rust daemon/service)
 ├── scripts/
 │   ├── build_musl.sh            # 跨平台静态 musl 一键编译脚本 (x86_64 / aarch64)
-│   └── check_secrets.py         # 通用密钥/私钥/非 RFC5737 硬编码 IP 卫生扫描器
+│   ├── check_secrets.py         # 通用密钥/私钥/非 RFC5737 硬编码 IP 卫生扫描器
+│   ├── extract_release_notes.py # 从 CHANGELOG.md 提取双语 Release Notes
+│   └── release_local.sh         # 本机并行构建 12 份资产并发布 GitHub Release
 └── tests/                       # 自动化单元测试套件
 ```
 
@@ -201,29 +205,23 @@ curl -fL "https://github.com/ZiPengWei/kuroshio/releases/latest/download/kuroshi
 
 ---
 
-## 客户端 AI 加速套件（可选）
+## 跨平台一体桌面客户端（`Kuroshio-Desktop`）
 
-使用渲染生成的 `dist/rendered/client/client-config.json` 一键安装（macOS 默认 `--mode auto`，检测到 Rust 与 Xcode CLI 时自动编译安装原生菜单栏 **`Kuroshio Gateway.app`**，否则回退 Python `LaunchAgents`；Linux 自动注册 3 个 `systemd --user` 单元）：
+推荐直接从 [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases) 下载安装：
+- macOS 14+ (Apple Silicon)：`Kuroshio-Desktop-macOS-arm64.dmg`（拖拽安装）或 `Kuroshio-Desktop-macOS-arm64.zip`
+- Windows 10/11 (x64)：`Kuroshio-Desktop-Windows-x64-setup.exe`（NSIS 安装包）
 
-```bash
-python3 client/install_client.py install -c dist/rendered/client/client-config.json
-# macOS 可显式指定：--mode app 或 --mode launchd
-python3 client/install_client.py status
-# 如需卸载：python3 client/install_client.py uninstall
-```
-
-也可以直接打包跨平台 Electron 一体桌面客户端（或从 [GitHub Releases](https://github.com/ZiPengWei/kuroshio/releases) 直接下载 `Kuroshio-Desktop-macOS-arm64.dmg` / `Kuroshio-Desktop-macOS-arm64.zip` 或 Windows `Kuroshio-Desktop-Windows-x64-setup.exe`；旧版 `client/macos-app/` 仅保留作源码参考，不再随 Release 发版）：
+也可以在 macOS 本机一键构建双端安装包（产出 macOS `.dmg`/`.zip`、Windows `.exe` 及 `.sha256` 至 `dist/desktop/`）：
 
 ```bash
-bash client/desktop/scripts/build-desktop.sh --all   # 产出 macOS .dmg/.zip、Windows .exe 及 .sha256 至 dist/desktop/
+bash client/desktop/scripts/fetch-sidecars.sh --target macos-arm64   # 首次拉取 Mihomo 侧车与 Geo 资源
+bash client/desktop/scripts/build-desktop.sh --all                   # 产出双端安装包与校验文件
 ```
 
-套件核心能力：
-- **`client/macos-app/`（`Kuroshio Gateway.app`）**：原生 SwiftUI 菜单栏常驻 App（采用仓库 `assets/logo.png` 黑潮徽标，退出即停引擎并回退 GUI 代理环境变量，登录自启项 `KeepAlive=false`），内嵌单进程纯 Rust `kuroshio-gatewayd`，全量读取 `~/.config/kuroshio-client/config.json`（零硬编码），内置切网刷新、ISP 优选同步、一键免 TUN 修复、脱敏日志、动态管制台入口，以及 **`≥ 20 MB` 无损大流量域名自动学习**（每 5 秒巡检 Mihomo 连接，发现陌生非 AI/非核心网页域名在中转专线上下载 ≥ 20 MB 时，不掐断当前连接，自动写入本地 `learned-bulk` 规则集并通过 `127.0.0.1:<port>/__kuroshio_gateway/rules/learned-bulk.yaml` 毫秒级热重载，让后续并发分块与续传自动切入 `📺 视频与大流量分流`）。
-- **`client/smart_proxy.py`（`:7898`）**：本地混合代理，代理关闭自动优雅回退直连（AI 核心域名受 `NEVER_DIRECT` 保护）；对 HTTPS CONNECT 隧道缓冲完整 TLS `ClientHello`，主路径超过 `1.35s` 未返回 `ServerHello` 即向 `:7895` 异构逃生端口并发对冲拨号。
-- **`client/ai_accel.py`（`:7899`）**：本地 AI 热连接池加速网关（ALPN `http/1.1` TLS 复用），支持 `route_aliases`（`/anthropic`、`/openai`）与 `/https/<host>/...`、Prompt Cache `tools` 键排序规范化、macOS `sips` 多模态图片自动瘦身、`>=32KB` 请求体 gzip（遇 `400/415/422` 自动回退）与 15s SSE `: kuroshio-keepalive` 防断流心跳。
-- **`client/net_guard.py`**：监听切网事件，通过 Mihomo Unix Socket / REST API 清理僵死连接，自动配置 macOS GUI 会话代理与 **`Gemini.app` 免 TUN 代理参数**（`EnableProxyResolver=true, DirectConnection=false`），并向管制台上报真实客户端侧 CF 优选延迟遥测。
-- **`client/ai_learner.py` & `client/ai_img_slim.py`**：旁路测速并注册第三方 AI API 域名（如 `python3 client/ai_learner.py api.example.org`），以及独立的多模态截图等比瘦身工具。
+核心能力：
+- **内置 Mihomo + 四态接管模式**：支持 `off` / `system_proxy` / `mixed_tun` / `global_tun` 四态接管（与 `Rule` / `Global` / `Direct` 正交），支持安装/卸载特权守护服务 `kuroshio-service` 实现 TUN。
+- **本地网关与 AI 加速**：内置 Rust `kuroshio-daemon`，提供 `:7898` 智能对冲代理（原始字节流式解析 + `1.35s` 真 TLS `ClientHello` 并发竞速）与 `:7899` AI 热连接池加速网关，以及订阅定时自动刷新。
+- **三态订阅识别与多集群账本**：自动区分黑潮 Hub / 单集群 / 外部订阅（外部订阅严格隐藏黑潮专属能力），总览页按集群分组展示 VPS 账本并置顶当前专区，支持 `generate_204` `expected=204` 精准测速、选区重启记忆与从 Clash Verge Rev / Clash Party / 旧版配置无损导入。
 
 ---
 
