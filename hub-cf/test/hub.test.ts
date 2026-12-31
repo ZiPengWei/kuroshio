@@ -118,7 +118,14 @@ describe("hub-cf notify & security", () => {
     const html = readFileSync(resolve(process.cwd(), "public/index.html"), "utf8");
     const matches = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
     expect(matches.length).toBe(1);
-    expect(() => new Function(matches[0][1])).not.toThrow();
+    const script = matches[0][1];
+    expect(() => new Function(script)).not.toThrow();
+    expect(script).toContain("history.pushState");
+    expect(script).not.toMatch(/location\.hash\s*=\s*next/);
+    expect(script).toContain("new AbortController()");
+    expect(script).toContain("function beginRequest(");
+    expect(script).toContain("function isAbortError(");
+    expect(script).toContain("detailCache");
   });
 });
 

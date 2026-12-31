@@ -212,6 +212,7 @@ export interface VpsTrafficNode {
   id: string;
   label: string;
   cluster_id: string;
+  cluster_label?: string;
   mode: string;
   quota_gb: number;
   used_gb: number;
@@ -235,6 +236,8 @@ export interface DashboardSnapshot {
   traffic: TrafficSnapshot;
   vps_ledger: VpsTrafficNode[];
   hub_configured: boolean;
+  hub_is_hub?: boolean;
+  hub_source_host?: string;
   hub_web_url: string;
   proxy_mode: string;
   takeover_mode?: TakeoverMode | string;
@@ -636,10 +639,11 @@ let mockGlobalScriptJs = `// 纯 Rust boa_engine 沙箱覆写脚本\nfunction ma
 const mockRawYaml = `mode: rule\nmixed-port: 17897\nsniffer:\n  enable: true\n  skip-domain:\n    - node.example.invalid\nproxies:\n  - name: "[JP] synthetic-reality"\n    type: vless\n    server: 198.51.100.10\n    port: 443\nrules:\n  - DOMAIN-SUFFIX,claude.ai,🤖 AI 服务\n  - DOMAIN-SUFFIX,youtube.com,📺 视频与大流量分流\n  - MATCH,🚀 节点选择\n`;
 
 const mockLedger: VpsTrafficNode[] = [
-  { id: "jp:hk1", label: "[JP] HK1 主力 GIA", cluster_id: "jp", mode: "monthly", quota_gb: 1.0, used_gb: 0.42, day_used_gb: 0.08, month_used_gb: 0.42, pct: 42.0, next_reset_cst: "2027-01-01 00:00" },
-  { id: "jp:hk2", label: "[JP] HK2 每日刷新", cluster_id: "jp", mode: "daily", quota_gb: 0.2, used_gb: 0.038, day_used_gb: 0.038, month_used_gb: 0.65, pct: 19.0, next_reset_cst: "2026-12-30 00:00" },
-  { id: "jp:hk3", label: "[JP] HK3 保底 30M", cluster_id: "jp", mode: "unlimited", quota_gb: 0, used_gb: 1.12, day_used_gb: 0.04, month_used_gb: 1.12, pct: 0, next_reset_cst: "" },
-  { id: "lax:landing", label: "[LAX] 美国洛杉矶", cluster_id: "lax", mode: "monthly", quota_gb: 500, used_gb: 18.4, day_used_gb: 0.9, month_used_gb: 18.4, pct: 3.7, next_reset_cst: "2027-01-01 00:00" },
+  { id: "jp:jp", label: "[JP] 日本原生主力", cluster_id: "jp", cluster_label: "日本原生主力", mode: "monthly", quota_gb: 2048, used_gb: 1751.22, day_used_gb: 12.4, month_used_gb: 1751.22, pct: 85.5, next_reset_cst: "2027-01-01 00:00" },
+  { id: "jp:hk1", label: "[JP] 香港中转主力节点(1G·月流量包)", cluster_id: "jp", cluster_label: "日本原生主力", mode: "monthly", quota_gb: 600, used_gb: 602.52, day_used_gb: 0, month_used_gb: 602.52, pct: 100.4, next_reset_cst: "2027-01-01 00:00" },
+  { id: "jp:hk2", label: "[JP] 香港中转次主力节点(200M·每日刷新)", cluster_id: "jp", cluster_label: "日本原生主力", mode: "daily", quota_gb: 60, used_gb: 4.96, day_used_gb: 4.96, month_used_gb: 120.4, pct: 8.3, next_reset_cst: "2027-01-01 00:00" },
+  { id: "jp:hk3", label: "[JP] 香港中转保底节点(30M·不限流量)", cluster_id: "jp", cluster_label: "日本原生主力", mode: "unlimited", quota_gb: 0, used_gb: 97.14, day_used_gb: 2.1, month_used_gb: 97.14, pct: 0, next_reset_cst: "" },
+  { id: "lax:lax", label: "[LAX] 美国洛杉矶 CN2 GIA", cluster_id: "lax", cluster_label: "美国洛杉矶 CN2 GIA", mode: "monthly", quota_gb: 1024, used_gb: 1.0, day_used_gb: 0.2, month_used_gb: 1.0, pct: 0.1, next_reset_cst: "2027-01-01 00:00" },
 ];
 
 const mockHistory: TrafficPoint[] = Array.from({ length: 36 }, (_, i) => ({
@@ -1216,6 +1220,8 @@ export const desktopApi = {
       },
       vps_ledger: sub.is_kuroshio ? structuredClone(mockLedger) : [],
       hub_configured: sub.is_kuroshio ? mockHubConfigured : false,
+      hub_is_hub: sub.is_hub ? mockHubConfigured : false,
+      hub_source_host: sub.is_kuroshio ? (sub.is_hub ? "hub.example.invalid" : "edge.example.invalid") : "",
       hub_web_url: sub.is_kuroshio ? "https://hub.example.invalid/" : "",
       proxy_mode: mockState.config.proxy_mode,
       takeover_mode: resolveTakeoverMode(mockState.config),

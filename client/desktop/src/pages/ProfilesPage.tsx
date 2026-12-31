@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { RefreshCw, Trash2 } from "lucide-react";
 import type { ProfileItem } from "../lib/tauri";
 
 interface Props {
   profiles: ProfileItem[];
   activeId: string | null;
+  initialTab?: "url" | "hub";
   busy: boolean;
   onImportUrl: (name: string, url: string) => Promise<boolean>;
   onImportHubJson: (rawJson: string) => Promise<boolean>;
@@ -31,6 +32,7 @@ function profileSourceBadge(p: ProfileItem): { label: string; bg: string; color:
 export function ProfilesPage({
   profiles,
   activeId,
+  initialTab = "url",
   busy,
   onImportUrl,
   onImportHubJson,
@@ -39,7 +41,10 @@ export function ProfilesPage({
   onDelete,
   onOpenMigration,
 }: Props) {
-  const [tab, setTab] = useState<"url" | "hub">("url");
+  const [tab, setTab] = useState<"url" | "hub">(initialTab);
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [hubJson, setHubJson] = useState("");

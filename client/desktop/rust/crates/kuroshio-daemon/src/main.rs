@@ -87,7 +87,7 @@ fn res_val<T: serde::Serialize>(r: Result<T, String>) -> Value {
     }
 }
 
-async fn dispatch_rpc(engine: &DesktopEngine, cmd: &str, args: &Value) -> Value {
+async fn dispatch_rpc(engine: &Arc<DesktopEngine>, cmd: &str, args: &Value) -> Value {
     match cmd {
         "get_bootstrap_state" => ok_val(engine.bootstrap_state()),
         "get_dashboard_snapshot" => ok_val(engine.dashboard_snapshot()),
@@ -110,7 +110,16 @@ async fn dispatch_rpc(engine: &DesktopEngine, cmd: &str, args: &Value) -> Value 
                 Ok(v) => v,
                 Err(e) => return json!({ "ok": false, "error": e }),
             };
-            res_val(engine.switch_hub_zone(&zone).await)
+            match engine.switch_hub_zone(&zone).await {
+                Ok(res) => {
+                    let eng = Arc::clone(engine);
+                    tokio::spawn(async move {
+                        eng.refresh_vps_ledger_if_configured().await;
+                    });
+                    ok_val(res)
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
         }
         "test_group_delay" => {
             let group = match arg_str(args, &["group"]) {
@@ -514,6 +523,23 @@ async fn main() {
                     }
                 }
             }
+        }
+    });
+
+    let mut ledger_rx = shutdown_rx.clone();
+    let ledger_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        // 每 5 分钟后台刷新一次 VPS 流量账本（仅在黑潮订阅且已配置凭据时发起请求）
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                _ = ledger_rx.changed() => {
+                    if *ledger_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            ledger_engine.refresh_vps_ledger_if_configured().await;
         }
     });
 

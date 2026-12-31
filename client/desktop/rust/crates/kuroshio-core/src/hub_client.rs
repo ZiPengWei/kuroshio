@@ -24,6 +24,8 @@ pub struct VpsTrafficNode {
     pub id: String,
     pub label: String,
     pub cluster_id: String,
+    #[serde(default)]
+    pub cluster_label: String,
     pub mode: String,
     pub quota_gb: f64,
     pub used_gb: f64,
@@ -114,6 +116,11 @@ pub fn sanitize_ledger_nodes(val: &Value) -> Vec<VpsTrafficNode> {
                 .to_string(),
             cluster_id: item
                 .get("cluster_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            cluster_label: item
+                .get("cluster_label")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
@@ -307,6 +314,7 @@ mod tests {
                     "id": "jp:hk1",
                     "label": "[JP] HK1 主力",
                     "cluster_id": "jp",
+                    "cluster_label": "日本原生主力",
                     "mode": "monthly",
                     "quota_gb": 1.0,
                     "used_gb": 0.42,
@@ -317,6 +325,7 @@ mod tests {
         }));
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].id, "jp:hk1");
+        assert_eq!(nodes[0].cluster_label, "日本原生主力");
         assert_eq!(nodes[0].pct, 42.0);
     }
 }

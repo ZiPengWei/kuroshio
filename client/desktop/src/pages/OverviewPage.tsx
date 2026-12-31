@@ -1,6 +1,7 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import { buildSortedProxyGroups, resolvePrimaryGroup } from "../lib/proxyGroups";
+import { filterLedgerGroups, groupVpsLedgerByCluster } from "../lib/vpsLedger";
 import {
   resolveTakeoverMode,
   type CfOptimizeResult,
@@ -26,6 +27,7 @@ interface Props {
   proxies: ProxiesResponse | null;
   aiNow: string;
   mediaNow: string;
+  activeZone?: string;
   cfResult: CfOptimizeResult | null;
   busy: boolean;
   takeoverMode?: TakeoverMode;
@@ -38,6 +40,7 @@ interface Props {
   onRunCfOptimize: () => void;
   onOpenMigration: () => void;
   onGoProfiles: () => void;
+  onGoHubConnect?: () => void;
   onOpenProxyGroup: (groupName?: string) => void;
 }
 
@@ -46,6 +49,7 @@ export function OverviewPage({
   proxies,
   aiNow,
   mediaNow,
+  activeZone = "",
   cfResult,
   busy,
   takeoverMode: takeoverModeProp,
@@ -58,9 +62,24 @@ export function OverviewPage({
   onRunCfOptimize,
   onOpenMigration,
   onGoProfiles,
+  onGoHubConnect,
   onOpenProxyGroup,
 }: Props) {
+  const [ledgerScope, setLedgerScope] = useState<"all" | "active">("all");
   const isKuroshio = Boolean(snapshot?.subscription?.is_kuroshio);
+  const clusterGroups = useMemo(
+    () => groupVpsLedgerByCluster(snapshot?.vps_ledger || [], activeZone),
+    [snapshot?.vps_ledger, activeZone],
+  );
+  const visibleLedgerGroups = useMemo(
+    () => filterLedgerGroups(clusterGroups, ledgerScope),
+    [clusterGroups, ledgerScope],
+  );
+  const isSingleClusterOnHub = Boolean(
+    snapshot?.subscription?.is_hub &&
+      snapshot?.hub_configured &&
+      snapshot?.hub_is_hub === false,
+  );
   const subName = snapshot?.subscription?.profile_name || "未启用订阅";
   const nodeCount = snapshot?.subscription?.node_count ?? 0;
   const sortedGroups = useMemo(() => buildSortedProxyGroups(proxies), [proxies]);
@@ -244,50 +263,128 @@ export function OverviewPage({
 
         {isKuroshio ? (
           <div className="glass-card p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold">Hub 聚合 VPS 流量账本</span>
-              <button
-                type="button"
-                id="refreshLedgerBtn"
-                disabled={ledgerBusy}
-                onClick={snapshot?.hub_configured ? onRefreshLedger : onGoProfiles}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-              >
-                <RefreshCw size={11} className={ledgerBusy ? "ks-spin" : ""} />
-                {snapshot?.hub_configured ? (ledgerBusy ? "刷新中..." : "刷新账本") : "去接入 Hub"}
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold">
+                {isSingleClusterOnHub ? "VPS 流量账本（仅单集群）" : "Hub 聚合 VPS 流量账本"}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {clusterGroups.length > 1 && (
+                  <div
+                    className="inline-flex p-0.5 rounded-lg gap-0.5"
+                    style={{ background: "var(--surface-3)" }}
+                  >
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["active", "当前专区"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        data-ledger-scope={id}
+                        data-active={ledgerScope === id ? "true" : "false"}
+                        onClick={() => setLedgerScope(id)}
+                        className="ks-seg-btn px-2 py-0.5 rounded-md text-[10.5px] font-semibold cursor-pointer"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  id="refreshLedgerBtn"
+                  disabled={ledgerBusy}
+                  onClick={
+                    snapshot?.hub_configured
+                      ? onRefreshLedger
+                      : onGoHubConnect || onGoProfiles
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  <RefreshCw size={11} className={ledgerBusy ? "ks-spin" : ""} />
+                  {snapshot?.hub_configured ? (ledgerBusy ? "刷新中..." : "刷新账本") : "接入 Hub"}
+                </button>
+              </div>
             </div>
-            {snapshot?.vps_ledger && snapshot.vps_ledger.length > 0 ? (
-              <div className="space-y-2.5" id="vpsLedgerList">
-                {snapshot.vps_ledger.map((n) => {
-                  const isUnlimited = n.mode === "unlimited" || n.quota_gb <= 0;
-                  const barColor =
-                    n.pct >= 85 ? "var(--err)" : n.pct >= 65 ? "var(--warn)" : "var(--accent)";
-                  return (
-                    <div key={n.id} className="space-y-1">
-                      <div className="flex justify-between text-xs gap-2">
-                        <span className="truncate font-medium" style={{ color: "var(--ink-2)" }}>
-                          {n.label}
-                        </span>
-                        <span className="font-mono shrink-0">
-                          {isUnlimited
-                            ? `${n.used_gb.toFixed(2)} GB · 不限`
-                            : `${n.used_gb.toFixed(2)} / ${n.quota_gb.toFixed(n.quota_gb < 1 ? 2 : 0)} GB (${n.pct.toFixed(0)}%)`}
-                        </span>
+            {isSingleClusterOnHub && (
+              <div
+                id="singleClusterLedgerHint"
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11px]"
+                style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+              >
+                <span className="min-w-0">
+                  当前账本仅连单集群（{snapshot?.hub_source_host || "旧版控制台"}），切换专区不会显示其它集群
+                </span>
+                <button
+                  type="button"
+                  onClick={onGoHubConnect || onGoProfiles}
+                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold shrink-0 cursor-pointer"
+                  style={{ background: "var(--surface-2)", color: "var(--warn)", border: "1px solid currentColor" }}
+                >
+                  接入 Hub
+                </button>
+              </div>
+            )}
+            {visibleLedgerGroups.length > 0 ? (
+              <div className="space-y-3 max-h-[300px] overflow-y-auto pr-0.5" id="vpsLedgerList">
+                {visibleLedgerGroups.map((g) => (
+                  <div key={g.clusterId} className="space-y-2" data-ledger-cluster={g.clusterId}>
+                    {clusterGroups.length > 1 && (
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-semibold truncate" style={{ color: "var(--ink)" }}>
+                            {g.title}
+                          </span>
+                          <span className="font-mono" style={{ color: "var(--ink-3)" }}>
+                            {g.nodes.length}
+                          </span>
+                        </div>
+                        {g.isActiveZone && (
+                          <span
+                            data-active-zone-cluster="true"
+                            className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            当前专区
+                          </span>
+                        )}
                       </div>
-                      <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-3)" }}>
-                        <div
-                          className="h-full rounded-full transition-all"
-                          style={{
-                            width: `${isUnlimited ? 16 : Math.min(100, Math.max(2, n.pct))}%`,
-                            background: isUnlimited ? "var(--ok)" : barColor,
-                          }}
-                        />
-                      </div>
+                    )}
+                    <div className="space-y-2">
+                      {g.nodes.map((n) => {
+                        const isUnlimited = n.mode === "unlimited" || n.quota_gb <= 0;
+                        const barColor =
+                          n.pct >= 85 ? "var(--err)" : n.pct >= 65 ? "var(--warn)" : "var(--accent)";
+                        return (
+                          <div key={n.id} className="space-y-1">
+                            <div className="flex justify-between text-xs gap-2">
+                              <span className="truncate font-medium" style={{ color: "var(--ink-2)" }}>
+                                {n.displayLabel}
+                              </span>
+                              <span className="font-mono shrink-0">
+                                {isUnlimited
+                                  ? `${n.used_gb.toFixed(2)} GB · 不限`
+                                  : `${n.used_gb.toFixed(2)} / ${n.quota_gb.toFixed(n.quota_gb < 1 ? 2 : 0)} GB (${n.pct.toFixed(0)}%)`}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-3)" }}>
+                              <div
+                                className="h-full rounded-full transition-all"
+                                style={{
+                                  width: `${isUnlimited ? 16 : Math.min(100, Math.max(2, n.pct))}%`,
+                                  background: isUnlimited ? "var(--ok)" : barColor,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
             ) : (
               <div className="text-xs py-6 text-center" style={{ color: "var(--ink-3)" }}>

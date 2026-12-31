@@ -74,6 +74,7 @@ export function App() {
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [showMigration, setShowMigration] = useState(false);
   const [focusProxyGroup, setFocusProxyGroup] = useState<string>("");
+  const [profilesInitialTab, setProfilesInitialTab] = useState<"url" | "hub">("url");
 
   function notify(msg: string) {
     const id = Date.now() + Math.random();
@@ -194,6 +195,11 @@ export function App() {
   function openProxyGroup(groupName?: string) {
     if (groupName) setFocusProxyGroup(groupName);
     setPage("proxies");
+  }
+
+  function openHubConnect() {
+    setProfilesInitialTab("hub");
+    setPage("profiles");
   }
 
   const modeLabel = (snapshot?.proxy_mode || boot?.config.proxy_mode || "rule").toUpperCase();
@@ -590,6 +596,7 @@ export function App() {
               proxies={proxies}
               aiNow={aiNow}
               mediaNow={mediaNow}
+              activeZone={mainNow}
               cfResult={cfResult}
               busy={busy}
               takeoverMode={takeoverMode}
@@ -601,7 +608,11 @@ export function App() {
               onRefreshLedger={handleRefreshLedger}
               onRunCfOptimize={handleRunCfOptimize}
               onOpenMigration={handleOpenMigration}
-              onGoProfiles={() => setPage("profiles")}
+              onGoProfiles={() => {
+                setProfilesInitialTab("url");
+                setPage("profiles");
+              }}
+              onGoHubConnect={openHubConnect}
               onOpenProxyGroup={openProxyGroup}
             />
           )}
@@ -656,6 +667,7 @@ export function App() {
             <ProfilesPage
               profiles={boot?.config.profiles || []}
               activeId={boot?.config.active_profile_id ?? null}
+              initialTab={profilesInitialTab}
               busy={busy}
               onImportUrl={async (name, url) => {
                 setBusy(true);

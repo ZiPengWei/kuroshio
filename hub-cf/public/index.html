@@ -146,8 +146,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   100% { box-shadow: 0 0 0 0 rgba(13, 138, 95, 0); }
 }
 @keyframes khubFadeIn {
-  from { opacity: 0; transform: translateY(5px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @keyframes khubModalIn {
   from { opacity: 0; transform: scale(0.96) translateY(6px); }
@@ -319,7 +319,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   width: 100%; max-width: 1380px; margin: 0 auto;
   padding: 20px 24px 64px;
 }
-.tab-pane { animation: khubFadeIn 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+.tab-pane { animation: khubFadeIn 0.12s ease; transition: opacity 0.12s ease; }
+.pane-loading { opacity: 0.52; pointer-events: none; transition: opacity 0.12s ease; }
 
 /* Cards & Grids */
 .grid-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-bottom: 16px; }
@@ -1846,12 +1847,31 @@ tbody tr:last-child td { border-bottom: none; }
   const SPINNER_SVG = `<svg class="ico ico-sm spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="9" stroke-opacity="0.28"/><path d="M21 12a9 9 0 0 0-9-9" stroke-linecap="round"/></svg>`;
   const CHECK_SVG = `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 
+  const TAB_FRESH_MS = 12000;
+  const TAB_CHANNELS = {
+    fleet: ["fleet"],
+    detail: ["detail", "history", "logs"],
+    subs: ["subs"],
+    regions: ["regions"],
+    settings: ["settings"],
+    ai: ["ai"],
+    access: ["notify"],
+  };
+  const ALL_CHANNELS = ["fleet", "detail", "history", "logs", "subs", "regions", "settings", "ai", "notify"];
+
   const state = {
     initialized: false,
     csrf: "",
     username: "",
     tab: "fleet",
     detailSubTab: "overview",
+    navSeq: 0,
+    reqControllers: {},
+    reqSeqs: {},
+    detailCache: {},
+    histCache: {},
+    settingsCache: {},
+    tabLoadedAt: {},
     fleet: null,
     selectedCluster: "",
     lastLoadedDetailCluster: "",
@@ -2031,6 +2051,46 @@ tbody tr:last-child td { border-bottom: none; }
     return "";
   }
 
+  function isAbortError(err) {
+    return Boolean(err && (err.name === "AbortError" || err.code === 20));
+  }
+  function abortChannel(channel) {
+    const ctrl = state.reqControllers[channel];
+    if (ctrl) {
+      delete state.reqControllers[channel];
+      try { ctrl.abort(); } catch {}
+    }
+  }
+  function abortTabChannels(exceptChannels = []) {
+    const keep = new Set(exceptChannels);
+    ALL_CHANNELS.forEach((ch) => {
+      if (!keep.has(ch)) abortChannel(ch);
+    });
+  }
+  function beginRequest(channel) {
+    abortChannel(channel);
+    const ctrl = new AbortController();
+    const seq = (state.reqSeqs[channel] || 0) + 1;
+    state.reqSeqs[channel] = seq;
+    state.reqControllers[channel] = ctrl;
+    return {
+      seq,
+      signal: ctrl.signal,
+      isCurrent: () => state.reqSeqs[channel] === seq,
+      finish: () => {
+        if (state.reqControllers[channel] === ctrl) delete state.reqControllers[channel];
+      },
+    };
+  }
+  function setPaneLoading(elOrId, loading) {
+    const el = typeof elOrId === "string" ? $(elOrId) : elOrId;
+    if (el) el.classList.toggle("pane-loading", Boolean(loading));
+  }
+  function isTabFresh(key) {
+    const ts = state.tabLoadedAt[key] || 0;
+    return ts > 0 && (Date.now() - ts) < TAB_FRESH_MS;
+  }
+
   async function api(path, opts = {}) {
     const method = (opts.method || "GET").toUpperCase();
     const headers = { ...(opts.headers || {}) };
@@ -2041,6 +2101,7 @@ tbody tr:last-child td { border-bottom: none; }
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       credentials: "same-origin",
+      signal: opts.signal,
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
     if (!resp.ok || data.ok === false) throw new Error(data.error || `请求失败 (${resp.status})`);
@@ -2067,7 +2128,21 @@ tbody tr:last-child td { border-bottom: none; }
       : `#${state.tab}`;
     if (location.hash === next) return;
     if (replace) history.replaceState(null, "", next);
-    else location.hash = next;
+    else history.pushState(null, "", next);
+  }
+  function handleRouteChange() {
+    if ($("appView").classList.contains("hidden")) return;
+    const r = parseHash();
+    const targetCid = r.cid || state.selectedCluster;
+    if (
+      r.tab === state.tab &&
+      (r.tab !== "detail" || (targetCid === state.selectedCluster && r.sub === state.detailSubTab))
+    ) {
+      return;
+    }
+    switchTab(r.tab, { clusterId: r.cid, subTab: r.sub, fromHash: true }).catch((err) => {
+      if (!isAbortError(err)) toast(err.message, "err");
+    });
   }
   function updateTopbarMeta() {
     const meta = TAB_META[state.tab] || TAB_META.fleet;
@@ -2176,10 +2251,35 @@ tbody tr:last-child td { border-bottom: none; }
       </tr>`).join("") || `<tr><td colspan="5" class="empty-state">暂无匹配的审计事件</td></tr>`;
   }
 
-  async function refreshFleet() {
-    const data = await api("/api/fleet");
+  async function refreshFleet(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    if (!force && state.fleet && isTabFresh("fleet")) return;
+    const req = beginRequest("fleet");
+    const needMask = !state.fleet;
+    if (needMask) setPaneLoading("tab-fleet", true);
+    let data;
+    try {
+      data = await api("/api/fleet", { signal: req.signal });
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      throw err;
+    } finally {
+      req.finish();
+      if (needMask && req.isCurrent()) setPaneLoading("tab-fleet", false);
+    }
+    if (!req.isCurrent()) return;
     state.fleet = data;
+    state.tabLoadedAt.fleet = Date.now();
     const clusters = data.clusters || [];
+    clusters.forEach((c) => {
+      if (c && c.cluster_id && c.overview && !state.detailCache[c.cluster_id]) {
+        state.detailCache[c.cluster_id] = {
+          live: Boolean(c.online),
+          snapshot_updated_at: c.last_seen_at || 0,
+          data: c.overview,
+        };
+      }
+    });
     if (!state.selectedCluster && clusters.length > 0) {
       state.selectedCluster = clusters[0].cluster_id;
     } else if (state.selectedCluster && clusters.length > 0 && !clusters.some((c) => c.cluster_id === state.selectedCluster)) {
@@ -2659,12 +2759,29 @@ tbody tr:last-child td { border-bottom: none; }
     $("histLegend").innerHTML = leg;
   }
 
-  async function loadClusterHistory(cid) {
+  async function loadClusterHistory(cid, opts = {}) {
     if (!cid) return;
     const reqRange = state.histRange;
+    const cacheKey = `${cid}:${reqRange}`;
+    const cached = state.histCache[cacheKey];
+    if (cached && !opts.force) {
+      if (reqRange === "24h" && state.selectedCluster === cid) {
+        state.hist24hPoints = cached.points;
+        if (state.detailOverview) renderRelayPool(state.detailOverview);
+      }
+      if (state.selectedCluster === cid && state.histRange === reqRange) {
+        state.histPoints = cached.points;
+        state.histHoverIdx = -1;
+        drawHistoryChart();
+      }
+      if (Date.now() - cached.at < TAB_FRESH_MS) return;
+    }
+    const req = beginRequest("history");
     try {
-      const res = await api(`/api/clusters/${encodeURIComponent(cid)}/history?range=${reqRange}`);
+      const res = await api(`/api/clusters/${encodeURIComponent(cid)}/history?range=${reqRange}`, { signal: req.signal });
+      if (!req.isCurrent()) return;
       const pts = res.points || [];
+      state.histCache[cacheKey] = { points: pts, at: Date.now() };
       if (reqRange === "24h" && state.selectedCluster === cid) {
         state.hist24hPoints = pts;
         if (state.detailOverview) renderRelayPool(state.detailOverview);
@@ -2674,11 +2791,14 @@ tbody tr:last-child td { border-bottom: none; }
         state.histHoverIdx = -1;
         drawHistoryChart();
       }
-    } catch {
-      if (state.selectedCluster === cid) {
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      if (state.selectedCluster === cid && !cached) {
         state.histPoints = [];
         drawHistoryChart();
       }
+    } finally {
+      req.finish();
     }
   }
 
@@ -2838,42 +2958,107 @@ tbody tr:last-child td { border-bottom: none; }
     renderDetailNodes();
   }
 
-  async function loadClusterDetail(silent = false) {
+  function resetDetailViewPlaceholder() {
+    state.detailOverview = null;
+    state.detailNodes = [];
+    $("detailOnlinePill").className = "pill";
+    $("detailOnlinePill").textContent = "加载中";
+    $("detailLiveHint").textContent = "同步实时数据...";
+    ["kpiCpu", "kpiMem", "kpiDiskVal", "kpiCertDays", "netRxRate", "netTxRate", "netRxTotal", "netTxTotal", "sysKernel", "sysUptime", "sysConntrack", "sysTime"].forEach((id) => {
+      if ($(id)) $(id).textContent = "-";
+    });
+    ["kpiLoadAll", "kpiMemDetail", "kpiDiskDetail", "kpiCertExp"].forEach((id) => {
+      if ($(id)) $(id).textContent = "-";
+    });
+    ["barCpu", "barMem", "barDisk", "barCert"].forEach((id) => {
+      if ($(id)) $(id).style.width = "0%";
+    });
+    $("detailLedgerGrid").innerHTML = "";
+    $("detailLedgerCount").textContent = "0 节点";
+    $("relayBody").innerHTML = "";
+    $("ispRow").innerHTML = "";
+    $("ecoGrid").innerHTML = "";
+    $("cfGrid").innerHTML = "";
+    $("cfTelStrip").innerHTML = "";
+    $("portGrid").innerHTML = "";
+    $("svcGrid").innerHTML = "";
+    $("detailNodeList").innerHTML = "";
+    $("detailNodesCount").textContent = "0 个节点";
+    state.histPoints = [];
+    state.hist24hPoints = [];
+    state.histHoverIdx = -1;
+    drawHistoryChart();
+  }
+
+  async function loadClusterDetail(silent = false, opts = {}) {
     const cid = state.selectedCluster || $("detailClusterSel").value;
     if (!cid) return;
     $("detailClusterSel").value = cid;
-    const switched = state.lastLoadedDetailCluster && state.lastLoadedDetailCluster !== cid;
+    const switched = state.lastLoadedDetailCluster !== cid;
     state.selectedCluster = cid;
     state.lastLoadedDetailCluster = cid;
     renderSidebarClusters();
     renderDetailClusterPills();
     updateTopbarMeta();
+
+    const cMeta = (state.fleet?.clusters || []).find((c) => c.cluster_id === cid);
     if (switched) {
+      abortChannel("detail");
+      abortChannel("history");
+      abortChannel("logs");
       state.logLines = [];
       state.logLoadedCluster = "";
       state.logLoadedSource = "";
       $("logSearchInput").value = "";
       $("logMatchCount").textContent = "0 行";
       $("logTerm").textContent = "点击「重新拉取」或切换日志源通过 Durable Object WebSocket 读取 VPS 日志。";
-      state.histPoints = [];
-      state.hist24hPoints = [];
+      const cachedHist24 = state.histCache[`${cid}:24h`];
+      const cachedHistCur = state.histCache[`${cid}:${state.histRange}`];
+      state.hist24hPoints = cachedHist24 ? cachedHist24.points : [];
+      state.histPoints = cachedHistCur ? cachedHistCur.points : [];
       state.histHoverIdx = -1;
       drawHistoryChart();
       if (state.detailSubTab === "logs") fetchLogsForCurrent().catch(() => {});
     }
-    const cMeta = (state.fleet?.clusters || []).find((c) => c.cluster_id === cid);
+
     if (cMeta && !silent) {
       $("detailMutedChk").checked = Boolean(cMeta.maintenance_muted);
       $("detailGraceInput").value = cMeta.offline_grace_sec || 120;
     }
+
+    const fallbackCached = state.detailCache[cid] || (cMeta?.overview ? {
+      live: Boolean(cMeta.online),
+      snapshot_updated_at: cMeta.last_seen_at || 0,
+      data: cMeta.overview,
+    } : null);
+
+    if (!silent) {
+      if (fallbackCached) {
+        renderClusterDetail(cid, fallbackCached);
+        $("detailLiveHint").textContent = "同步实时数据...";
+        setPaneLoading("tab-detail", false);
+      } else {
+        resetDetailViewPlaceholder();
+        setPaneLoading("tab-detail", true);
+      }
+    }
+
+    const req = beginRequest("detail");
     try {
-      const res = await api(`/api/clusters/${encodeURIComponent(cid)}/overview`);
+      const res = await api(`/api/clusters/${encodeURIComponent(cid)}/overview`, { signal: req.signal });
+      if (!req.isCurrent() || state.tab !== "detail" || state.selectedCluster !== cid) return;
+      state.detailCache[cid] = res;
+      state.tabLoadedAt[`detail:${cid}`] = Date.now();
       renderClusterDetail(cid, res);
-      if (!silent) loadClusterHistory(cid).catch(() => {});
+      if (!silent) loadClusterHistory(cid, { force: Boolean(opts.force) }).catch(() => {});
     } catch (err) {
+      if (isAbortError(err) || !req.isCurrent() || state.tab !== "detail" || state.selectedCluster !== cid) return;
       $("detailOnlinePill").className = "pill err";
       $("detailOnlinePill").textContent = "离线";
       $("detailLiveHint").textContent = err.message;
+    } finally {
+      req.finish();
+      if (req.isCurrent()) setPaneLoading("tab-detail", false);
     }
   }
 
@@ -2891,20 +3076,23 @@ tbody tr:last-child td { border-bottom: none; }
     if (!cid) return;
     const src = state.logSource;
     const runner = async () => {
+      const req = beginRequest("logs");
       $("logMetaHint").textContent = `正在读取 ${cid} / ${src}...`;
       $("logTerm").textContent = "正在通过 Durable Object WebSocket 拉取日志...";
       try {
-        const res = await api(`/api/clusters/${encodeURIComponent(cid)}/logs?source=${encodeURIComponent(src)}&lines=150`);
-        if (state.selectedCluster !== cid || state.logSource !== src) return;
+        const res = await api(`/api/clusters/${encodeURIComponent(cid)}/logs?source=${encodeURIComponent(src)}&lines=150`, { signal: req.signal });
+        if (!req.isCurrent() || state.selectedCluster !== cid || state.logSource !== src) return;
         state.logLines = res.lines || [];
         state.logLoadedCluster = cid;
         state.logLoadedSource = src;
         $("logMetaHint").textContent = `${cid} · ${src} · 更新于 ${fmtTime(Math.floor(Date.now() / 1000))}`;
         renderFilteredLogs();
       } catch (err) {
-        if (state.selectedCluster !== cid) return;
+        if (isAbortError(err) || !req.isCurrent() || state.selectedCluster !== cid || state.logSource !== src) return;
         $("logMetaHint").textContent = `读取失败: ${err.message}`;
         $("logTerm").textContent = "读取失败: " + err.message;
+      } finally {
+        req.finish();
       }
     };
     return btn ? withBtnLoading(btn, runner) : runner();
@@ -2975,20 +3163,50 @@ tbody tr:last-child td { border-bottom: none; }
     state.settingsBaseline = snapshotSettingsForm();
     updateSettingsDirty();
   }
-  async function loadSettings() {
+  async function loadSettings(opts = {}) {
+    const force = Boolean(opts && opts.force);
     const scope = $("settingsScopeSel").value || "__global__";
     renderSettingsScopeControls(state.fleet?.clusters || []);
-    if (scope === "__global__") {
-      $("settingsResetBtn").classList.add("hidden");
-      const res = await api("/api/settings/global");
-      state.globalSettings = res.settings;
-      fillSettingsForm(res.settings);
-      $("settingsSyncResult").textContent = `当前编辑：全局默认 (r${res.revision})`;
-    } else {
-      $("settingsResetBtn").classList.remove("hidden");
-      const res = await api(`/api/settings/clusters/${encodeURIComponent(scope)}`);
-      fillSettingsForm(res.effective);
-      $("settingsSyncResult").textContent = `当前编辑：集群 ${scope}（保存写入覆写 r${res.revision}）`;
+    $("settingsResetBtn").classList.toggle("hidden", scope === "__global__");
+
+    const cached = state.settingsCache[scope];
+    if (cached) {
+      if (scope === "__global__") {
+        state.globalSettings = cached.settings;
+        fillSettingsForm(cached.settings);
+        $("settingsSyncResult").textContent = `当前编辑：全局默认 (r${cached.revision})`;
+      } else {
+        fillSettingsForm(cached.effective);
+        $("settingsSyncResult").textContent = `当前编辑：集群 ${scope}（保存写入覆写 r${cached.revision}）`;
+      }
+      if (!force && Date.now() - cached.at < TAB_FRESH_MS) return;
+    }
+
+    const needMask = !cached;
+    if (needMask) setPaneLoading("tab-settings", true);
+    const req = beginRequest("settings");
+    try {
+      if (scope === "__global__") {
+        const res = await api("/api/settings/global", { signal: req.signal });
+        if (!req.isCurrent() || ($("settingsScopeSel").value || "__global__") !== scope) return;
+        state.settingsCache[scope] = { settings: res.settings, revision: res.revision, at: Date.now() };
+        state.globalSettings = res.settings;
+        fillSettingsForm(res.settings);
+        $("settingsSyncResult").textContent = `当前编辑：全局默认 (r${res.revision})`;
+      } else {
+        const res = await api(`/api/settings/clusters/${encodeURIComponent(scope)}`, { signal: req.signal });
+        if (!req.isCurrent() || ($("settingsScopeSel").value || "__global__") !== scope) return;
+        state.settingsCache[scope] = { effective: res.effective, revision: res.revision, at: Date.now() };
+        fillSettingsForm(res.effective);
+        $("settingsSyncResult").textContent = `当前编辑：集群 ${scope}（保存写入覆写 r${res.revision}）`;
+      }
+      state.tabLoadedAt.settings = Date.now();
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      throw err;
+    } finally {
+      req.finish();
+      if (needMask && req.isCurrent()) setPaneLoading("tab-settings", false);
     }
   }
 
@@ -3050,10 +3268,27 @@ tbody tr:last-child td { border-bottom: none; }
     $("aiIgnoredWrap").classList.toggle("hidden", !ignored.length);
     $("aiIgnoredList").innerHTML = ignored.map((d) => `<span class="ignored-chip" data-unignore-ai="${esc(d)}">${esc(d)} ↺</span>`).join("");
   }
-  async function loadAiRoutes() {
-    const res = await api("/api/ai-routes");
-    state.aiData = res.ai_routes || { domains: {}, ignored: [] };
-    renderAiRoutesView();
+  async function loadAiRoutes(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    const hasCache = Boolean(state.tabLoadedAt.ai);
+    if (hasCache) renderAiRoutesView();
+    if (!force && hasCache && isTabFresh("ai")) return;
+    const needMask = !hasCache;
+    if (needMask) setPaneLoading("tab-ai", true);
+    const req = beginRequest("ai");
+    try {
+      const res = await api("/api/ai-routes", { signal: req.signal });
+      if (!req.isCurrent()) return;
+      state.aiData = res.ai_routes || { domains: {}, ignored: [] };
+      state.tabLoadedAt.ai = Date.now();
+      renderAiRoutesView();
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      throw err;
+    } finally {
+      req.finish();
+      if (needMask && req.isCurrent()) setPaneLoading("tab-ai", false);
+    }
   }
 
   // Notify Providers
@@ -3071,17 +3306,33 @@ tbody tr:last-child td { border-bottom: none; }
       b.classList.toggle("active", b.dataset.provider === provider);
     });
   }
-  async function loadNotify() {
-    state.ntUserPicked = false;
-    const res = await api("/api/notify");
-    state.notify = res.notify;
-    if (!state.ntUserPicked) {
-      $("ntProvider").value = res.notify.provider || "none";
-      renderNotifyFields($("ntProvider").value);
+  async function loadNotify(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    const hasCache = Boolean(state.notify);
+    if (!force && hasCache && isTabFresh("notify")) return;
+    if (!force) state.ntUserPicked = false;
+    const needMask = !hasCache;
+    if (needMask) setPaneLoading("tab-access", true);
+    const req = beginRequest("notify");
+    try {
+      const res = await api("/api/notify", { signal: req.signal });
+      if (!req.isCurrent()) return;
+      state.notify = res.notify;
+      state.tabLoadedAt.notify = Date.now();
+      if (!state.ntUserPicked) {
+        $("ntProvider").value = res.notify.provider || "none";
+        renderNotifyFields($("ntProvider").value);
+      }
+      $("ntStatus").textContent = res.notify.configured
+        ? `已配置 (${res.notify.provider}): ${res.notify.masked_target}`
+        : "当前未配置告警通知渠道";
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      throw err;
+    } finally {
+      req.finish();
+      if (needMask && req.isCurrent()) setPaneLoading("tab-access", false);
     }
-    $("ntStatus").textContent = res.notify.configured
-      ? `已配置 (${res.notify.provider}): ${res.notify.masked_target}`
-      : "当前未配置告警通知渠道";
   }
 
   // Subscriptions
@@ -3159,15 +3410,35 @@ tbody tr:last-child td { border-bottom: none; }
       </tr>`;
     }).join("");
   }
-  async function loadSubscriptions() {
-    const [res, cgRes] = await Promise.all([
-      api("/api/subscriptions"),
-      api("/api/client-gateway").catch(() => null),
-    ]);
-    state.subs = res;
-    if (cgRes) state.clientGw = cgRes;
-    renderSubsView();
-    renderClientGwView();
+  async function loadSubscriptions(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    const hasCache = Boolean(state.subs);
+    if (hasCache) {
+      renderSubsView();
+      renderClientGwView();
+    }
+    if (!force && hasCache && isTabFresh("subs")) return;
+    const needMask = !hasCache;
+    if (needMask) setPaneLoading("tab-subs", true);
+    const req = beginRequest("subs");
+    try {
+      const [res, cgRes] = await Promise.all([
+        api("/api/subscriptions", { signal: req.signal }),
+        api("/api/client-gateway", { signal: req.signal }).catch(() => null),
+      ]);
+      if (!req.isCurrent()) return;
+      state.subs = res;
+      if (cgRes) state.clientGw = cgRes;
+      state.tabLoadedAt.subs = Date.now();
+      renderSubsView();
+      renderClientGwView();
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      throw err;
+    } finally {
+      req.finish();
+      if (needMask && req.isCurrent()) setPaneLoading("tab-subs", false);
+    }
   }
 
   // Region Rules
@@ -3239,40 +3510,69 @@ tbody tr:last-child td { border-bottom: none; }
 
     if (!rules.length) $("rrFormCard").classList.remove("hidden");
   }
-  async function loadRegionRules() {
-    const res = await api("/api/region-rules");
-    state.regionZones = res.zones || [];
-    state.regionRules = res.rules || [];
-    renderRegionRulesView();
+  async function loadRegionRules(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    const hasCache = Boolean(state.tabLoadedAt.regions);
+    if (hasCache) renderRegionRulesView();
+    if (!force && hasCache && isTabFresh("regions")) return;
+    const needMask = !hasCache;
+    if (needMask) setPaneLoading("tab-regions", true);
+    const req = beginRequest("regions");
+    try {
+      const res = await api("/api/region-rules", { signal: req.signal });
+      if (!req.isCurrent()) return;
+      state.regionZones = res.zones || [];
+      state.regionRules = res.rules || [];
+      state.tabLoadedAt.regions = Date.now();
+      renderRegionRulesView();
+    } catch (err) {
+      if (isAbortError(err) || !req.isCurrent()) return;
+      throw err;
+    } finally {
+      req.finish();
+      if (needMask && req.isCurrent()) setPaneLoading("tab-regions", false);
+    }
   }
 
   // Tab Navigation
   async function switchTab(tab, opts = {}) {
     if (!TAB_META[tab]) tab = "fleet";
+    const force = Boolean(opts.force);
+    state.navSeq += 1;
     state.tab = tab;
     if (opts.clusterId) state.selectedCluster = opts.clusterId;
     if (opts.subTab && VALID_SUBTABS.includes(opts.subTab)) state.detailSubTab = opts.subTab;
     if (tab !== "detail") stopDetailPolling();
+    abortTabChannels(TAB_CHANNELS[tab] || []);
 
     document.querySelectorAll("#navBar [data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    Object.keys(TAB_META).forEach((t) => $(`tab-${t}`).classList.toggle("hidden", t !== tab));
+    Object.keys(TAB_META).forEach((t) => {
+      const el = $(`tab-${t}`);
+      el.classList.toggle("hidden", t !== tab);
+      if (t !== tab) el.classList.remove("pane-loading");
+    });
     renderSidebarClusters();
     updateTopbarMeta();
     closeSidebarMobile();
     if (!opts.fromHash) syncHash(Boolean(opts.replaceHash));
 
-    if (tab === "fleet") await refreshFleet();
-    if (tab === "detail") {
-      switchDetailSubTab(state.detailSubTab, false);
-      await loadClusterDetail(false);
-      if (state.detailSubTab === "logs") await fetchLogsForCurrent();
-      startDetailPolling();
+    try {
+      if (tab === "fleet") await refreshFleet({ force });
+      if (tab === "detail") {
+        switchDetailSubTab(state.detailSubTab, false);
+        await loadClusterDetail(false, { force });
+        if (state.detailSubTab === "logs" && state.tab === "detail") await fetchLogsForCurrent();
+        if (state.tab === "detail") startDetailPolling();
+      }
+      if (tab === "subs") await loadSubscriptions({ force });
+      if (tab === "regions") await loadRegionRules({ force });
+      if (tab === "settings") await loadSettings({ force });
+      if (tab === "ai") await loadAiRoutes({ force });
+      if (tab === "access") await loadNotify({ force });
+    } catch (err) {
+      if (isAbortError(err)) return;
+      throw err;
     }
-    if (tab === "subs") await loadSubscriptions();
-    if (tab === "regions") await loadRegionRules();
-    if (tab === "settings") await loadSettings();
-    if (tab === "ai") await loadAiRoutes();
-    if (tab === "access") await loadNotify();
   }
 
   // Command Palette (Cmd+K / Ctrl+K)
@@ -3296,7 +3596,7 @@ tbody tr:last-child td { border-bottom: none; }
     items.push(
       { group: "快捷操作", label: "切换亮 / 暗主题", hint: "Theme", run: () => applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark") },
       { group: "快捷操作", label: "切换强调配色", hint: "Accent", run: () => { const cur = document.documentElement.getAttribute("data-accent") || "indigo"; applyAccent(ACCENTS[(ACCENTS.indexOf(cur) + 1) % ACCENTS.length]); } },
-      { group: "快捷操作", label: "刷新当前视图", hint: "Reload", run: () => switchTab(state.tab, { fromHash: true }).then(() => toast("已刷新", "ok")) },
+      { group: "快捷操作", label: "刷新当前视图", hint: "Reload", run: () => switchTab(state.tab, { fromHash: true, force: true }).then(() => toast("已刷新", "ok")) },
     );
     return items;
   }
@@ -3342,13 +3642,14 @@ tbody tr:last-child td { border-bottom: none; }
       $("userAvatar").textContent = String(state.username).charAt(0).toUpperCase();
       $("loginView").classList.add("hidden");
       $("appView").classList.remove("hidden");
-      await refreshFleet();
-      api("/api/ai-routes").then((r) => {
+      await refreshFleet({ force: true });
+      const aiPrefetchReq = beginRequest("ai");
+      api("/api/ai-routes", { signal: aiPrefetchReq.signal }).then((r) => {
+        if (!aiPrefetchReq.isCurrent()) return;
         state.aiData = r.ai_routes || { domains: {}, ignored: [] };
-        const n = Object.keys(state.aiData.domains || {}).length;
-        $("navAiBadge").textContent = n;
-        $("navAiBadge").classList.toggle("hidden", !n);
-      }).catch(() => {});
+        state.tabLoadedAt.ai = Date.now();
+        renderAiRoutesView();
+      }).catch(() => {}).finally(() => aiPrefetchReq.finish());
       const route = parseHash();
       if (route.tab !== "fleet") {
         await switchTab(route.tab, { clusterId: route.cid, subTab: route.sub, fromHash: true });
@@ -3409,10 +3710,13 @@ tbody tr:last-child td { border-bottom: none; }
     const icon = $("refreshIcon");
     icon.classList.add("spin");
     try {
-      await switchTab(state.tab, { fromHash: true });
+      await switchTab(state.tab, { fromHash: true, force: true });
       toast("已刷新", "ok");
-    } catch (err) { toast(err.message, "err"); }
-    finally { icon.classList.remove("spin"); }
+    } catch (err) {
+      if (!isAbortError(err)) toast(err.message, "err");
+    } finally {
+      icon.classList.remove("spin");
+    }
   });
   $("logoutBtn").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
@@ -3493,11 +3797,8 @@ tbody tr:last-child td { border-bottom: none; }
       else if (!$("pwdModal").classList.contains("hidden")) $("pwdModal").classList.add("hidden");
     }
   });
-  window.addEventListener("hashchange", () => {
-    if ($("appView").classList.contains("hidden")) return;
-    const r = parseHash();
-    switchTab(r.tab, { clusterId: r.cid, subTab: r.sub, fromHash: true }).catch((err) => toast(err.message, "err"));
-  });
+  window.addEventListener("hashchange", handleRouteChange);
+  window.addEventListener("popstate", handleRouteChange);
 
   // Global delegation for copy & calibrate
   document.addEventListener("click", (e) => {
@@ -3527,7 +3828,7 @@ tbody tr:last-child td { border-bottom: none; }
         try {
           await api(`/api/clusters/${encodeURIComponent(cid)}/maintenance`, { method: "POST", body: { maintenance_muted: !muted } });
           toast(!muted ? `已静默 ${cid}` : `已恢复 ${cid} 告警`, "ok");
-          await refreshFleet();
+          await refreshFleet({ force: true });
         } catch (err) { toast(err.message, "err"); }
       });
       return;
@@ -3546,8 +3847,9 @@ tbody tr:last-child td { border-bottom: none; }
         try {
           await api(`/api/clusters/${encodeURIComponent(cid)}`, { method: "DELETE" });
           toast(`已移除 ${cid}`, "ok");
+          delete state.detailCache[cid];
           if (state.selectedCluster === cid) state.selectedCluster = "";
-          await refreshFleet();
+          await refreshFleet({ force: true });
         } catch (err) { toast(err.message, "err"); }
       });
       return;
@@ -3645,7 +3947,7 @@ tbody tr:last-child td { border-bottom: none; }
           body: { maintenance_muted: $("detailMutedChk").checked, offline_grace_sec: Number($("detailGraceInput").value) || 120 },
         });
         toast("已保存维护策略", "ok");
-        await refreshFleet();
+        await refreshFleet({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3671,7 +3973,7 @@ tbody tr:last-child td { border-bottom: none; }
         await api(`/api/clusters/${encodeURIComponent(cid)}/ledger`, { method: "POST", body: payload });
         $("ledgerModal").classList.add("hidden");
         toast(`已校准 ${cid}:${node_id} 流量配额`, "ok");
-        await Promise.all([refreshFleet(), state.tab === "detail" ? loadClusterDetail(false) : Promise.resolve()]);
+        await Promise.all([refreshFleet({ force: true }), state.tab === "detail" ? loadClusterDetail(false, { force: true }) : Promise.resolve()]);
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3821,7 +4123,7 @@ tbody tr:last-child td { border-bottom: none; }
         $("rrNote").value = "";
         $("rrFormCard").classList.add("hidden");
         toast(`已保存 ${res.count} 条区域分流规则（5 分钟内自动热更新）`, "ok");
-        await loadRegionRules();
+        await loadRegionRules({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3835,7 +4137,7 @@ tbody tr:last-child td { border-bottom: none; }
       try {
         await api(`/api/region-rules/${encodeURIComponent(dom)}`, { method: "DELETE" });
         toast(`已删除规则 ${dom}`, "ok");
-        await loadRegionRules();
+        await loadRegionRules({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3883,7 +4185,8 @@ tbody tr:last-child td { border-bottom: none; }
       try {
         await api(`/api/settings/clusters/${encodeURIComponent(cid)}`, { method: "DELETE" });
         toast(`已恢复 ${cid} 继承全局配置`, "ok");
-        await loadSettings();
+        delete state.settingsCache[cid];
+        await loadSettings({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3918,6 +4221,8 @@ tbody tr:last-child td { border-bottom: none; }
           : (res.sync ? `${res.sync.cluster_id}:${res.sync.ok ? "ok" : res.sync.error}` : "ok");
         state.settingsBaseline = snapshotSettingsForm();
         updateSettingsDirty();
+        delete state.settingsCache[scope];
+        if (scope === "__global__") state.settingsCache = {};
         $("settingsSyncResult").textContent = "同步结果: " + summary;
         toast("配置已保存并下发", "ok");
       } catch (err) { toast(err.message, "err"); }
@@ -3945,7 +4250,7 @@ tbody tr:last-child td { border-bottom: none; }
         });
         $("aiDomain").value = "";
         toast("AI 路由已保存并推送", "ok");
-        await loadAiRoutes();
+        await loadAiRoutes({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3962,7 +4267,7 @@ tbody tr:last-child td { border-bottom: none; }
       try {
         await api("/api/ai-routes/upsert", { method: "POST", body: { domain: dom, route: info.route, locked: nextLocked } });
         toast(nextLocked ? `已锁定 ${dom}` : `已解锁 ${dom}`, "ok");
-        await loadAiRoutes();
+        await loadAiRoutes({ force: true });
       } catch (err) { toast(err.message, "err"); }
       finally { lockBtn.disabled = false; }
       return;
@@ -3976,7 +4281,7 @@ tbody tr:last-child td { border-bottom: none; }
       try {
         await api(`/api/ai-routes/${encodeURIComponent(dom)}`, { method: "DELETE" });
         toast("已删除并推送", "ok");
-        await loadAiRoutes();
+        await loadAiRoutes({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -3986,7 +4291,7 @@ tbody tr:last-child td { border-bottom: none; }
     try {
       await api("/api/ai-routes/unignore", { method: "POST", body: { domain: chip.dataset.unignoreAi } });
       toast(`已恢复纳管 ${chip.dataset.unignoreAi}`, "ok");
-      await loadAiRoutes();
+      await loadAiRoutes({ force: true });
     } catch (err) { toast(err.message, "err"); }
   });
 
@@ -4013,7 +4318,7 @@ tbody tr:last-child td { border-bottom: none; }
         $("ncOutput").classList.remove("hidden");
         $("ncCopyTomlBtn").classList.remove("hidden");
         toast(`已创建集群 ${res.cluster_id}`, "ok");
-        await refreshFleet();
+        await refreshFleet({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });
@@ -4039,7 +4344,7 @@ tbody tr:last-child td { border-bottom: none; }
         const res = await api("/api/notify", { method: "POST", body });
         state.notify = res.notify;
         toast("告警渠道已加密保存", "ok");
-        await loadNotify();
+        await loadNotify({ force: true });
       } catch (err) { toast(err.message, "err"); }
     });
   });

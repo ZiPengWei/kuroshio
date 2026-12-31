@@ -100,6 +100,8 @@ pub struct DashboardSnapshot {
     pub traffic: TrafficSnapshot,
     pub vps_ledger: Vec<VpsTrafficNode>,
     pub hub_configured: bool,
+    pub hub_is_hub: bool,
+    pub hub_source_host: String,
     pub hub_web_url: String,
     pub proxy_mode: String,
     pub takeover_mode: String,
@@ -215,14 +217,25 @@ impl DesktopEngine {
         let tun_mode = normalize_tun_mode(&cfg.tun_mode).to_string();
         let system_proxy = cfg.system_proxy;
         let tun_enabled = cfg.tun_enabled;
-        let (hub_configured, hub_web_url, vps_ledger) = if subscription.is_kuroshio {
-            let configured =
-                !cfg.hub.console_base_url.is_empty() && !cfg.hub.api_bearer_token.is_empty();
-            let web_url = cfg.hub.web_console_url.clone();
-            (configured, web_url, self.ledger_cache.read().clone())
-        } else {
-            (false, String::new(), Vec::new())
-        };
+        let (hub_configured, hub_is_hub, hub_source_host, hub_web_url, vps_ledger) =
+            if subscription.is_kuroshio {
+                let configured =
+                    !cfg.hub.console_base_url.is_empty() && !cfg.hub.api_bearer_token.is_empty();
+                let source_host = url::Url::parse(&cfg.hub.console_base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                let web_url = cfg.hub.web_console_url.clone();
+                (
+                    configured,
+                    cfg.hub.is_hub,
+                    source_host,
+                    web_url,
+                    self.ledger_cache.read().clone(),
+                )
+            } else {
+                (false, false, String::new(), String::new(), Vec::new())
+            };
         drop(cfg);
         DashboardSnapshot {
             mihomo: self.mihomo.status(),
@@ -230,6 +243,8 @@ impl DesktopEngine {
             traffic: self.sampler.snapshot(),
             vps_ledger,
             hub_configured,
+            hub_is_hub,
+            hub_source_host,
             hub_web_url,
             proxy_mode,
             takeover_mode,
@@ -853,6 +868,17 @@ impl DesktopEngine {
         Some(self.refresh_profile(&due_id).await)
     }
 
+    fn find_profile_id_by_url(profiles: &[ProfileItem], target_url: &str) -> Option<String> {
+        let trimmed = target_url.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        profiles
+            .iter()
+            .find(|p| p.url.trim() == trimmed)
+            .map(|p| p.id.clone())
+    }
+
     pub async fn import_hub_config_json(&self, raw_json: &str) -> Result<String, String> {
         let hub_cfg = parse_and_validate_hub_json(raw_json)?;
         let sub_url = hub_cfg.sub_url_cf.clone();
@@ -861,26 +887,55 @@ impl DesktopEngine {
         } else {
             hub_cfg.cluster_label.clone()
         };
-        {
+        let existing_id = {
             let mut g = self.cfg.write();
             g.hub = hub_cfg;
+            let matched = Self::find_profile_id_by_url(&g.profiles, &sub_url);
+            if let Some(ref pid) = matched {
+                g.active_profile_id = Some(pid.clone());
+            }
             save_config(&g)?;
-        }
+            matched
+        };
         let mut msg = "已保存 Hub 网关接入凭据".to_string();
         if !sub_url.is_empty() {
-            match self.import_profile_url(&label, &sub_url).await {
-                Ok(item) => {
-                    let _ = self.reload_active_profile().await;
-                    msg = format!("已接入 Hub 并启用融合订阅（{} 节点）", item.node_count);
+            if let Some(pid) = existing_id {
+                match self.refresh_profile(&pid).await {
+                    Ok(item) => {
+                        msg = format!("已接入 Hub 并刷新现有融合订阅（{} 节点）", item.node_count);
+                    }
+                    Err(e) => {
+                        msg = format!("Hub 凭据已保存，但刷新现有融合订阅失败：{}", e);
+                    }
                 }
-                Err(e) => {
-                    msg = format!("Hub 凭据已保存，但拉取融合订阅失败：{}", e);
+            } else {
+                match self.import_profile_url(&label, &sub_url).await {
+                    Ok(item) => {
+                        let _ = self.reload_active_profile().await;
+                        msg = format!("已接入 Hub 并启用融合订阅（{} 节点）", item.node_count);
+                    }
+                    Err(e) => {
+                        msg = format!("Hub 凭据已保存，但拉取融合订阅失败：{}", e);
+                    }
                 }
             }
         }
         let _ = self.fetch_vps_ledger().await;
         self.push_log("info", "hub", msg.clone());
         Ok(msg)
+    }
+
+    pub async fn refresh_vps_ledger_if_configured(&self) {
+        if !self.active_subscription_info().is_kuroshio {
+            return;
+        }
+        let configured = {
+            let g = self.cfg.read();
+            !g.hub.console_base_url.is_empty() && !g.hub.api_bearer_token.is_empty()
+        };
+        if configured {
+            let _ = self.fetch_vps_ledger().await;
+        }
     }
 
     pub async fn fetch_vps_ledger(&self) -> Result<Vec<VpsTrafficNode>, String> {
@@ -1107,6 +1162,7 @@ proxy-groups:
             id: "jp:hk1".to_string(),
             label: "[JP] HK1".to_string(),
             cluster_id: "jp".to_string(),
+            cluster_label: "日本原生主力".to_string(),
             mode: "monthly".to_string(),
             quota_gb: 1.0,
             used_gb: 0.4,
@@ -1158,5 +1214,63 @@ proxy-groups:
         let mut disabled = base.clone();
         disabled.update_interval_hours = 0;
         assert!(!DesktopEngine::is_profile_refresh_due(&disabled, 10_000 + 100 * 3600));
+    }
+
+    #[test]
+    fn dashboard_snapshot_reports_single_cluster_hub_source_and_dedups_profile_url() {
+        use crate::config::HubClientConfig;
+
+        let prof_name = format!(
+            "synthetic-hub-{}.yaml",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        );
+        let hub_yaml = "proxies:\n  - name: \"[JP] node\"\n    type: vless\n    server: 198.51.100.1\n    port: 443\nproxy-groups:\n  - name: \"🚀 节点选择\"\n    type: select\n    proxies:\n      - \"🇯🇵 日本专区\"\n      - \"🇺🇸 美国专区\"\n  - name: \"🇯🇵 日本专区\"\n    type: select\n    proxies:\n      - \"[JP] node\"\n  - name: \"🇺🇸 美国专区\"\n    type: select\n    proxies:\n      - \"[JP] node\"\n";
+        let real_prof_dir = crate::platform::profiles_dir();
+        let _ = fs::create_dir_all(&real_prof_dir);
+        let real_prof_path = real_prof_dir.join(&prof_name);
+        fs::write(&real_prof_path, hub_yaml).unwrap();
+
+        let engine = DesktopEngine::new();
+        let hub_sub_url = "https://hub.example.invalid/sub/synthetic-tok/clash.yaml";
+        {
+            let mut g = engine.cfg.write();
+            g.hub = HubClientConfig {
+                is_hub: false,
+                console_base_url: "https://edge.example.invalid/console".to_string(),
+                api_bearer_token: "synthetic-token".to_string(),
+                ..HubClientConfig::default()
+            };
+            g.profiles = vec![ProfileItem {
+                id: "synthetic-hub".to_string(),
+                name: "Kuroshio-Hub.yaml".to_string(),
+                kind: "hub".to_string(),
+                url: hub_sub_url.to_string(),
+                file_name: prof_name.clone(),
+                updated_at: 0,
+                update_interval_hours: 4,
+                is_hub: true,
+                subscription_kind: SubscriptionKind::KuroshioHub,
+                merge_yaml: String::new(),
+                script_js: String::new(),
+                node_count: 1,
+            }];
+            g.active_profile_id = Some("synthetic-hub".to_string());
+        }
+
+        let snap = engine.dashboard_snapshot();
+        assert!(snap.subscription.is_hub);
+        assert!(snap.hub_configured);
+        assert!(!snap.hub_is_hub);
+        assert_eq!(snap.hub_source_host, "edge.example.invalid");
+
+        let found = DesktopEngine::find_profile_id_by_url(&engine.cfg.read().profiles, hub_sub_url);
+        assert_eq!(found.as_deref(), Some("synthetic-hub"));
+        let not_found = DesktopEngine::find_profile_id_by_url(
+            &engine.cfg.read().profiles,
+            "https://other.example.invalid/sub.yaml",
+        );
+        assert!(not_found.is_none());
+
+        let _ = fs::remove_file(&real_prof_path);
     }
 }
