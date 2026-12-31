@@ -475,6 +475,42 @@ def _load_cn_isp_targets(rt: Dict[str, Any], state_dir: Path) -> Any:
     return cn_targets
 
 
+def select_active_relay(
+    relays: List[Dict[str, Any]],
+    states: Dict[str, Dict[str, Any]],
+    prev_active: str = "",
+) -> Tuple[Dict[str, Any], str, bool]:
+    """Select active relay from probe states.
+
+    Returns (chosen_relay, relay_mode, all_down). When every relay is unreachable
+    simultaneously (likely local egress jitter), keep prev_active and set all_down=True
+    so callers skip DNS flipping and false failover alerts.
+    """
+    healthy_clean = [
+        r for r in relays
+        if states[r["id"]]["ok"] and not states[r["id"]]["throttled"] and not states[r["id"]]["high_loss"]
+    ]
+    healthy_fast = healthy_clean or [
+        r for r in relays if states[r["id"]]["ok"] and not states[r["id"]]["throttled"]
+    ]
+    healthy_any = [r for r in relays if states[r["id"]]["ok"]]
+
+    if healthy_fast:
+        chosen = healthy_fast[0]
+        relay_mode = "ai-exclusive" if bool(chosen.get("ai_exclusive", False)) else "normal"
+        return chosen, relay_mode, False
+
+    if healthy_any:
+        chosen = max(
+            healthy_any,
+            key=lambda r: (float(states[r["id"]].get("bw_mbps") or 0.0), -int(r.get("priority", 10))),
+        )
+        return chosen, "throttled", False
+
+    kept = next((r for r in relays if r["id"] == prev_active), relays[0])
+    return kept, "throttled", True
+
+
 def _append_watchdog_log(log_line: str) -> None:
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -557,6 +593,12 @@ def main() -> int:
 
         tcp443_ok, rtt_443 = tcp_rtt_ms(ip4, 443)
         tcp_dir_ok, rtt_dir = tcp_rtt_ms(ip4, dport)
+        if not tcp443_ok or not tcp_dir_ok:
+            time.sleep(1.0)
+            if not tcp443_ok:
+                tcp443_ok, rtt_443 = tcp_rtt_ms(ip4, 443)
+            if not tcp_dir_ok:
+                tcp_dir_ok, rtt_dir = tcp_rtt_ms(ip4, dport)
         rtt_ms = rtt_443 if tcp443_ok else rtt_dir
 
         quic_ok = False
@@ -714,34 +756,22 @@ def main() -> int:
             "netstat_ts": int(netstat.get("ts", prev_r.get("netstat_ts", 0))),
         }
 
-    # Pick highest-priority healthy, unthrottled & low-loss relay
-    healthy_clean = [
-        r for r in relays
-        if new_relays[r["id"]]["ok"] and not new_relays[r["id"]]["throttled"] and not new_relays[r["id"]]["high_loss"]
-    ]
-    healthy_fast = healthy_clean or [
-        r for r in relays if new_relays[r["id"]]["ok"] and not new_relays[r["id"]]["throttled"]
-    ]
-    healthy_any = [r for r in relays if new_relays[r["id"]]["ok"]]
-    chosen = (healthy_fast or healthy_any or relays)[0]
+    prev_active = str(prev_state.get("active_relay") or "")
+    prev_mode = prev_state.get("relay_mode")
+    chosen, relay_mode, all_down = select_active_relay(relays, new_relays, prev_active=prev_active)
     active_id = chosen["id"]
-    if not healthy_fast:
-        relay_mode = "throttled"
-    elif bool(chosen.get("ai_exclusive", False)):
-        relay_mode = "ai-exclusive"
-    else:
-        relay_mode = "normal"
 
     update_probe_sentinels(relays, new_relays, active_relay=chosen)
     sync_nft_throttled_sets(relays, new_relays)
-    dns_status = sync_floating_dns(rt, chosen)
+    if all_down:
+        dns_status = f"skipped(all-down;kept={active_id})"
+    else:
+        dns_status = sync_floating_dns(rt, chosen)
 
     cn_targets = _load_cn_isp_targets(rt, state_dir)
     cn_isp_rtt = probe_cn_isp_targets(cn_targets)
 
-    prev_active = prev_state.get("active_relay")
-    prev_mode = prev_state.get("relay_mode")
-    if prev_active and prev_active != active_id:
+    if (not all_down) and prev_active and prev_active != active_id:
         notify(
             rt,
             f"中转主备切换: {prev_active} -> {active_id}",

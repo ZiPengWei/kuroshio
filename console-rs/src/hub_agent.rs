@@ -36,7 +36,64 @@ use url::Url;
 
 const HUB_SYNC_STATE_FILE: &str = "hub-sync-state.json";
 const MAX_BACKOFF_SEC: u64 = 30;
+const MIN_STABLE_SESSION_SECS: u64 = 30;
 const MAX_SUB_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+
+fn next_reconnect_backoff(cur_backoff: u64, connected_secs: u64) -> (u64, u64) {
+    if connected_secs >= MIN_STABLE_SESSION_SECS {
+        (1, 2)
+    } else {
+        let wait = cur_backoff.clamp(1, MAX_BACKOFF_SEC);
+        let next = (wait * 2).min(MAX_BACKOFF_SEC);
+        (wait, next)
+    }
+}
+
+#[cfg(unix)]
+fn configure_hub_tcp_keepalive(stream: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let one: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = 15;
+            let intvl: libc::c_int = 10;
+            let cnt: libc::c_int = 3;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_hub_tcp_keepalive(_stream: &TcpStream) {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HubSyncState {
@@ -469,41 +526,60 @@ async fn handle_rpc(state: Arc<AppState>, op: &str, params: &Value) -> Result<Va
     }
 }
 
-async fn run_single_session(state: Arc<AppState>, tls: &TlsConnector) -> Result<(), String> {
+async fn run_single_session(state: Arc<AppState>, tls: &TlsConnector) -> (u64, Result<(), String>) {
     let hub = &state.cfg.hub;
-    let (ws_url, host, port) = build_hub_ws_url(&hub.url, &hub.cluster_id)?;
-    let token = read_text_trimmed(&hub.token_file)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Hub Agent Token 文件为空或不存在: {}", hub.token_file))?;
+    let (ws_url, host, port) = match build_hub_ws_url(&hub.url, &hub.cluster_id) {
+        Ok(v) => v,
+        Err(e) => return (0, Err(e)),
+    };
+    let Some(token) = read_text_trimmed(&hub.token_file).filter(|s| !s.is_empty()) else {
+        return (
+            0,
+            Err(format!("Hub Agent Token 文件为空或不存在: {}", hub.token_file)),
+        );
+    };
 
-    let tcp = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| format!("连接 {host}:{port} 超时"))?
-        .map_err(|e| format!("连接 {host}:{port} 失败: {e}"))?;
+    let tcp = match tokio::time::timeout(Duration::from_secs(12), TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return (0, Err(format!("连接 {host}:{port} 失败: {e}"))),
+        Err(_) => return (0, Err(format!("连接 {host}:{port} 超时"))),
+    };
     let _ = tcp.set_nodelay(true);
+    configure_hub_tcp_keepalive(&tcp);
 
-    let server_name =
-        ServerName::try_from(host.clone()).map_err(|_| format!("非法 TLS 主机名: {host}"))?;
-    let tls_stream = tokio::time::timeout(Duration::from_secs(12), tls.connect(server_name, tcp))
-        .await
-        .map_err(|_| "TLS 握手超时".to_string())?
-        .map_err(|e| format!("TLS 握手失败: {e}"))?;
+    let server_name = match ServerName::try_from(host.clone()) {
+        Ok(s) => s,
+        Err(_) => return (0, Err(format!("非法 TLS 主机名: {host}"))),
+    };
+    let tls_stream = match tokio::time::timeout(Duration::from_secs(12), tls.connect(server_name, tcp)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return (0, Err(format!("TLS 握手失败: {e}"))),
+        Err(_) => return (0, Err("TLS 握手超时".to_string())),
+    };
 
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| format!("构造 WS 请求失败: {e}"))?;
-    let auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| "Agent Token 含非法字符".to_string())?;
+    let mut req = match ws_url.into_client_request() {
+        Ok(r) => r,
+        Err(e) => return (0, Err(format!("构造 WS 请求失败: {e}"))),
+    };
+    let auth_val = match HeaderValue::from_str(&format!("Bearer {token}")) {
+        Ok(v) => v,
+        Err(_) => return (0, Err("Agent Token 含非法字符".to_string())),
+    };
     req.headers_mut().insert("Authorization", auth_val);
 
-    let (ws_stream, _) = tokio::time::timeout(
+    let (ws_stream, _) = match tokio::time::timeout(
         Duration::from_secs(12),
         tokio_tungstenite::client_async_with_config(req, tls_stream, None),
     )
     .await
-    .map_err(|_| "WebSocket 握手超时".to_string())?
-    .map_err(|e| format!("WebSocket 握手失败: {e}"))?;
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return (0, Err(format!("WebSocket 握手失败: {e}"))),
+        Err(_) => return (0, Err("WebSocket 握手超时".to_string())),
+    };
 
+    let connected_at = std::time::Instant::now();
+    let mut last_inbound = std::time::Instant::now();
     eprintln!(
         "kuroshio-hub-agent: connected to wss://{}:{}/agent/ws?cluster_id={}",
         host, port, hub.cluster_id
@@ -511,11 +587,12 @@ async fn run_single_session(state: Arc<AppState>, tls: &TlsConnector) -> Result<
 
     let (mut sink, mut stream) = ws_stream.split();
     let hello = build_hello_or_heartbeat(&state, "hello");
-    sink.send(Message::Text(hello.to_string().into()))
-        .await
-        .map_err(|e| format!("发送 hello 失败: {e}"))?;
+    if let Err(e) = sink.send(Message::Text(hello.to_string().into())).await {
+        return (connected_at.elapsed().as_secs(), Err(format!("发送 hello 失败: {e}")));
+    }
 
     let hb_secs = hub.heartbeat_sec.clamp(10, 300);
+    let read_idle_limit = Duration::from_secs(hb_secs * 2 + 15);
     let mut hb_timer = tokio::time::interval(Duration::from_secs(hb_secs));
     hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     hb_timer.tick().await; // 跳过首 tick（刚发过 hello）
@@ -525,22 +602,32 @@ async fn run_single_session(state: Arc<AppState>, tls: &TlsConnector) -> Result<
     loop {
         tokio::select! {
             _ = hb_timer.tick() => {
+                if last_inbound.elapsed() > read_idle_limit {
+                    return (
+                        connected_at.elapsed().as_secs(),
+                        Err("Hub WebSocket 长期无响应（心跳超时）".to_string()),
+                    );
+                }
                 let hb = build_hello_or_heartbeat(&state, "heartbeat");
-                sink.send(Message::Text(hb.to_string().into()))
-                    .await
-                    .map_err(|e| format!("发送 heartbeat 失败: {e}"))?;
+                if let Err(e) = sink.send(Message::Text(hb.to_string().into())).await {
+                    return (connected_at.elapsed().as_secs(), Err(format!("发送 heartbeat 失败: {e}")));
+                }
+                if let Err(e) = sink.send(Message::Text(r#"{"type":"ping"}"#.to_string().into())).await {
+                    return (connected_at.elapsed().as_secs(), Err(format!("发送 ping 失败: {e}")));
+                }
             }
             Some(out_msg) = rx.recv() => {
-                sink.send(Message::Text(out_msg.into()))
-                    .await
-                    .map_err(|e| format!("发送 RPC 响应失败: {e}"))?;
+                if let Err(e) = sink.send(Message::Text(out_msg.into())).await {
+                    return (connected_at.elapsed().as_secs(), Err(format!("发送 RPC 响应失败: {e}")));
+                }
             }
             incoming = stream.next() => {
                 let Some(frame) = incoming else {
-                    return Err("WebSocket 连接已由远端关闭".to_string());
+                    return (connected_at.elapsed().as_secs(), Err("WebSocket 连接已由远端关闭".to_string()));
                 };
-                match frame.map_err(|e| format!("读取 WS 帧失败: {e}"))? {
-                    Message::Text(txt) => {
+                match frame {
+                    Ok(Message::Text(txt)) => {
+                        last_inbound = std::time::Instant::now();
                         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                             continue;
                         };
@@ -563,13 +650,20 @@ async fn run_single_session(state: Arc<AppState>, tls: &TlsConnector) -> Result<
                             });
                         }
                     }
-                    Message::Ping(data) => {
+                    Ok(Message::Ping(data)) => {
+                        last_inbound = std::time::Instant::now();
                         let _ = sink.send(Message::Pong(data)).await;
                     }
-                    Message::Close(_) => {
-                        return Err("收到 WebSocket Close 帧".to_string());
+                    Ok(Message::Pong(_)) => {
+                        last_inbound = std::time::Instant::now();
                     }
-                    _ => {}
+                    Ok(Message::Close(_)) => {
+                        return (connected_at.elapsed().as_secs(), Err("收到 WebSocket Close 帧".to_string()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return (connected_at.elapsed().as_secs(), Err(format!("读取 WS 帧失败: {e}")));
+                    }
                 }
             }
         }
@@ -587,14 +681,16 @@ pub fn spawn_hub_agent(state: Arc<AppState>) {
         };
         let mut backoff = 2u64;
         loop {
-            match run_single_session(Arc::clone(&state), &tls).await {
-                Ok(()) => backoff = 2,
+            let (connected_secs, res) = run_single_session(Arc::clone(&state), &tls).await;
+            let (wait_sec, next_backoff) = next_reconnect_backoff(backoff, connected_secs);
+            backoff = next_backoff;
+            match res {
+                Ok(()) => {}
                 Err(err) => {
-                    eprintln!("kuroshio-hub-agent: disconnected ({err}), retrying in {backoff}s");
+                    eprintln!("kuroshio-hub-agent: disconnected ({err}), retrying in {wait_sec}s");
                 }
             }
-            tokio::time::sleep(Duration::from_secs(backoff)).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF_SEC);
+            tokio::time::sleep(Duration::from_secs(wait_sec)).await;
         }
     });
 }
@@ -617,6 +713,18 @@ mod tests {
         assert_eq!(u, "wss://hub.example.invalid/agent/ws?cluster_id=jp");
         assert_eq!(h, "hub.example.invalid");
         assert_eq!(p, 443);
+    }
+
+    #[test]
+    fn resets_reconnect_backoff_after_stable_session() {
+        // 稳定长连接（>=30s，例如 CF 边缘 100min 正常回收）立即重置为 1s 重连
+        assert_eq!(next_reconnect_backoff(30, 6000), (1, 2));
+        assert_eq!(next_reconnect_backoff(16, 30), (1, 2));
+        // 短命失败会话按指数退避并封顶 30s
+        assert_eq!(next_reconnect_backoff(2, 0), (2, 4));
+        assert_eq!(next_reconnect_backoff(4, 5), (4, 8));
+        assert_eq!(next_reconnect_backoff(16, 29), (16, 30));
+        assert_eq!(next_reconnect_backoff(30, 0), (30, 30));
     }
 
     #[tokio::test]

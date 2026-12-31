@@ -59,6 +59,11 @@ export async function buildClusterSyncBundle(
   )
     .bind(clusterId)
     .first<{ revision: number; override_json: string }>();
+  const cRow = await env.DB.prepare(
+    "SELECT region_badge FROM clusters WHERE cluster_id = ?",
+  )
+    .bind(clusterId)
+    .first<{ region_badge: string }>();
 
   let globalRaw: unknown = {};
   let overrideRaw: unknown = {};
@@ -75,7 +80,7 @@ export async function buildClusterSyncBundle(
 
   const globalSettings = normalizePersonalSettings(globalRaw);
   const clusterOverride: PartialClusterOverride = normalizeClusterOverride(overrideRaw);
-  const effective = mergeClusterSettings(globalSettings, clusterOverride);
+  const effective = mergeClusterSettings(globalSettings, clusterOverride, cRow?.region_badge);
 
   const aiRows = await env.DB.prepare(
     "SELECT domain, route, locked, ignored, rtt_ms, process, evidence, winner_reason, bench_json, first_seen, updated_at FROM ai_routes ORDER BY domain ASC",

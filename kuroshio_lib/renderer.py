@@ -1964,8 +1964,8 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "no_tcp": False,
             "use_udp": False,
             "zero_copy": True,
-            "fast_open": True,
-            "tcp_timeout": 3,
+            "fast_open": False,
+            "tcp_timeout": 5,
             "tcp_keepalive": 15,
             "tcp_keepalive_probe": 3,
         },
@@ -2089,7 +2089,7 @@ def render_relay_artifacts(cfg: Dict[str, Any], relay: Dict[str, Any], out_dir: 
             "server_port": 443,
             "uuid": sec["vless_uuid"],
             "flow": "xtls-rprx-vision",
-            "tcp_fast_open": True,
+            "tcp_fast_open": False,
             "tcp_keep_alive": "15s",
             "tcp_keep_alive_interval": "10s",
             "tls": {
@@ -2576,7 +2576,7 @@ journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
     do-tcp: yes
     prefetch: yes
     prefetch-key: yes
-    cache-min-ttl: 180
+    cache-min-ttl: 300
     serve-expired: yes
     serve-expired-ttl: 86400
     serve-expired-reply-ttl: 30
@@ -2773,7 +2773,8 @@ Description=Run Kuroshio AI Egress Warmer every 150s
 [Timer]
 OnBootSec=60s
 OnUnitActiveSec=150s
-RandomizedDelaySec=10s
+RandomizedDelaySec=5s
+AccuracySec=5s
 Persistent=true
 
 [Install]

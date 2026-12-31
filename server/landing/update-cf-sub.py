@@ -411,6 +411,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             cf_rt = rt.setdefault("cloudflare", {})
             for key in ("target_colo", "preferred_seeds_ct", "preferred_seeds_cmcc", "preferred_seeds_cu"):
                 if key in cf_ov and cf_ov[key] not in (None, "", []):
+                    if key == "target_colo":
+                        ov_colo = str(cf_ov[key]).strip().upper()
+                        rt_colo = str(cf_rt.get("target_colo") or "").strip().upper()
+                        if ov_colo == "AUTO" and rt_colo and rt_colo != "AUTO":
+                            continue
                     cf_rt[key] = cf_ov[key]
 
     template_yaml: Optional[str] = None

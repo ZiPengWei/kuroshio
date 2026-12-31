@@ -613,16 +613,36 @@ export function normalizeClusterOverride(raw: unknown): PartialClusterOverride {
   return out;
 }
 
+export function extractColoFromRegionBadge(badge?: string | null): string {
+  const s = String(badge || "").trim().toUpperCase();
+  if (!s || s === "AUTO") return "";
+  const m = s.match(/(?:^|[\s/|_-])([A-Z]{3})$/);
+  if (!m) return "";
+  const code = m[1];
+  return code === "AUTO" ? "" : code;
+}
+
 export function mergeClusterSettings(
   globalSettings: PersonalSettings,
   clusterOverride: PartialClusterOverride,
+  fallbackRegionBadge?: string | null,
 ): PersonalSettings {
+  const cfMerged = { ...globalSettings.cloudflare, ...(clusterOverride.cloudflare ?? {}) };
+  const hasExplicitColo = Boolean(clusterOverride.cloudflare?.target_colo?.trim());
+  if (!hasExplicitColo && globalSettings.cloudflare.target_colo !== "AUTO") {
+    const badgeColo = extractColoFromRegionBadge(
+      clusterOverride.project?.region_badge || fallbackRegionBadge,
+    );
+    if (badgeColo && badgeColo !== globalSettings.cloudflare.target_colo) {
+      cfMerged.target_colo = badgeColo;
+    }
+  }
   const merged: PersonalSettings = {
     routing: { ...globalSettings.routing, ...(clusterOverride.routing ?? {}) },
     client: { ...globalSettings.client, ...(clusterOverride.client ?? {}) },
     anti_cn: { ...globalSettings.anti_cn, ...(clusterOverride.anti_cn ?? {}) },
     telemetry: { ...globalSettings.telemetry, ...(clusterOverride.telemetry ?? {}) },
-    cloudflare: { ...globalSettings.cloudflare, ...(clusterOverride.cloudflare ?? {}) },
+    cloudflare: cfMerged,
     project: { ...globalSettings.project, ...(clusterOverride.project ?? {}) },
   };
   return normalizePersonalSettings(merged);

@@ -95,9 +95,16 @@ class TestTomlCompatAndSchema(unittest.TestCase):
             console_unit = (out / "landing/etc/systemd/system/kuroshio-console.service").read_text(encoding="utf-8")
             self.assertIn("/var/www/kuroshio-site", console_unit)
             for rid in summary["relay_ids"]:
-                self.assertTrue((out / "relays" / rid / "etc/kuroshio-relay/realm.json").is_file())
+                realm_path = out / "relays" / rid / "etc/kuroshio-relay/realm.json"
+                self.assertTrue(realm_path.is_file())
+                realm_cfg = json.loads(realm_path.read_text(encoding="utf-8"))
+                self.assertFalse(realm_cfg["network"]["fast_open"])
+                self.assertEqual(realm_cfg["network"]["tcp_timeout"], 5)
                 self.assertTrue((out / "relays" / rid / "etc/nginx/conf.d/relay-local.conf").is_file())
                 self.assertTrue((out / "relays" / rid / "etc/systemd/system/kuroshio-relay-probe.service").is_file())
+            nat_sb_cfg = json.loads((out / "relays/relay3/etc/sing-box/config.json").read_text(encoding="utf-8"))
+            bridge_out = next(o for o in nat_sb_cfg["outbounds"] if o.get("tag") == "landing-reality-out")
+            self.assertFalse(bridge_out["tcp_fast_open"])
             ccfg = json.loads((out / "landing/etc/kuroshio/console-config.json").read_text(encoding="utf-8"))
             self.assertEqual(ccfg["relays_configured"], 3)
             self.assertEqual(len(ccfg["ledger_nodes"]), 4)
@@ -1351,7 +1358,7 @@ class TestStage1Optimizations(unittest.TestCase):
                 "so-reuseport: yes",
                 "so-rcvbuf: 4m",
                 "so-sndbuf: 4m",
-                "cache-min-ttl: 180",
+                "cache-min-ttl: 300",
                 "prefetch-key: yes",
                 "harden-glue: yes",
                 "hide-identity: yes",
@@ -1371,6 +1378,8 @@ class TestStage1Optimizations(unittest.TestCase):
             self.assertIn("OnFailure=vps-alert@%N.service", warmer_svc)
             self.assertIn("ReadOnlyPaths=/etc/kuroshio /var/lib/kuroshio", warmer_svc)
             self.assertIn("OnUnitActiveSec=150s", warmer_tmr)
+            self.assertIn("RandomizedDelaySec=5s", warmer_tmr)
+            self.assertIn("AccuracySec=5s", warmer_tmr)
 
             sb_oom = (out / "landing/etc/systemd/system/sing-box.service.d/oom.conf").read_text(encoding="utf-8")
             self.assertIn("OOMScoreAdjust=-800", sb_oom)
@@ -2394,6 +2403,102 @@ class TestPersonalSettingsOverlayAndSync(unittest.TestCase):
         self.assertLess(landing_block.index(cleanup_cmd), landing_block.index("sysctl --system"))
         self.assertNotIn("99-idc-", landing_block)
         self.assertNotIn("99-zz-idc-managed-ipv6.conf", landing_block)
+
+    def test_relay_watchdog_select_active_relay_throttled_and_all_down(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "kuroshio_relay_watchdog_select",
+            REPO_ROOT / "server/landing/relay-watchdog.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        relays = [
+            {"id": "hk1", "priority": 1},
+            {"id": "hk2", "priority": 2},
+            {"id": "hk3", "priority": 3},
+        ]
+        # 全部可达但均限速：按实测带宽降序选中 hk2 (4.41 Mbps)，而非优先级更靠前但仅 1.01 Mbps 的 hk1
+        all_throttled = {
+            "hk1": {"ok": True, "throttled": True, "high_loss": False, "bw_mbps": 1.01},
+            "hk2": {"ok": True, "throttled": True, "high_loss": False, "bw_mbps": 4.41},
+            "hk3": {"ok": True, "throttled": True, "high_loss": False, "bw_mbps": 2.10},
+        }
+        chosen, mode, all_down = mod.select_active_relay(relays, all_throttled, prev_active="hk1")
+        self.assertEqual(chosen["id"], "hk2")
+        self.assertEqual(mode, "throttled")
+        self.assertFalse(all_down)
+
+        # 全部同时不可达（落地出口瞬抖）：保留 prev_active 且标记 all_down=True
+        all_dead = {
+            "hk1": {"ok": False, "throttled": True, "high_loss": False, "bw_mbps": 1.01},
+            "hk2": {"ok": False, "throttled": False, "high_loss": False, "bw_mbps": 38.0},
+            "hk3": {"ok": False, "throttled": False, "high_loss": False, "bw_mbps": 14.0},
+        }
+        chosen2, mode2, all_down2 = mod.select_active_relay(relays, all_dead, prev_active="hk2")
+        self.assertEqual(chosen2["id"], "hk2")
+        self.assertEqual(mode2, "throttled")
+        self.assertTrue(all_down2)
+
+    def test_update_cf_sub_auto_override_preserves_explicit_runtime_colo(self) -> None:
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "kuroshio_update_cf_sub_colo",
+            REPO_ROOT / "server/landing/update-cf-sub.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        raw = make_default_config(domain="example.org", relays_count=0, generate_secrets=True)
+        raw["landing"]["public_ipv4"] = "198.51.100.20"
+        raw["cloudflare"]["target_colo"] = "LAX"
+        cfg = normalize_and_validate(raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sub_dir = root / "sub"
+            state_dir.mkdir()
+            sub_dir.mkdir()
+            tmpl_path = root / "clash-template.yaml"
+            from kuroshio_lib.renderer import render_clash_template
+            tmpl_path.write_text(render_clash_template(cfg), encoding="utf-8")
+
+            rt = {
+                "domains": cfg["domains"],
+                "secrets": cfg["secrets"],
+                "landing": cfg["landing"],
+                "cloudflare": {
+                    "target_colo": "LAX",
+                    "preferred_seeds_ct": ["172.64.229.50", "172.64.229.88", "172.64.229.156", "104.18.42.150"],
+                    "preferred_seeds_cmcc": ["104.17.213.216", "172.64.144.141", "104.18.38.98", "162.159.153.4"],
+                    "preferred_seeds_cu": ["172.64.229.97", "104.17.24.10", "172.66.44.10", "172.67.180.50"],
+                },
+                "relays": [],
+                "paths": {"state_dir": str(state_dir), "sub_dir": str(sub_dir), "clash_template": str(tmpl_path)},
+            }
+            rt_path = root / "cluster-runtime.json"
+            rt_path.write_text(json.dumps(rt), encoding="utf-8")
+            (state_dir / "user-settings.json").write_text(
+                json.dumps({"cloudflare": {"target_colo": "AUTO"}}),
+                encoding="utf-8",
+            )
+            (state_dir / "anti-cn-state.json").write_text(
+                json.dumps({"detected_region": "US", "detected_colo": "SJC"}),
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(mod, "RUNTIME_CFG_PATH", rt_path),
+                mock.patch.object(mod, "LOCK_PATH", root / "sub.lock"),
+                mock.patch.object(mod, "probe_cf_edge_ip", return_value=(True, 12.0)),
+            ):
+                rc = mod.main([])
+                self.assertEqual(rc, 0)
+            cf_state = json.loads((state_dir / "cf-preferred-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(cf_state["target_colo"], "LAX")
 
 
 if __name__ == "__main__":

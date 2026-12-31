@@ -804,4 +804,27 @@ describe("hub-cf ledger calibration API", () => {
     expect(okMock.rpcCalls[0].cmd).toBe("update_ledger_config");
     expect(okMock.audits).toContain("ledger_calibrate");
   });
+
+  it("isolates cloudflare.target_colo per cluster region_badge when global is not AUTO", () => {
+    const g = normalizePersonalSettings({
+      ...defaultPersonalSettings(),
+      cloudflare: { target_colo: "NRT" },
+    });
+    const mergedLax = mergeClusterSettings(g, normalizeClusterOverride({}), "US / LAX");
+    expect(mergedLax.cloudflare.target_colo).toBe("LAX");
+
+    const mergedExplicit = mergeClusterSettings(
+      g,
+      normalizeClusterOverride({ cloudflare: { target_colo: "SJC" } }),
+      "US / LAX",
+    );
+    expect(mergedExplicit.cloudflare.target_colo).toBe("SJC");
+
+    const mergedGlobalAuto = mergeClusterSettings(
+      defaultPersonalSettings(),
+      normalizeClusterOverride({}),
+      "US / LAX",
+    );
+    expect(mergedGlobalAuto.cloudflare.target_colo).toBe("AUTO");
+  });
 });
